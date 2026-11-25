@@ -448,6 +448,12 @@ pub fn target_digest_input(kind: &str, target: &Map<String, Value>, args_refs: O
     Value::Object(o)
 }
 
+/// `JCS({ kind, target, argsRefs? })`, préimage canonique du condensat de cible.
+#[must_use]
+pub fn jcs_target(kind: &str, target: &Map<String, Value>, args_refs: Option<&Map<String, Value>>) -> String {
+    jcs(&target_digest_input(kind, target, args_refs)).unwrap_or_default()
+}
+
 /// `hex(SHA-256(JCS({ kind, target, argsRefs })))` = `serverDigests[n]` d'une action ciblée (12 §8.4 point 6).
 pub fn target_digest(
     kind: &str,

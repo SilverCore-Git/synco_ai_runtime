@@ -88,6 +88,18 @@ struct Job {
     args_refs: Option<Map<String, Value>>,
     refs: Option<Map<String, Value>>,
     mutating: bool,
+    /// Action du plan déchiffré et déclaration servie (kinds ciblés, 12 §4.2, §10.7).
+    action: Map<String, Value>,
+    declaration: Option<String>,
+}
+
+/// Ce que le worker sait de la conversation pour une action ciblée.
+#[derive(Clone)]
+struct ConvIds {
+    session_id: String,
+    org_id: String,
+    delegation_id: Option<String>,
+    ck: synco_e2ee::SymmetricKey,
 }
 
 /// Rapport d'une action lancée.
@@ -156,6 +168,7 @@ fn thread_output(data: &Value) -> Option<Map<String, Value>> {
 
 /// Exécute une action d'agent (tâche tokio) : `429` réessayé (le même appel, rien n'a été exécuté),
 /// transport coupé après envoi jamais réessayé (`unknown_outcome`).
+#[allow(clippy::too_many_arguments, reason = "tâche de fond assemblée une fois par action")]
 async fn run_job(
     api: Api,
     epoch: u64,
@@ -164,12 +177,14 @@ async fn run_job(
     job: Job,
     delays: Vec<Duration>,
     limit: Arc<AtomicUsize>,
+    conv: ConvIds,
 ) -> Report {
     let report = |state, output, code: Option<String>, lease_lost| Report { n: job.n, state, output, code, lease_lost };
     let mut attempt = 0usize;
     loop {
         let (outcome, limited) = match job.kind {
             ActionKind::ServerCall => call_server(&api, epoch, &plan_id, &job).await,
+            k if k.is_targeted() => call_targeted(&api, epoch, &user_id, &plan_id, &job, &conv).await,
             _ => call_thread(&api, epoch, &user_id, &plan_id, &job).await,
         };
         if let Some(retry_after) = limited {
@@ -240,6 +255,40 @@ async fn call_server(api: &Api, epoch: u64, plan_id: &str, job: &Job) -> (Called
     }
 }
 
+/// `message.send`, `message.edit`, `thread.add_members` d'exécutant agent (12 §4.2) : canal E2EE du runtime.
+async fn call_targeted(
+    api: &Api,
+    epoch: u64,
+    user_id: &str,
+    plan_id: &str,
+    job: &Job,
+    conv: &ConvIds,
+) -> (Called, Option<Option<u64>>) {
+    let p = tools::messages::Planned {
+        api,
+        lease_epoch: epoch,
+        session_id: &conv.session_id,
+        org_id: &conv.org_id,
+        user_id,
+        delegation_id: conv.delegation_id.as_deref(),
+        ck: &conv.ck,
+        plan_id,
+        n: job.n,
+        action: &job.action,
+        refs: job.refs.as_ref(),
+        declaration: job.declaration.as_deref(),
+    };
+    use tools::messages::Exec;
+    match tools::messages::execute_planned(&p).await {
+        Exec::Done(out) => (Called::Done(Some(out)), None),
+        Exec::Failed(code) => (Called::Failed(clean_code(&code)), None),
+        Exec::Unknown => (Called::Unknown, None),
+        Exec::Blocked(code) => (Called::Blocked(code), None),
+        Exec::LeaseLost => (Called::LeaseLost, None),
+        Exec::Limited(retry) => (Called::Unknown, Some(retry)),
+    }
+}
+
 /// `thread.create` du mode autonome (politique `ask`) : `POST /e2ee/threads` avec `rt1` et `plan`.
 async fn call_thread(api: &Api, epoch: u64, user_id: &str, plan_id: &str, job: &Job) -> (Called, Option<Option<u64>>) {
     let ctx = ToolCtx { api, lease_epoch: epoch, user_id, plan: Some((plan_id, job.n)) };
@@ -286,6 +335,7 @@ impl Agent {
             return self.fail("plan_limit").await;
         }
         let plan_id = uuid();
+        let facts = self.executor_facts(&tc.arguments, cfg.mode).await;
         let proposal = plan::propose(
             &tc.arguments,
             (&plan_id, &self.init.session_id, &tc.id),
@@ -293,6 +343,7 @@ impl Agent {
             &cfg,
             &self.specs,
             &self.init.tool_policy,
+            &facts,
         );
         let proposal = match proposal {
             Ok(p) => p,
@@ -317,6 +368,29 @@ impl Agent {
         }
         self.push("AI_AWAITING_CONFIRMATION").await;
         Ok(Flow::Awaiting)
+    }
+
+    /// Faits de l'exécutant conditionnel (12 §4.2), connus du worker **et** de l'appareil : outils
+    /// proposables (manifeste, politique non `deny`), salons délégués (clés reçues de la délégation
+    /// courante) et, en mode autonome, messages visés par un `message.edit` écrits par l'agent autonome de
+    /// ce même utilisateur vers ce runtime (en-tête `iv` du message, `authoredByRuntime` de l'API).
+    async fn executor_facts(&self, args: &Value, mode: PlanMode) -> synco_e2ee::plan::ExecutorFacts {
+        let available_tools = self
+            .specs
+            .iter()
+            .filter(|s| self.init.tool_policy.get(&s.name) != Some(&runtime_protocol::pipe::ToolPolicy::Deny))
+            .map(|s| s.name.clone())
+            .collect();
+        let delegated_threads = self.api.link().with_keys(|k| k.thread_ids()).into_iter().collect();
+        let mut runtime_authored_messages = BTreeSet::new();
+        if mode == PlanMode::Auto {
+            for id in tools::messages::edit_targets(args) {
+                if tools::messages::runtime_authored(&self.api, &id).await {
+                    runtime_authored_messages.insert(id);
+                }
+            }
+        }
+        synco_e2ee::plan::ExecutorFacts { delegated_threads, runtime_authored_messages, available_tools }
     }
 
     /// `{"error":"plan_invalid","detail":…}` rendu au modèle ; le tour continue (12 §3.1).
@@ -578,6 +652,12 @@ impl Agent {
                         job,
                         self.opts.rate_limit_delays.clone(),
                         Arc::clone(&limit),
+                        ConvIds {
+                            session_id: self.init.session_id.clone(),
+                            org_id: self.init.org_id.clone(),
+                            delegation_id: self.init.delegation_id.clone(),
+                            ck: self.ck.clone(),
+                        },
                     ));
                 }
                 view = self.overlay(raw.clone());
@@ -825,7 +905,7 @@ impl Agent {
             ActionKind::ServerCall => {
                 let tool = a.get("tool").and_then(Value::as_str).ok_or("plan_kind")?.to_owned();
                 let mutating = self.spec(&tool).is_none_or(|s| s.mutating);
-                Ok(Job { n, kind, tool, args, args_refs, refs, mutating })
+                Ok(Job { n, kind, tool, args, args_refs, refs, mutating, action: Map::new(), declaration: None })
             }
             ActionKind::ThreadCreate => {
                 // 12 §11.4 : un mandat qui n'est plus `auto` ne signe plus rien.
@@ -836,7 +916,35 @@ impl Agent {
                 for (k, v) in refs.iter().flatten() {
                     merged.insert(k.clone(), v.clone());
                 }
-                Ok(Job { n, kind, tool: String::new(), args: merged, args_refs: None, refs: None, mutating: true })
+                Ok(Job {
+                    n,
+                    kind,
+                    tool: String::new(),
+                    args: merged,
+                    args_refs: None,
+                    refs: None,
+                    mutating: true,
+                    action: Map::new(),
+                    declaration: None,
+                })
+            }
+            k if k.is_targeted() => {
+                // 12 §11.4 : un mandat qui n'est plus `auto` ne signe plus rien.
+                if mode != PlanMode::Auto {
+                    return Err("autonomy_required");
+                }
+                let declaration = view.action(n).and_then(|v| v.text_declaration.clone());
+                Ok(Job {
+                    n,
+                    kind,
+                    tool: String::new(),
+                    args,
+                    args_refs,
+                    refs,
+                    mutating: true,
+                    action: a.clone(),
+                    declaration,
+                })
             }
             _ => Err("plan_kind"),
         }

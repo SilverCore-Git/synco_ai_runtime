@@ -77,6 +77,7 @@ struct Inner {
     out: mpsc::Sender<Outgoing>,
     pending: Mutex<HashMap<String, oneshot::Sender<Relayed>>>,
     created: Mutex<HashMap<String, oneshot::Sender<CreatedKeyMsg>>>,
+    signatures: Mutex<HashMap<String, oneshot::Sender<pipe::MessageSignatureMsg>>>,
     next: AtomicU64,
     closed: AtomicBool,
     keys: Mutex<KeyStore>,
@@ -142,6 +143,7 @@ where
         out: out_tx,
         pending: Mutex::new(HashMap::new()),
         created: Mutex::new(HashMap::new()),
+        signatures: Mutex::new(HashMap::new()),
         next: AtomicU64::new(0),
         closed: AtomicBool::new(false),
         keys: Mutex::new(keys),
@@ -225,6 +227,11 @@ async fn reader<S: AsyncRead + Send>(mut rd: ReadHalf<S>, inner: Arc<Inner>, ctl
                     let _ = tx.send(c);
                 }
             }
+            SupervisorMsg::MessageSignature(m) => {
+                if let Some(tx) = lock(&inner.signatures).remove(&m.id) {
+                    let _ = tx.send(m);
+                }
+            }
             SupervisorMsg::Inbox(i) => {
                 if ctl.send(Control::Inbox(i.items)).await.is_err() {
                     break;
@@ -247,6 +254,7 @@ async fn reader<S: AsyncRead + Send>(mut rd: ReadHalf<S>, inner: Arc<Inner>, ctl
     inner.closed.store(true, Ordering::Relaxed);
     lock(&inner.pending).clear();
     lock(&inner.created).clear();
+    lock(&inner.signatures).clear();
     inner.keys_changed.notify_waiters();
 }
 
@@ -321,6 +329,31 @@ impl Link {
             Ok(Err(_)) => Err(LinkError::Closed),
             Err(_) => {
                 lock(&self.inner.created).remove(thread_id);
+                Err(LinkError::Timeout)
+            }
+        }
+    }
+
+    /// Fait signer par le superviseur (seul détenteur de `csk`) un message autonome chiffré (L15-rt) ;
+    /// `id` de la requête tiré ici.
+    pub async fn sign_message(&self, mut req: pipe::SignMessageReq) -> Result<pipe::MessageSignatureMsg, LinkError> {
+        if self.is_closed() {
+            return Err(LinkError::Closed);
+        }
+        let n = self.inner.next.fetch_add(1, Ordering::Relaxed);
+        req.id = format!("s{n}");
+        let id = req.id.clone();
+        let (tx, rx) = oneshot::channel();
+        lock(&self.inner.signatures).insert(id.clone(), tx);
+        if self.send(WorkerMsg::SignMessage(req)).await.is_err() {
+            lock(&self.inner.signatures).remove(&id);
+            return Err(LinkError::Closed);
+        }
+        match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(r)) => Ok(r),
+            Ok(Err(_)) => Err(LinkError::Closed),
+            Err(_) => {
+                lock(&self.inner.signatures).remove(&id);
                 Err(LinkError::Timeout)
             }
         }

@@ -79,6 +79,8 @@ pub struct WorkerHandle {
     pub created_keys: u32,
     /// Salons dont ce worker a relayé la création réussie, en attente de leur clé (`created_key`).
     pub created_threads: std::collections::HashSet<String>,
+    /// Messages autonomes signés par la `csk` pour ce worker (`sign_message`, L15-rt).
+    pub signed_messages: u32,
 }
 
 /// Requêtes relayées en vol par worker.

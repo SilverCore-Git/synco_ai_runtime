@@ -197,6 +197,7 @@ pub async fn launch(rt: &Arc<Runtime>, session_id: &str) -> Result<(), &'static 
             uploads: Default::default(),
             created_keys: 0,
             created_threads: Default::default(),
+            signed_messages: 0,
         }));
     }
     tracing::info!(code = "worker_launched", launcher = rt.launcher.name(), epoch = lease.lease_epoch, "worker lancé");
@@ -332,6 +333,74 @@ pub(crate) async fn created_key(
         }
         _ => created_key_error(&reference, "created_key_failed"),
     }
+}
+
+/// `sign_message` (L15-rt, 12 §4.3, §10.7) : signature `csk` d'un message de salon `m3` écrit par le
+/// worker en mode autonome. Le superviseur **reconstruit** les octets `synco-sig-v2|thread|…` avec
+/// `senderId` = propriétaire de la conversation et `author` = `rt1:<délégation courante>` : le worker ne
+/// fait jamais signer des octets de son choix (ni enveloppe `rt1`, ni défi, ni autre format). Refus :
+///
+/// - `autonomy_required` : pas de délégation valide de mandat v2 `auto` (ou `autonomy.allowed` faux) ;
+/// - `delegation_changed` : la délégation de l'AAD n'est plus la courante (échec fermé, comme `created_key`) ;
+/// - `sign_refused` : forme (identifiants, `b64`, `td1:` lisible d'une déclaration de CE propriétaire dans
+///   CETTE org), salon absent de la délégation ;
+/// - `sign_limit` : plus de [`pipe::MAX_SIGNED_MESSAGES_PER_WORKER`] signatures pour ce worker.
+pub(crate) async fn sign_message(
+    rt: &Arc<Runtime>,
+    session: &str,
+    user_id: &str,
+    req: &pipe::SignMessageReq,
+) -> pipe::MessageSignatureMsg {
+    let refuse =
+        |code: &str| pipe::MessageSignatureMsg { id: req.id.clone(), signature: None, error: Some(code.to_owned()) };
+    let mut st = rt.state.lock().await;
+    let allowed = rt.config.autonomy.allowed;
+    let Some(delegation) = st.vault.get(user_id).filter(|d| d.exp() > now_secs()) else {
+        return refuse("autonomy_required");
+    };
+    if delegation.effective_mode(allowed) != synco_e2ee::delegation::MandateMode::Auto {
+        return refuse("autonomy_required");
+    }
+    if delegation.delegation_id() != req.delegation_id {
+        return refuse("delegation_changed");
+    }
+    let delegated = delegation.key_ids().iter().any(|k| k.kind == KeyKind::Thread && k.reference == req.thread_id);
+    let org = st.org_id.clone().unwrap_or_default();
+    let decl = synco_e2ee::message::parse_td(&req.td).map(|t| t.declaration);
+    let b64_ok = |s: &str| !s.is_empty() && synco_e2ee::encoding::from_b64(s).is_ok();
+    let well_formed = synco_e2ee::encoding::is_valid_id(&req.thread_id)
+        && synco_e2ee::encoding::is_valid_id(&req.client_msg_id)
+        && b64_ok(&req.iv_b64)
+        && b64_ok(&req.ciphertext_b64)
+        && req.rev <= synco_e2ee::encoding::MAX_SAFE_INTEGER
+        && decl.is_some_and(|d| d.user_id == user_id && d.org_id == org);
+    if !well_formed || !delegated {
+        return refuse("sign_refused");
+    }
+    let author = format!("{}{}", synco_e2ee::message::RT1_AUTHOR_PREFIX, req.delegation_id);
+    if !synco_e2ee::message::is_rt1_author(&author) {
+        return refuse("sign_refused");
+    }
+    let Some(WorkerState::Running(w)) = st.convs.get_mut(session).map(|c| &mut c.worker) else {
+        return refuse("sign_refused");
+    };
+    if w.signed_messages >= pipe::MAX_SIGNED_MESSAGES_PER_WORKER {
+        return refuse("sign_limit");
+    }
+    w.signed_messages = w.signed_messages.saturating_add(1);
+    drop(st);
+    let bytes = synco_e2ee::message::thread_signed_v3(
+        &req.thread_id,
+        user_id,
+        &req.client_msg_id,
+        &author,
+        &req.iv_b64,
+        &req.ciphertext_b64,
+        req.rev,
+        Some(&req.td),
+    );
+    let signature = synco_e2ee::encoding::b64(&rt.keys.csk().sign(bytes.as_bytes()));
+    pipe::MessageSignatureMsg { id: req.id.clone(), signature: Some(signature), error: None }
 }
 
 /// Route de création d'un salon par le runtime (04 §4.3).
@@ -742,6 +811,11 @@ async fn on_worker_msg(
             }
         }
         WorkerMsg::SignedRequest(req) => relay(rt, session, user_id, auth_id, tx, req).await?,
+        WorkerMsg::SignMessage(req) => {
+            let resp = sign_message(rt, session, user_id, &req).await;
+            tracing::info!(code = "worker_sign_message", ok = resp.error.is_none(), "message autonome signé");
+            let _ = tx.send(ToWorker::Json(SupervisorMsg::MessageSignature(resp))).await;
+        }
         WorkerMsg::InboxAck(a) => tracing::debug!(code = "inbox_ack", count = a.ids.len(), "éléments consommés"),
         WorkerMsg::Metrics(m) => {
             rt.history.on_metrics(run_id, &m, now_secs());

@@ -776,6 +776,8 @@ impl Runtime {
             plan: Some(self.plan_init(st, user_id, policy)),
             // Fixé par `workers::start` d'après le bail (`webAllowed`) et le lanceur.
             web: None,
+            // Auteur `rt1:` des messages autonomes (12 §4.3) ; `sign_message` revérifie la délégation courante.
+            delegation_id: st.vault.get(user_id).filter(|d| d.exp() > now_secs()).map(|d| d.delegation_id().to_owned()),
         };
         let route = route.map(|r| LlmRoute { budget: crate::launcher::LlmBudget::from_limits(&init.limits), ..r });
         Ok((init, keys, route))

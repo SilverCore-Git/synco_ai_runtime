@@ -84,6 +84,7 @@ fn init() -> Init {
         log_level: "info".into(),
         plan: None,
         web: None,
+        delegation_id: None,
     }
 }
 

@@ -1597,3 +1597,29 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   (`workers.rs`, `lease_withdraws_web`), comme `feature.revoked` (10 §4.2). `cargo test --workspace` : 364 réussis,
   11 ignorés.
 - **Ouvert** : DPA et durée de conservation de Staan (PC91) ; relais `cdn` (étape 2).
+
+## L15-rt : exécution E2EE par le runtime en mode autonome (PC35, PC88, PC94, PC97 à PC100), 2026-11-25
+
+- **Source** : 12 §4.2, §4.3, §8.4 point 6, §10.7, §16 ; 04 §4.3 (compléments de L00i) ; 03 §10 ; catalogue L14 §5.1,
+  §9.2 ; vecteurs `message-v3.json`, `text-declaration.json`, `plan-kinds.json`.
+- **Fait** : crate `synco-e2ee` : module `message` (texte final, sel HKDF sous `CK`, empreinte, `td1:`, enveloppe
+  `{ salt, text }`, `m3` à sept parties, AAD et octets signés, condensat de cible) ; les neuf kinds de L00i dans la
+  liste fermée (schémas, exports `threadId` / `peerId`, outil lié et proposable), `conditional_executor` +
+  `ExecutorFacts`, `plan_target_digests`. Protocole : `sign_message` / `message_signature`, `Init.delegationId`, PATCH.
+  Superviseur : signature `csk` en reconstruisant les octets (propriétaire, délégation courante, salon délégué, `td` de
+  ce propriétaire dans cette org, mandat v2 `auto`, 200 par worker). Worker : faits de l'exécutant à la proposition,
+  condensats de cible dans `serverDigests`, `message.send` / `message.edit` / `thread.add_members` d'agent avec contrôle
+  de la déclaration **avant** tout envoi (abandon `action_not_accepted`), lectures W `read_thread_messages` et
+  `get_message`. Spec : 12 §4.2 (10 mentions ; réalisation), 04 §4.3 (`authoredByRuntime`), 06 §3 et §4
+  (`sign_message`), vecteurs `agentTextCases`.
+- **Vérifié** : `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
+  --workspace` (392 réussis, 11 ignorés ; 364 avant) ; bac à sable sur l'hôte (`sandbox-host.sh` : 12/12 et
+  `aller_retour_avec_bac_a_sable`) ; test croisé `read-from-worker.ts` (code réel de synco_app) : OK, dont le message du
+  worker vérifié par `createRt1AuthorVerifier` et `verifyTextDeclaration`. Mutation : contrôle de l'empreinte du texte
+  retiré du worker → `declaration_d_un_autre_texte_abandon_sans_envoi` échoue.
+- **Écarts** : `member_without_key` → abandon `key_unavailable` (liste fermée PC74) ; `authoredByRuntime` ajouté à
+  `GET /e2ee/messages/:id` ; noms des membres absents des lectures W (`senderName` non rendu) ; `thread.add_members`
+  n'a pas d'exécutant d'appareil dans l'app (L15c) : un plan qui en contient est refusé par l'app tant que le kind n'y
+  est pas déclaré.
+- **Ouvert** : `creatorId` des `ThreadKey` ajoutées par `addThreadMembers` (= utilisateur) alors que l'enveloppe FC4
+  recopiée est celle du créateur d'origine (doute à trancher avec L15c) ; relais `cdn` (reporté).

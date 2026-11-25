@@ -221,7 +221,7 @@ s'ajoutent à la liste fermée du §4 ; les lots L15 n'ajoutent ensuite que des 
 
 | `kind` | Outil | `args` (strict) | Risque | Exécutant, mode plan | Exécutant, mode autonome | Champs exportés | Clé ajoutée |
 |---|---|---|---|---|---|---|---|
-| `message.send` | `send_message`, `forward_message` | `threadId` (id) ; `text` (1 à 8 000, ou 0 à 2 000 avec `forwardOf`) ; `replyTo?` (id) ; `mentionUserIds?` (0 à 50 id distincts) ; `fileIds?` (0 à 10 id distincts) ; `forwardOf?` (id du message transféré) | `R1` | appareil | **runtime** si ni `fileIds` (non vide) ni `forwardOf`, et si `argsRefs` ne porte que `threadId` ou `replyTo` (PC94, §10.7 : jamais `text`) ; sinon appareil | `id`, `threadId` | aucune |
+| `message.send` | `send_message`, `forward_message` | `threadId` (id) ; `text` (1 à 8 000, ou 0 à 2 000 avec `forwardOf`) ; `replyTo?` (id) ; `mentionUserIds?` (0 à 10 id distincts ; L15-rt, 2026-11-25 : aligné sur l'outil `send_message` et l'app, diffusion bornée) ; `fileIds?` (0 à 10 id distincts) ; `forwardOf?` (id du message transféré) | `R1` | appareil | **runtime** si ni `fileIds` (non vide) ni `forwardOf`, et si `argsRefs` ne porte que `threadId` ou `replyTo` (PC94, §10.7 : jamais `text`) ; sinon appareil | `id`, `threadId` | aucune |
 | `message.edit` | `edit_message` | `messageId` (id), `text` (1 à 8 000) | `R2` | appareil | **runtime** si le message visé est écrit par l'agent en mode autonome (auteur `rt1:` d'une délégation de ce même utilisateur vers ce runtime, §4.3) ou si `messageId` vient par `argsRefs` d'un `message.send` d'exécutant agent ; et dans les deux cas `argsRefs` ne porte que `messageId` (PC94, §10.7) ; sinon appareil | `id`, `threadId` | aucune |
 | `dm.send` | `send_dm` | `peerId` (id), `text` (1 à 8 000), `fileIds?` (0 à 10) | `R1` | appareil | appareil (EX-13 : aucune clé de MP n'est déléguée, 03 §2) | `id`, `peerId` | aucune |
 | `dm.edit` | `edit_dm` | `dmMessageId` (id), `text` (1 à 8 000) | `R2` | appareil | appareil | `id` | aucune |
@@ -258,6 +258,18 @@ le worker **abandonne** l'action avec `key_unavailable` (§8.3, PC74) ; la casca
 | `message.send` | `POST /api/runtime/v1/e2ee/threads/:threadId/messages` | `iv` `m3` d'auteur `rt1:<delegationId>`, signé par la `csk` du runtime (PC35 : **jamais** la clé de l'utilisateur) ; septième partie `td` = déclaration du texte signée par l'utilisateur à la décision (PC94, §10.7) |
 | `message.edit` | `PATCH /api/runtime/v1/e2ee/messages/:messageId` | idem (déclaration `kind = message.edit`), `rev` + 1 |
 | `thread.add_members` | `POST /api/runtime/v1/e2ee/threads/:threadId/members` | clé du salon scellée par le worker pour chaque membre (annuaire `GET /e2ee/members/keys`, épinglage du superviseur 06 §4.3) ; enveloppe FC4 de la `ThreadKey` reprise telle quelle |
+
+**Réalisation (L15-rt, 2026-11-25)** : la `csk` reste au superviseur ; le worker chiffre l'enveloppe et demande la
+signature par la trame `sign_message` (06 §2) ; le superviseur **reconstruit** les octets `synco-sig-v2|thread|…|td`
+avec `senderId` = propriétaire et `author` = `rt1:<délégation courante du coffre>` (jamais des octets choisis par le
+worker), seulement sous un mandat vérifié v2 `auto`, pour un salon délégué et une déclaration `td1:` lisible de CE
+propriétaire dans CETTE org, 200 signatures au plus par worker (refus `autonomy_required`, `delegation_changed`,
+`sign_refused`, `sign_limit`). `Init.delegationId` donne au worker l'auteur à mettre dans l'AAD. Exécutant
+conditionnel de `message.edit` côté worker : en-tête `iv` du message visé **et** `authoredByRuntime` de
+`GET /e2ee/messages/:messageId` (04 §4.3, même contrôle que `409 not_agent_message`) ; côté appareil : mandat de la
+délégation de l'auteur vérifié par la clé de l'utilisateur, même utilisateur, runtime de sa délégation courante.
+`thread.add_members` : un membre sans clé publique exploitable est un **abandon** `key_unavailable` du worker (rien
+n'est envoyé ; la liste fermée des codes d'abandon de PC74 n'a pas `member_without_key`).
 
 **Codes d'échec d'une action** (`code` d'un `outcome` `failed`, §9, en plus des codes d'abandon) :
 `file_changed`, `member_without_key`, `key_share_failed`, `not_own_message`, `not_agent_message`,

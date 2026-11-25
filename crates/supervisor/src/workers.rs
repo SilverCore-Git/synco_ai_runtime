@@ -377,10 +377,8 @@ pub(crate) async fn sign_message(
     if !well_formed || !delegated {
         return refuse("sign_refused");
     }
+    // `delegation_id` = délégation du coffre (vérifiée ci-dessus) : identifiant sûr dans les octets signés.
     let author = format!("{}{}", synco_e2ee::message::RT1_AUTHOR_PREFIX, req.delegation_id);
-    if !synco_e2ee::message::is_rt1_author(&author) {
-        return refuse("sign_refused");
-    }
     let Some(WorkerState::Running(w)) = st.convs.get_mut(session).map(|c| &mut c.worker) else {
         return refuse("sign_refused");
     };

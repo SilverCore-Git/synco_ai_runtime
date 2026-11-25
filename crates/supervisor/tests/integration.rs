@@ -2044,6 +2044,127 @@ async fn created_key_exige_un_mandat_v2_autonome() {
     assert!(alerts.contains(&"autonomy_disabled_by_config"), "{alerts:?}");
 }
 
+/// `td1:` d'une déclaration de `user` dans `org` (la signature de l'utilisateur n'est pas vérifiée par le
+/// superviseur : seuls les lecteurs la vérifient).
+fn td_of(user: &str, org: &str) -> String {
+    use synco_e2ee::message::{DeclarationKind, TextDeclaration, format_td};
+    let d = TextDeclaration {
+        org_id: org.into(),
+        user_id: user.into(),
+        plan_id: "6c2d3e4f-5061-4b72-8c83-a4b5c6d7e8f9".into(),
+        n: 1,
+        kind: DeclarationKind::Send,
+        target: json!({ "threadId": "cm3threadexample000000001" }).as_object().unwrap().clone(),
+        args_refs: None,
+        text_commit: "ab".repeat(32),
+    };
+    format_td(&d, &[7u8; 64]).unwrap()
+}
+
+/// Demandes `sign_message` d'un worker scripté sous le mandat donné ; rend `init.delegationId`, les
+/// réponses et la `csk` du runtime.
+async fn sign_under_mandate(
+    mandate: Mandate,
+) -> (Option<String>, Vec<wire::MessageSignatureMsg>, synco_e2ee::ec::EcPublicKey) {
+    type Seen = (Option<Option<String>>, Vec<wire::MessageSignatureMsg>);
+    let seen = Arc::new(std::sync::Mutex::new(Seen::default()));
+    let s2 = Arc::clone(&seen);
+    let script: ScriptFn = Arc::new(move |_, io| {
+        let seen = Arc::clone(&s2);
+        Box::pin(async move {
+            let (mut rd, mut wr) = tokio::io::split(io);
+            let init = handshake(&mut rd, &mut wr).await;
+            let deleg = init.delegation_id.clone().unwrap_or_else(|| "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d".into());
+            let req = |id: &str, thread: &str, d: &str, td: String| wire::SignMessageReq {
+                id: id.into(),
+                thread_id: thread.into(),
+                client_msg_id: "5f1e2d3c-4b5a-4968-8776-655443322110".into(),
+                delegation_id: d.into(),
+                iv_b64: "AAECAwQFBgcICQoL".into(),
+                ciphertext_b64: "Y2hpZmZyZS1kZS10ZXN0".into(),
+                rev: 0,
+                td,
+            };
+            let reqs = [
+                req("ok", "cm3threadexample000000001", &deleg, td_of(USER, ORG)),
+                req(
+                    "autre-delegation",
+                    "cm3threadexample000000001",
+                    "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e",
+                    td_of(USER, ORG),
+                ),
+                req("autre-utilisateur", "cm3threadexample000000001", &deleg, td_of(BAD_USER, ORG)),
+                req("autre-org", "cm3threadexample000000001", &deleg, td_of(USER, "cm3orgautre0000000000001")),
+                req("salon-non-delegue", "cm3threadinconnu00000001", &deleg, td_of(USER, ORG)),
+                req("td-illisible", "cm3threadexample000000001", &deleg, "td1:x:y".into()),
+            ];
+            let mut out = Vec::new();
+            for r in reqs {
+                wire::write_json(&mut wr, &WorkerMsg::SignMessage(r)).await.unwrap();
+                loop {
+                    if let SupervisorMsg::MessageSignature(m) = read(&mut rd).await {
+                        out.push(m);
+                        break;
+                    }
+                }
+            }
+            *seen.lock().unwrap() = (Some(init.delegation_id), out);
+            let _ = wire::write_json(&mut wr, &WorkerMsg::Done(wire::DoneMsg { reason: wire::DoneReason::Idle })).await;
+        })
+    });
+    let launcher = ScriptedEach { script, n: Default::default() };
+    let env = setup_hops_mandate(Arc::new(launcher), 0, None, "http://127.0.0.1:9/v1", 0, mandate, "").await;
+    wait_until("délégations traitées", || env.api.with(|st| st.delegation_status.len() == 2)).await;
+    authorize(&env).await;
+    env.api.push(json!({ "type": "conversation.wake", "sessionId": SESSION, "authId": AUTH, "reason": "inbox" }));
+    wait_until("signatures rendues", || seen.lock().unwrap().0.is_some()).await;
+    let csk = env.running.runtime.keys.csk().public_key().unwrap();
+    let (deleg, out) = seen.lock().unwrap().clone();
+    synco_ai_runtime::app::shutdown(&env.running.runtime).await;
+    (deleg.flatten(), out, csk)
+}
+
+/// L15-rt (12 §4.3) : la `csk` ne signe un `m3` `rt1:` que sous un mandat v2 `auto`, pour la délégation
+/// courante, un salon délégué et une déclaration de CE propriétaire dans CETTE org ; les octets sont
+/// reconstruits par le superviseur (propriétaire, `rt1:<délégation>`, `td`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sign_message_reconstruit_les_octets_sous_mandat_autonome() {
+    use synco_e2ee::delegation::MandateMode::{Auto, Plan};
+    let (deleg, out, csk) = sign_under_mandate(Mandate::V2(Auto, owner_pin())).await;
+    let deleg = deleg.expect("init.delegationId");
+    let codes: Vec<Option<&str>> = out.iter().map(|m| m.error.as_deref()).collect();
+    assert_eq!(
+        codes,
+        [
+            None,
+            Some("delegation_changed"),
+            Some("sign_refused"),
+            Some("sign_refused"),
+            Some("sign_refused"),
+            Some("sign_refused")
+        ]
+    );
+    let bytes = synco_e2ee::message::thread_signed_v3(
+        "cm3threadexample000000001",
+        USER,
+        "5f1e2d3c-4b5a-4968-8776-655443322110",
+        &format!("rt1:{deleg}"),
+        "AAECAwQFBgcICQoL",
+        "Y2hpZmZyZS1kZS10ZXN0",
+        0,
+        Some(&td_of(USER, ORG)),
+    );
+    let sig = synco_e2ee::encoding::from_b64(out[0].signature.as_deref().unwrap()).unwrap();
+    assert!(csk.verify(bytes.as_bytes(), &sig), "octets reconstruits par le superviseur, td compris");
+    // Sans `td` dans les octets, la signature ne vaut rien (la csk couvre la déclaration).
+    let without = bytes.rsplit_once('|').unwrap().0;
+    assert!(!csk.verify(without.as_bytes(), &sig));
+    for m in [Mandate::V2(Plan, owner_pin()), Mandate::V1] {
+        let (_, out, _) = sign_under_mandate(m).await;
+        assert!(out.iter().all(|m| m.error.as_deref() == Some("autonomy_required") && m.signature.is_none()));
+    }
+}
+
 const MARKER: &str = "MARQUEUR-CONFIDENTIEL-9f3a7c";
 
 struct Marked;

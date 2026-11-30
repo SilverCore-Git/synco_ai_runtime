@@ -443,6 +443,9 @@ impl Runtime {
 
     /// Efface la délégation d'un utilisateur et arrête ses conversations (révocation, expiration).
     pub async fn revoke_user_delegation(self: &Arc<Self>, user: &str, code: &'static str) {
+        // Le relais CDN ne survit pas à la délégation qui fonde les clés d'espace du worker (10 §4.3) : socket fermé
+        // et lectures en cours coupées AVANT l'arrêt des workers ; un lancement en cours n'est pas servi.
+        self.launcher.revoke_cdn(user);
         let sessions: Vec<String> = {
             let mut st = self.state.lock().await;
             if let Some(id) = st.vault.get(user).map(|d| d.delegation_id().to_owned()) {
@@ -776,6 +779,7 @@ impl Runtime {
             plan: Some(self.plan_init(st, user_id, policy)),
             // Fixé par `workers::start` d'après le bail (`webAllowed`) et le lanceur.
             web: None,
+            cdn_relay: false,
             // Auteur `rt1:` des messages autonomes (12 §4.3) ; `sign_message` revérifie la délégation courante.
             delegation_id: st.vault.get(user_id).filter(|d| d.exp() > now_secs()).map(|d| d.delegation_id().to_owned()),
         };

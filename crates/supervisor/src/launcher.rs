@@ -51,6 +51,10 @@ pub struct WorkerSpec {
     /// Proxy `web` (10 §4.2) : seulement si le bail rend `webAllowed` et si le lanceur a un service de
     /// recherche ; le socket est posé à côté de celui du mandataire LLM (exige `llm`).
     pub web: Option<crate::sandbox::web_proxy::WebRoute>,
+    /// Relais `cdn` (10 §4.3) : seulement si le lanceur a un `[cdn] base_url` ; le socket est posé à côté de
+    /// celui du mandataire LLM (exige `llm`). Le droit de lire est celui de la délégation (clés d'espace) et de
+    /// l'API (route `files/:fileId/download`) ; le superviseur borne et relaie.
+    pub cdn: Option<crate::sandbox::cdn_proxy::CdnRoute>,
 }
 
 /// Outils web d'un lanceur (section `[web.search]` valide).
@@ -199,6 +203,14 @@ pub trait WorkerLauncher: Send + Sync + 'static {
 
     /// `feature.revoked` (`web_access`) : ferme le socket `web` des workers de `user_id`.
     fn revoke_web(&self, _user_id: &str) {}
+
+    /// Relais `cdn` configuré (`[cdn] base_url`) : les workers lancés avec une route LLM y ont un socket.
+    fn cdn_relay(&self) -> bool {
+        false
+    }
+
+    /// Délégation de `user_id` révoquée ou remplacée : ferme le socket `cdn` de ses workers.
+    fn revoke_cdn(&self, _user_id: &str) {}
 }
 
 /// Bouchon de L05 : le worker de `synco-ai-runtime-worker` dans une tâche, sans isolation.

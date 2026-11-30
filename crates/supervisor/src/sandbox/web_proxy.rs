@@ -938,10 +938,10 @@ pub fn normalize_results(provider: SearchProvider, v: &Value, count: usize) -> R
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct Counters {
-    window_start: Instant,
-    window: u32,
-    total: u32,
+pub(super) struct Counters {
+    pub(super) window_start: Instant,
+    pub(super) window: u32,
+    pub(super) total: u32,
 }
 
 #[derive(Debug)]
@@ -1019,11 +1019,11 @@ impl core::fmt::Debug for WebProxy {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn refuse(status: StatusCode, code: &'static str) -> Response {
+pub(super) fn refuse(status: StatusCode, code: &'static str) -> Response {
     (status, [(header::CONTENT_TYPE, "application/json")], format!("{{\"error\":\"{code}\"}}")).into_response()
 }
 
@@ -1148,6 +1148,7 @@ impl WebProxy {
             inner: listener,
             worker: Arc::new(Semaphore::new(CONNECTIONS_PER_WORKER)),
             runtime: Arc::clone(&self.runtime_conns),
+            busy_body: r#"{"error":"web_quota"}"#,
         };
         let mut stop = rx;
         let handle = tokio::spawn(async move {
@@ -1424,13 +1425,13 @@ async fn handle(State(ctx): State<Arc<RouteCtx>>, req: Request) -> Response {
     }
 }
 
-/// Connexion sans place : `429 web_quota` écrit en une fois (au plus 1 s), puis fermeture.
-async fn refuse_busy(mut io: tokio::net::UnixStream) {
+/// Connexion sans place : `429` et `body` (`{"error":"web_quota"}` pour `web`) écrits en une fois (au plus
+/// 1 s), puis fermeture.
+async fn refuse_busy(mut io: tokio::net::UnixStream, body: &'static str) {
     use tokio::io::AsyncWriteExt as _;
-    const BODY: &str = r#"{"error":"web_quota"}"#;
     let resp = format!(
-        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{BODY}",
-        BODY.len()
+        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
     );
     let _ = tokio::time::timeout(Duration::from_secs(1), async {
         let _ = io.write_all(resp.as_bytes()).await;
@@ -1440,7 +1441,7 @@ async fn refuse_busy(mut io: tokio::net::UnixStream) {
 }
 
 /// Connexion comptée (places du worker et du runtime rendues à la fermeture).
-struct LimitedConn {
+pub(super) struct LimitedConn {
     io: tokio::net::UnixStream,
     _worker: OwnedSemaphorePermit,
     _runtime: OwnedSemaphorePermit,
@@ -1466,10 +1467,12 @@ impl AsyncWrite for LimitedConn {
 
 /// Accepte d'abord, puis prend une place du worker **et** une du runtime sans attendre ; sans place, la
 /// connexion reçoit `429 web_quota` et est fermée. Un worker sans connexion ouverte ne garde aucune place.
-struct LimitedListener {
-    inner: tokio::net::UnixListener,
-    worker: Arc<Semaphore>,
-    runtime: Arc<Semaphore>,
+pub(super) struct LimitedListener {
+    pub(super) inner: tokio::net::UnixListener,
+    pub(super) worker: Arc<Semaphore>,
+    pub(super) runtime: Arc<Semaphore>,
+    /// Corps JSON du `429` d'une connexion sans place.
+    pub(super) busy_body: &'static str,
 }
 
 impl axum::serve::Listener for LimitedListener {
@@ -1489,7 +1492,7 @@ impl axum::serve::Listener for LimitedListener {
                 (Ok(w), Ok(r)) => return (LimitedConn { io, _worker: w, _runtime: r }, addr),
                 // Les places éventuellement prises sont rendues ici (fin de portée).
                 _ => {
-                    tokio::spawn(refuse_busy(io));
+                    tokio::spawn(refuse_busy(io, self.busy_body));
                 }
             }
         }

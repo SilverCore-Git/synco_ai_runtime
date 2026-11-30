@@ -1060,6 +1060,7 @@ pub fn init(epoch: u64) -> Init {
         log_level: "info".into(),
         plan: None,
         web: None,
+        cdn_relay: false,
         delegation_id: None,
     }
 }

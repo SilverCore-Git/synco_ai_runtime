@@ -515,6 +515,10 @@ pub struct Init {
     /// Outils web (L00i, 10 §4.2) : absent = ancien superviseur, aucun outil web.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<WebInit>,
+    /// Relais `cdn` (L15-cdn, 10 §4.3) : socket `cdn` monté, le worker lit les fichiers d'espace par lui ;
+    /// absent ou faux = ancien superviseur ou aucun `[cdn] base_url`, `read_file` reste à l'appareil.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub cdn_relay: bool,
     /// Délégation courante du propriétaire (auteur `rt1:<delegationId>` des messages autonomes, 12 §4.3) :
     /// absent = ancien superviseur ou aucune délégation, aucun message autonome.
     #[serde(default, skip_serializing_if = "Option::is_none")]

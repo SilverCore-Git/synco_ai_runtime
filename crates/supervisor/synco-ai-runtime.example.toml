@@ -149,3 +149,15 @@ output_eur_per_mtok = 9.2
 # fetch_per_window = 20
 # fetch_per_worker = 100
 # fetch_per_hour = 500
+
+# Relais CDN (lecture des fichiers d'espace par l'agent, read_file ; docs/plan/10 §4.3). Sans section [cdn],
+# l'agent ne lit aucun fichier : read_file reste à l'appareil de l'utilisateur. Le worker n'atteint jamais le
+# CDN lui-même : le superviseur relaie UNE lecture à la fois, sur un ticket de 60 s émis par l'API, vers
+# CETTE adresse seulement (https, port 443, nom public). Objet de 256 Kio + 4 Kio au plus. L'hôte du CDN est
+# automatiquement refusé par web_fetch.
+# [cdn]
+# base_url = "https://cdn.example.com"
+#
+# [cdn.quotas]
+# per_window = 20   # par worker et par fenêtre de max_turn_duration_secs
+# per_worker = 100

@@ -15,6 +15,7 @@
 //!   **refuse de démarrer** ; `--insecure-no-sandbox` (développement) lance des processus séparés
 //!   sans isolement, avec un avertissement.
 
+pub mod cdn_proxy;
 pub mod cgroup;
 pub mod child;
 pub mod policy;
@@ -39,6 +40,7 @@ use crate::launcher::{
     BoxFuture, LaunchError, LlmRoute, ResourceLimits, ResourceUsage, SpawnedWorker, WorkerExit, WorkerLauncher,
     WorkerProcess, WorkerSpec,
 };
+use cdn_proxy::{CdnProxy, CdnRoute};
 use cgroup::{CgroupTree, WorkerCgroup};
 use proxy::LlmProxy;
 use web_proxy::{WebProxy, WebRoute};
@@ -123,6 +125,7 @@ pub struct SandboxLauncher {
     run_dir: PathBuf,
     proxy: Arc<LlmProxy>,
     web: Option<Arc<WebProxy>>,
+    cdn: Option<Arc<CdnProxy>>,
     next_id: AtomicU64,
 }
 
@@ -159,6 +162,7 @@ impl SandboxLauncher {
             run_dir: settings.run_dir.clone(),
             proxy,
             web: None,
+            cdn: None,
             next_id: AtomicU64::new(1),
         };
         if mode == Mode::Sandboxed {
@@ -171,6 +175,13 @@ impl SandboxLauncher {
     #[must_use]
     pub fn with_web(mut self, web: Arc<WebProxy>) -> Self {
         self.web = web.available().then_some(web);
+        self
+    }
+
+    /// Branche le relais `cdn` (10 §4.3) : sans lui, aucun worker n'a de socket `cdn`.
+    #[must_use]
+    pub fn with_cdn(mut self, cdn: Option<Arc<CdnProxy>>) -> Self {
+        self.cdn = cdn;
         self
     }
 
@@ -221,10 +232,24 @@ impl SandboxLauncher {
     /// route LLM existe.
     pub async fn spawn_child_with_web(
         &self,
+        args: ChildArgs,
+        limits: &ResourceLimits,
+        llm: Option<LlmRoute>,
+        web: Option<WebRoute>,
+        extra_without: Vec<Layer>,
+    ) -> Result<RawWorker, LaunchError> {
+        self.spawn_child_with_routes(args, limits, llm, web, None, extra_without).await
+    }
+
+    /// Comme [`Self::spawn_child_with_web`], avec en plus le socket `cdn` (`cdn.sock`, même répertoire) quand `cdn`
+    /// est donné, que le relais est branché et qu'une route LLM existe.
+    pub async fn spawn_child_with_routes(
+        &self,
         mut args: ChildArgs,
         limits: &ResourceLimits,
         llm: Option<LlmRoute>,
         web: Option<WebRoute>,
+        cdn: Option<CdnRoute>,
         extra_without: Vec<Layer>,
     ) -> Result<RawWorker, LaunchError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -270,8 +295,29 @@ impl SandboxLauncher {
             }
             _ => None,
         };
-        let abort_tasks = |p: &Option<tokio::task::JoinHandle<()>>, w: &Option<tokio::task::JoinHandle<()>>| {
-            for t in [p, w].into_iter().flatten() {
+        let cdn_task = match (cdn, &self.cdn) {
+            (Some(route), Some(proxy)) if has_llm => {
+                let socket = dir.join(cdn_proxy::CDN_SOCKET_NAME);
+                let bound = tokio::net::UnixListener::bind(&socket)
+                    .ok()
+                    .and_then(|l| set_mode(&socket, 0o600).ok().map(|()| l));
+                match bound {
+                    Some(l) => Some(proxy.serve(l, socket, route)),
+                    None => {
+                        for t in [&proxy_task, &web_task].into_iter().flatten() {
+                            t.abort();
+                        }
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(LaunchError("cdn_socket"));
+                    }
+                }
+            }
+            _ => None,
+        };
+        let abort_tasks = |p: &Option<tokio::task::JoinHandle<()>>,
+                           w: &Option<tokio::task::JoinHandle<()>>,
+                           c: &Option<tokio::task::JoinHandle<()>>| {
+            for t in [p, w, c].into_iter().flatten() {
                 t.abort();
             }
         };
@@ -282,7 +328,7 @@ impl SandboxLauncher {
             Some(tree) => match tree.create(&name, limits) {
                 Ok(c) => Some(c),
                 Err(code) => {
-                    abort_tasks(&proxy_task, &web_task);
+                    abort_tasks(&proxy_task, &web_task, &cdn_task);
                     cleanup_dir(&dir);
                     return Err(LaunchError(code));
                 }
@@ -310,7 +356,7 @@ impl SandboxLauncher {
         let (io, theirs) = match pair {
             Ok(p) => p,
             Err(_) => {
-                abort_tasks(&proxy_task, &web_task);
+                abort_tasks(&proxy_task, &web_task, &cdn_task);
                 if let Some(c) = cgroup {
                     c.destroy().await;
                 }
@@ -332,7 +378,7 @@ impl SandboxLauncher {
         let mut child = match spawned {
             Ok(c) => c,
             Err(_) => {
-                abort_tasks(&proxy_task, &web_task);
+                abort_tasks(&proxy_task, &web_task, &cdn_task);
                 if let Some(c) = cgroup {
                     c.destroy().await;
                 }
@@ -350,6 +396,7 @@ impl SandboxLauncher {
                 cgroup,
                 proxy_task,
                 web_task,
+                cdn_task,
                 dir: Some(dir),
                 stderr,
                 started,
@@ -421,6 +468,7 @@ pub struct SandboxProcess {
     cgroup: Option<WorkerCgroup>,
     proxy_task: Option<tokio::task::JoinHandle<()>>,
     web_task: Option<tokio::task::JoinHandle<()>>,
+    cdn_task: Option<tokio::task::JoinHandle<()>>,
     dir: Option<PathBuf>,
     stderr: Option<tokio::task::JoinHandle<Option<String>>>,
     started: Instant,
@@ -448,7 +496,7 @@ impl SandboxProcess {
     }
 
     async fn cleanup(&mut self) {
-        for t in [self.proxy_task.take(), self.web_task.take()].into_iter().flatten() {
+        for t in [self.proxy_task.take(), self.web_task.take(), self.cdn_task.take()].into_iter().flatten() {
             t.abort();
         }
         if let Some(d) = self.dir.take() {
@@ -509,7 +557,7 @@ impl WorkerProcess for SandboxProcess {
 
 impl Drop for SandboxProcess {
     fn drop(&mut self) {
-        for t in [self.proxy_task.take(), self.web_task.take()].into_iter().flatten() {
+        for t in [self.proxy_task.take(), self.web_task.take(), self.cdn_task.take()].into_iter().flatten() {
             t.abort();
         }
         if let Some(d) = self.dir.take() {
@@ -528,7 +576,8 @@ impl WorkerLauncher for SandboxLauncher {
     fn spawn(&self, spec: WorkerSpec) -> BoxFuture<'_, Result<SpawnedWorker, LaunchError>> {
         Box::pin(async move {
             let args = ChildArgs { payload: "worker".into(), ..ChildArgs::default() };
-            let w = self.spawn_child_with_web(args, &spec.resources, spec.llm, spec.web, Vec::new()).await?;
+            let w =
+                self.spawn_child_with_routes(args, &spec.resources, spec.llm, spec.web, spec.cdn, Vec::new()).await?;
             Ok(SpawnedWorker { io: Box::new(w.io), process: Box::new(w.process) })
         })
     }
@@ -552,6 +601,16 @@ impl WorkerLauncher for SandboxLauncher {
     fn revoke_web(&self, user_id: &str) {
         if let Some(w) = &self.web {
             w.revoke_user(user_id);
+        }
+    }
+
+    fn cdn_relay(&self) -> bool {
+        self.cdn.is_some()
+    }
+
+    fn revoke_cdn(&self, user_id: &str) {
+        if let Some(c) = &self.cdn {
+            c.revoke_user(user_id);
         }
     }
 }

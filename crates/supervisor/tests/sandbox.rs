@@ -84,6 +84,7 @@ fn init() -> Init {
         log_level: "info".into(),
         plan: None,
         web: None,
+        cdn_relay: false,
         delegation_id: None,
     }
 }
@@ -175,8 +176,14 @@ cgroup_root = "/sys/fs/cgroup/synco-l06-inexistant"
 async fn mode_insecure_processus_separe() {
     let run = run_dir();
     let l = launcher(&run, Mode::Insecure, no_proxy()).await;
-    let spec =
-        WorkerSpec { session_id: "sess1".into(), user_id: "user1".into(), resources: limits(), llm: None, web: None };
+    let spec = WorkerSpec {
+        session_id: "sess1".into(),
+        user_id: "user1".into(),
+        resources: limits(),
+        llm: None,
+        web: None,
+        cdn: None,
+    };
     let args = synco_ai_runtime::sandbox::ChildArgs { payload: "worker".into(), ..Default::default() };
     let started = Instant::now();
     let mut w = l.spawn_child(args, &spec.resources, None, vec![]).await.unwrap();
@@ -429,6 +436,65 @@ async fn proxy_web_joint_depuis_le_bac_a_sable() {
     assert_eq!(web.revoke_user("u1"), 0, "socket déjà fermé avec son worker");
 }
 
+/// Relais `cdn` (L15-cdn, 10 §4.3) : le worker isolé joint `cdn.sock` (monté avec `llm.sock`) ; la lecture part
+/// vers le transport du superviseur (simulé : aucun appel réseau) ; sans route cdn, aucun socket ; une révocation
+/// de délégation ferme le socket.
+#[tokio::test]
+#[ignore = "noyau : espaces de noms, cgroup délégué (tests/sandbox-host.sh)"]
+async fn relais_cdn_joint_depuis_le_bac_a_sable() {
+    use synco_ai_runtime::launcher::BoxFuture;
+    use synco_ai_runtime::sandbox::cdn_proxy::{CdnFailure, CdnProxy, CdnQuotas, CdnRoute, CdnTransport};
+
+    struct Fake;
+    impl CdnTransport for Fake {
+        fn get(
+            &self,
+            path: String,
+            _ticket: Zeroizing<String>,
+            _max: usize,
+        ) -> BoxFuture<'_, Result<axum::body::Bytes, CdnFailure>> {
+            Box::pin(async move { Ok(axum::body::Bytes::from(format!("objet{path}"))) })
+        }
+    }
+    const ID: &str = "0b7a2d8e-5b1f-4f55-8a33-2e4f5a6b7c8d";
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let claims = serde_json::json!({ "op": "down", "fid": ID, "iat": now, "exp": now + 60 }).to_string();
+    let ticket = format!("sct1.k.{}.c2ln", synco_e2ee::encoding::b64u(claims.as_bytes()));
+    let cdn = CdnProxy::with_parts(CdnQuotas::default(), Arc::new(Fake), Duration::from_secs(20));
+    let run = run_dir();
+    let l = launcher(&run, Mode::Sandboxed, no_proxy()).await.with_cdn(Some(Arc::clone(&cdn)));
+    let llm = Some(LlmRoute {
+        provider: "openai".into(),
+        base_url: "https://api.example.com/v1".into(),
+        budget: LlmBudget::default(),
+    });
+    let case = |route: Option<CdnRoute>| {
+        let l = &l;
+        let llm = llm.clone();
+        let ticket = ticket.clone();
+        async move {
+            let args = synco_ai_runtime::sandbox::ChildArgs {
+                payload: "selftest".into(),
+                test: Some("cdn".into()),
+                test_args: vec![format!("/v1/files/{ID}"), ticket],
+                ..Default::default()
+            };
+            let RawWorker { mut io, mut process } =
+                l.spawn_child_with_routes(args, &limits(), llm, None, route, vec![]).await.unwrap();
+            let mut line = String::new();
+            let _ = tokio::time::timeout(Duration::from_secs(30), io.read_to_string(&mut line)).await;
+            let _ = process.wait().await;
+            line
+        }
+    };
+    let ok = case(Some(CdnRoute::new("u1", 1800))).await;
+    assert!(ok.contains("status=200") && ok.contains(&format!("objet/v1/files/{ID}")), "{ok}");
+    let none = case(None).await;
+    assert!(none.contains("error="), "sans route cdn, aucun socket : {none}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(cdn.revoke_user("u1"), 0, "socket déjà fermé avec son worker");
+}
+
 /// Vrai worker (bouchon de protocole) par `WorkerLauncher::spawn` : PID 1 de son espace de noms,
 /// protocole complet ; mesure du coût (lancement → `ready`, mémoire d'un worker vide).
 #[tokio::test]
@@ -479,8 +545,14 @@ async fn vrai_worker_et_cout() {
     let (rss, pss, nprocs) = rss_pss[n / 2];
     eprintln!("COUT processus par worker : {nprocs} (assistant + worker) ; RSS {rss} Kio, PSS {pss} Kio");
     // Interface du superviseur.
-    let spec =
-        WorkerSpec { session_id: "sess1".into(), user_id: "user1".into(), resources: limits(), llm: None, web: None };
+    let spec = WorkerSpec {
+        session_id: "sess1".into(),
+        user_id: "user1".into(),
+        resources: limits(),
+        llm: None,
+        web: None,
+        cdn: None,
+    };
     let mut spawned = l.spawn(spec).await.unwrap();
     pipe::write_json(&mut spawned.io, &SupervisorMsg::Init(Box::new(init()))).await.unwrap();
     assert!(matches!(read_worker(&mut spawned.io).await, WorkerMsg::Ready(_)));

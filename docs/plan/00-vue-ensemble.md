@@ -23,6 +23,7 @@ Les tensions relevées et non tranchées sont les questions Q11 à Q17 (§6).
 | [09-limites-et-valeurs-par-defaut.md](09-limites-et-valeurs-par-defaut.md) | Propositions chiffrées pour D4 et D6, autres plafonds |
 | [12-plan-action.md](12-plan-action.md) | Plan d'action (format, chiffrement, types d'action, validation, états, exécution, verrou `ask`), mode autonome, politiques d'org des fonctionnalités IA ; figé par L00f (C1, PC34 à PC43), amendé par PC44 à PC48 puis PC54 à PC58 |
 | [13-artefacts.md](13-artefacts.md) | Fichiers texte envoyés par l'agent dans la conversation (artefacts) : outil `send_file`, chiffrement sous `CK`, stockage `AiChatArtifact`, routes, trame `artifact`, affichage sans HTML, enregistrement dans un espace ; figé par L00g (PC71, PC72, PC77) |
+| [14-rotation-des-cles.md](14-rotation-des-cles.md) | Rotation des clés de salon et d'espace après un retrait (versions, rotation exigée, bail, chaîne `skc1`, écritures bloquées, runtime) et `CK` liée à l'org (`aiconv:<orgId>:<sessionId>`) ; figé par L21 + L00h (PC101, PC81), amende 03, 04 et 07 ; décisions D1 à D4 en §11 |
 | [vectors/README.md](vectors/README.md) | Vecteurs de test à produire par L01 et L02 ; vecteurs figés par L00f (`mandate-v2.json`, `action-plan.json`) et par L00g (`artifacts.json`) |
 | [exemples/](exemples/) | Exemples calculés (non normatifs) qui illustrent chaque format |
 

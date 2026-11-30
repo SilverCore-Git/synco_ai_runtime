@@ -65,6 +65,9 @@ Clés publiques non chiffrées en base : publiques par nature, comparées telles
 
 ## 3. Délégations, entrées, autorisations, clé de conversation
 
+**Amendé par 14 §9 (L21 + L00h, 2026-11-30)** : `ThreadKey.version`, `Thread.keyVersion`, `Message.keyVersion`,
+`AiConversationKey.envelopeCtxVersion`, et les modèles `E2eeKeyRotation`, `E2eeKeyRotationCopy`, `E2eeKeyChainLink`.
+
 ```prisma
 // Délégation d'un utilisateur vers un runtime (docs/plan/03). Le contenu (wrap, signature,
 // entrées) est opaque pour l'API : elle ne peut ni le vérifier ni le fabriquer.

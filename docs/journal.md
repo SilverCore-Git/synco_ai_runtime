@@ -1645,3 +1645,30 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   borne des mentions (superviseur) ; filtre `rt1:` et borne des mentions (worker) → un test échoue.
 - **Ouvert** : un salon `rt1` réinitialisé puis reposé garde `envelopeResetAt` (marque historique) : avec la règle
   PC109 telle quelle, l'agent n'y ajoute plus de membres (à confirmer).
+
+## L21 + L00h (spec) : rotation des clés après retrait, CK liée à l'org, 2026-11-30
+
+- **Fait** : `docs/plan/14-rotation-des-cles.md` (nouveau, normatif) ; vecteurs figés
+  `docs/plan/vectors/key-rotation.json` (README §7) ; renvois dans 00, 03 (§2, §6.2, §8), 04 (§4.3) et 07 (§3).
+  Aucun code applicatif.
+- **Conception L21** : clés de salon versionnées (`ThreadKey.version`, une ligne par membre, unicité inchangée ;
+  `Thread.keyVersion`, `Message.keyVersion`) ; tout retrait crée une rotation exigée (`E2eeKeyRotation`) dans la
+  transaction du retrait ; écritures refusées sous l'ancienne version tant qu'elle n'est pas faite
+  (`409 key_rotation_required`) ; rotation par l'appareil humain qui retire, sinon par le prochain qui écrit ; bail
+  par `updateMany` conditionné, époque, copies préparées puis commit transactionnel avec complétude ; maillon
+  `skc1` (`K_{n-1}` sous `K_n`) : l'historique se relit par la chaîne, les anciennes copies par membre sont
+  supprimées ; enveloppe FC4 obligatoire pour une version ≥ 2 ; runtime : entrées `thread` de version ≥ 1, route du
+  canal `GET /e2ee/key-chain/…`, remontée de chaîne par le superviseur, aucune rotation par le runtime en v1.
+- **Conception L00h** : enveloppe FC4 de la `CK` sur `aiconv:<orgId>:<sessionId>` (`envelopeCtxVersion = 2`),
+  mise à niveau des anciennes `CK` par le propriétaire, registre `rt-conv` en lecture seule (repli).
+- **Constats dans le code (lecture seule)** : `ThreadView.vue:440` épingle la clé du salon sans vérifier son
+  enveloppe FC4 (seul `fileKeys.ts:57` le fait) ; l'app ne lit que la dernière version d'une clé d'espace
+  (`fileKeys.ts:64`, `GET /api/spaces/:id/key`), donc une rotation d'espace par la route actuelle rendrait les
+  anciens fichiers illisibles ; `Message` n'a pas de version de clé.
+- **Vérifié** : vecteurs générés par `node:crypto` (code jetable hors du dépôt) et revérifiés indépendamment en
+  WebCrypto : 94 vérifications, 0 échec ; mutation de deux `expect` détectée ; JSON de `docs/plan` valides ;
+  liens relatifs de `docs/plan` vérifiés ; hook `check-secrets` passé à chaque commit. Aucun fichier Rust modifié.
+- **Décisions ouvertes** (14 §11, options recommandées appliquées d'ici là) : D1 moment de la rotation (C),
+  D2 rotation par le runtime (A, non), D3 anciens clients (A, version minimale puis interrupteur), D4 clés
+  concernées par un départ de l'org (A, toutes).
+- **Suite** : lot de code combiné L21c (API, app, runtime), plan et mutations en 14 §12.

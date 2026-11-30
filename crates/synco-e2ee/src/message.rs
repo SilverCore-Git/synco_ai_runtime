@@ -236,6 +236,46 @@ pub fn agent_message_text(text: &str, mention_user_ids: &[&str]) -> Result<Strin
     Ok(out)
 }
 
+/// Plages de points de code refusées dans un texte écrit par l'agent (PC111) : **mêmes** plages que
+/// `hiddenChars.ts` de l'app (`hasHiddenChars`), vérifiées point de code par point de code contre le code
+/// réel de l'app (`docs/plan/vectors/hidden-chars.json`).
+const HIDDEN_RANGES: [(u32, u32); 19] = [
+    (0x0000, 0x0008),
+    (0x000b, 0x001f),
+    (0x007f, 0x009f),
+    (0x00ad, 0x00ad),
+    (0x034f, 0x034f),
+    (0x061c, 0x061c),
+    (0x115f, 0x1160),
+    (0x17b4, 0x17b5),
+    (0x180b, 0x180f),
+    (0x200b, 0x200f),
+    (0x2028, 0x202e),
+    (0x2060, 0x206f),
+    (0x3164, 0x3164),
+    (0xfe00, 0xfe0d),
+    (0xfeff, 0xfeff),
+    (0xffa0, 0xffa0),
+    (0xfff9, 0xfffb),
+    (0xe0000, 0xe007f),
+    (0xe0100, 0xe01ef),
+];
+
+/// Vrai si `c` est un caractère de contrôle (hors `\n` et `\t`), invisible, bidirectionnel ou « tag » :
+/// refusé dans un texte écrit par l'agent (PC111), sans nettoyage.
+#[must_use]
+pub fn is_hidden_char(c: char) -> bool {
+    let cp = u32::from(c);
+    HIDDEN_RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp))
+}
+
+/// Vrai si le texte contient un caractère refusé ([`is_hidden_char`]) : le worker abandonne alors
+/// l'action avant toute demande de signature (`hasHiddenChars` de l'app, mêmes plages).
+#[must_use]
+pub fn has_hidden_chars(text: &str) -> bool {
+    text.chars().any(is_hidden_char)
+}
+
 /// Identifiants des jetons de mention `<@:id>` du texte, dans l'ordre, sans doublon : exactement les
 /// références `user` qu'extrait l'app (`REFERENCE_TOKEN_REGEX` de `useReferences.ts`, `id` en
 /// `[A-Za-z0-9_-]+`, recherche de gauche à droite sans chevauchement). Aucune borne ici : l'appelant

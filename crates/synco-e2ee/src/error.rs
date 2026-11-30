@@ -57,6 +57,11 @@ pub enum Error {
     PlanInvalid,
     /// Appel d'exécution refusé par le verrou de 12 §8.4 (condensat ou `refs`).
     ActionNotAccepted,
+    /// Fichier E2EE v2 illisible : en-tête, clé emballée, morceau (tag GCM) ou taille.
+    FileUnusable,
+    /// Fichier E2EE v3 dont le manifeste authentifié ne correspond pas à l'enregistrement (nom, taille) : contenu
+    /// peut-être substitué par le serveur (FC11).
+    FileSubstituted,
 }
 
 impl Error {
@@ -89,6 +94,8 @@ impl Error {
             Self::UrlInvalid => "url_invalid",
             Self::PlanInvalid => "plan_invalid",
             Self::ActionNotAccepted => "action_not_accepted",
+            Self::FileUnusable => "file_unusable",
+            Self::FileSubstituted => "file_substituted",
         }
     }
 }

@@ -172,6 +172,11 @@ pub struct ApiState {
     pub message_posts: Vec<Value>,
     /// Messages `rt1:` de ce même utilisateur vers ce runtime (`authoredByRuntime`).
     pub runtime_authored: Vec<String>,
+    /// Fichiers lisibles (`POST /e2ee/files/:id/download`, L15-cdn) : réponse servie par identifiant, ou erreur
+    /// `{ "error": code }` (statut 403).
+    pub file_downloads: BTreeMap<String, Value>,
+    /// Corps reçus par `POST /e2ee/files/:id/download` : `(fileId, corps)`.
+    pub file_download_posts: Vec<(String, Value)>,
     next_obj: u64,
 }
 
@@ -405,6 +410,17 @@ impl FakeApi {
                 }
                 st.envelopes.push(((*tid).to_owned(), json.clone()));
                 (200, json!({ "threadId": tid, "updated": 1 }))
+            }),
+            ("POST", ["e2ee", "files", fid, "download"]) => self.with(|st| {
+                st.file_download_posts.push(((*fid).to_owned(), json.clone()));
+                if !lease_ok(st, &json) {
+                    return err(409, "lease_conflict");
+                }
+                match st.file_downloads.get(*fid) {
+                    Some(v) if v.get("error").is_some() => (403, v.clone()),
+                    Some(v) => (200, v.clone()),
+                    None => err(403, "out_of_scope"),
+                }
             }),
             ("GET", ["e2ee", "messages", mid]) => self.with(|st| {
                 let Some(m) = st.thread_messages.iter().find(|m| m["id"] == *mid).cloned() else {
@@ -1060,6 +1076,7 @@ pub fn init(epoch: u64) -> Init {
         log_level: "info".into(),
         plan: None,
         web: None,
+        cdn_relay: false,
         delegation_id: None,
     }
 }

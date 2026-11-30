@@ -261,20 +261,65 @@ dans le bac à sable, par exemple par une faille de l'analyse HTML) pourrait fai
 hors liste, ni les clés des autres workers. Durcissement possible, non retenu en v1 : contrôle de
 provenance recopié dans le superviseur pour les URL issues de `/search`.
 
-### 4.3 Relais `cdn` (L00i ; catalogue L14 §5.2 ; étape 2, livrée avec le proxy `web` par L15-web)
+### 4.3 Relais `cdn` (L00i ; catalogue L14 §5.2 ; étape 2, **réalisée par L15-cdn**, 2026-11-30)
 
 **v1 (étape 1)** : `read_file` est **appareil seulement** (retiré du manifeste du runtime, 04 §4.2) ; le
-worker garde `tool_unavailable_in_runtime` pour les outils de fichiers (06 §9).
+worker garde `tool_unavailable_in_runtime` pour les outils de fichiers (06 §9). Sans `[cdn] base_url`, c'est
+encore le cas.
 
-**Étape 2** : socket `/run/synco/cdn.sock`, même mécanique, une seule requête admise :
-`GET /object` avec les en-têtes `x-synco-object` (chemin d'objet rendu par
-`POST /api/runtime/v1/e2ee/files/:fileId/download`, 04 §4.3) et `x-synco-cdn-ticket` (ticket `down` de la
-même réponse). Le superviseur appelle **seulement** le CDN de sa configuration (`[cdn] base_url`, hôte
-fixe, jamais une URL fournie par l'API ou le worker) avec la route de téléchargement d'objet de
-`synco_cdn` (chemin exact fixé par L15-web d'après `synco_cdn`), corps ≤ 256 Kio + 4 Kio (chiffré et
-étiquettes), connexion 10 s, total 20 s ; 20 lectures par fenêtre et par worker, 100 par worker. Le
-worker déchiffre (clé du fichier déballée sous la clé d'espace déléguée) et enveloppe le texte en
-`<untrusted source="file:<id>">`. Erreurs : `cdn_refused`, `cdn_too_large`, `cdn_timeout`, `cdn_status`.
+**Étape 2** (réalisée) : socket `<run_dir>/w-<n>-<pid>/cdn.sock` (`0600`), monté sous `/run/synco/cdn.sock` à côté
+de `llm.sock` **seulement** si `[cdn] base_url` est valide (`init.cdnRelay = true`, 06 §3). Même mécanique que le
+proxy `web` (§4.2) : HTTP/1.1 clair, places prises **après** `accept` (2 connexions par worker, 8 pour le
+runtime ; sans place : `429`), une seule requête admise, `GET /object` (autre chemin → `404`, autre méthode →
+`405`, `cdn_refused`), avec **deux** en-têtes, sans corps :
+
+| En-tête | Contrôle du superviseur |
+|---|---|
+| `x-synco-object` | exactement `/v1/files/<uuid minuscule>` (`objectPath` rendu par `POST /api/runtime/v1/e2ee/files/:fileId/download`, 04 §4.3) ; ni requête, ni segment, ni URL absolue |
+| `x-synco-cdn-ticket` | ticket `sct1.<kid>.<contenu>.<signature>` (≤ 2 Kio, `[A-Za-z0-9._-]`), `op = down`, `fid` = l'objet demandé, non expiré, **vie ≤ 60 s** (`exp − iat`) ; la signature n'est pas vérifiée ici : le CDN la vérifie avec la clé publique de l'API |
+
+Le superviseur appelle **seulement** l'hôte de `[cdn] base_url` (`https`, port 443, nom public, sans chemin,
+identifiants ni requête ; jamais une URL fournie par l'API ou le worker) : `GET <base>/v1/files/<uuid>` avec
+`Authorization: Bearer <ticket>` (route `GET /v1/files/{fid}` de `synco_cdn/docs/plan/03-protocole.md`, ticket
+`down`, plage ignorée : l'objet est lu en entier), `Accept-Encoding: identity`, sans cookie, sans redirection,
+résolution publique seulement (`PublicOnlyResolver`, comme le mandataire LLM), sans mandataire. Corps ≤ 256 Kio +
+4 Kio (au-delà, `cdn_too_large`), connexion 10 s, total 20 s. Le CDN ne rend que du chiffré opaque
+(`application/octet-stream`). Quotas : **20 lectures par fenêtre** de `maxTurnDurationSecs` et **100 par worker**
+(`[cdn.quotas] per_window`, `per_worker`) ; au-delà, `429 cdn_refused`, sans appel sortant.
+
+**Révocation.** La fermeture de la délégation du propriétaire (`delegation.revoked`, remplacement ou retrait de
+la délégation, `revoke_user_delegation`) ferme le socket `cdn` de ses workers **avant** l'arrêt de ceux-ci :
+requêtes en cours coupées (`503 cdn_refused`), connexions suivantes refusées (socket retiré). Une révocation reçue
+**entre** la décision de monter le socket et son service (course au lancement) empêche le socket d'être servi.
+Le CDN de la configuration est ajouté aux hôtes que `web_fetch` refuse.
+
+**Codes rendus** (`{ "error", "status"? }`) : `cdn_refused` (requête mal formée, chemin, méthode, ticket refusé,
+quota, révocation, connexion sans place : seul le statut HTTP les distingue), `cdn_too_large` (413), `cdn_timeout`
+(504), `cdn_status` (502 ; `status` = statut du CDN, absent si le CDN est injoignable). Journaux et métriques :
+aucun ticket ni chemin d'objet, codes et comptes seulement (P9).
+
+**Worker (`read_file`, `tools/files.rs`).** (1) `POST /e2ee/files/:fileId/download` `{ leaseEpoch }` : l'API
+contrôle porte d'outil, org, accès actuel, entrée `space:<id>` de la version de la clé du fichier, taille ≤ 256
+Kio, et rend le ticket ; (2) rien n'est lu pour un fichier qui n'est pas du texte (`isTextFile` de l'app, code
+`not_text`) ni plus gros que la borne (`file_too_large`) ; (3) clé d'espace **de la version annoncée** (sinon
+`awaiting_key`), clé du fichier déballée, manifeste authentifié dont le nom doit être `originalName`
+(`file_substituted`, FC11) ; (4) `GET /object` sur `cdn.sock`, taille reçue = taille annoncée ; (5) déchiffrement de
+tous les morceaux avant toute sortie (`file_unreadable` au moindre écart) ; (6) UTF-8 coupé à `maxBytes` (≤ 256
+Kio) sans couper un caractère ; résultat `{ id, name, spaceId, version, content, truncated }` (plus
+`"legacyFormat": true` pour un fichier à l'ancien format, voir **Limites** ci-dessous), enveloppé
+`<untrusted source="file:<id>">` (texte de tiers : la garde de fuite du proxy `web` le compte). `read_file` n'est
+**proposé** au modèle que si `init.cdnRelay`. `create_file`, `create_folder` et `update_text_file` restent à
+l'appareil : le relais ne sait que **lire** (une seule requête admise ; aucune route d'envoi sur le canal).
+
+**Limites de la liaison du contenu (`read_file`).** (a) Un fichier à l'**ancien format** (clé emballée sans le
+préfixe `v3:`) n'a pas de manifeste : ni son nom, ni sa taille, ni son identifiant ne sont liés à son contenu ;
+seule l'authenticité des morceaux (AES-GCM, ordre, dernier morceau) est prouvée. Le résultat porte alors
+`"legacyFormat": true` pour que l'agent et l'utilisateur sachent que la substitution par un autre fichier de
+l'espace n'est pas détectable (FC11 ne s'applique pas). (b) Le manifeste v3 lie le **nom** et la **taille du
+clair** (et le `fileUid` aux AAD des morceaux), mais **ni le `fileId` de l'enregistrement ni le `workspaceId`** :
+un fichier v3 valide de la même clé d'espace présenté sous un autre enregistrement de même nom serait accepté.
+Limite assumée, bornée par le contrôle d'accès de l'API (même espace, appartenance actuelle exigée aussi du
+propriétaire du fichier, entrée de clé déléguée) ; la lier exigerait un nouveau format de manifeste côté app.
 
 ### 4.4 Garde de fuite et provenance (worker ; PC93)
 

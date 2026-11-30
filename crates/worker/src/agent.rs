@@ -39,7 +39,7 @@ use crate::metrics::Counters;
 use crate::provider::{
     self, ChatMessage, ChatRequest, ChatToolCall, FinishReason, LlmAdapter, LlmError, LlmEvent, ToolDef, Usage,
 };
-use crate::tools::{self, Decision, Outcome, ToolCtx, ToolSpec, web};
+use crate::tools::{self, Decision, Outcome, ToolCtx, ToolSpec, files, web};
 use crate::transcript::{self, Message, PendingToolCall, Role, ToolCall, ToolStatus};
 
 /// Résultat d'un outil dont l'exécution a été interrompue (08 §5, texte exact de la spec).
@@ -220,6 +220,8 @@ struct Agent {
     last_metrics: Instant,
     /// Socket du proxy `web` (`init.web.available`, à côté de `llm.sock`), fermé dès un `web_unavailable`.
     web_socket: Option<PathBuf>,
+    /// Socket du relais `cdn` (`init.cdnRelay`, à côté de `llm.sock`) : lecture des fichiers d'espace.
+    cdn_socket: Option<PathBuf>,
     /// Noms des membres pour la garde de fuite (`GET …/web-guard/names`, lus une fois par worker).
     web_names: Option<Vec<String>>,
 }
@@ -243,6 +245,9 @@ impl Agent {
             .filter(|w| w.available)
             .and(socket.as_ref())
             .map(|s| s.with_file_name(web::WEB_SOCKET_NAME));
+        // Le socket `cdn` n'existe que si le superviseur l'a monté (`[cdn] base_url`).
+        let cdn_socket =
+            init.cdn_relay.then_some(()).and(socket.as_ref()).map(|s| s.with_file_name(files::CDN_SOCKET_NAME));
         Self {
             link,
             api,
@@ -277,6 +282,7 @@ impl Agent {
             lease_lost: Arc::new(AtomicBool::new(false)),
             last_metrics: Instant::now(),
             web_socket,
+            cdn_socket,
             web_names: None,
             init,
         }
@@ -476,6 +482,8 @@ impl Agent {
         self.llm_tools.retain(|t| match t.name.as_str() {
             web::WEB_SEARCH => available,
             web::WEB_FETCH => available && fetch,
+            // Sans relais `cdn` (ou après sa fermeture), `read_file` reste à l'appareil.
+            files::READ_FILE => self.cdn_socket.is_some(),
             _ => true,
         });
     }
@@ -1042,15 +1050,16 @@ impl Agent {
         Ok(())
     }
 
-    /// Étiquette `<untrusted>` de l'outil qui a produit le résultat de l'appel `call_id`, s'il en a une.
-    fn untrusted_source(&self, call_id: &str) -> Option<&str> {
-        let name = self
-            .messages
-            .iter()
-            .flat_map(|m| m.tool_calls.iter())
-            .find(|tc| tc.id == call_id)
-            .map(|tc| tc.name.as_str())?;
-        self.spec(name)?.untrusted.as_deref()
+    /// Étiquette `<untrusted>` de l'outil qui a produit le résultat de l'appel `call_id`, s'il en a une. Un
+    /// fichier lu porte son identifiant : `file:<id>` (10 §4.3).
+    fn untrusted_source(&self, call_id: &str) -> Option<String> {
+        let call = self.messages.iter().flat_map(|m| m.tool_calls.iter()).find(|tc| tc.id == call_id)?;
+        let label = self.spec(&call.name)?.untrusted.as_deref()?;
+        let file = (call.name == files::READ_FILE)
+            .then(|| call.arguments.get("fileId").and_then(Value::as_str))
+            .flatten()
+            .filter(|id| runtime_protocol::ids::is_identifier(id));
+        Some(file.map_or_else(|| label.to_owned(), |id| format!("{label}:{id}")))
     }
 
     fn spec(&self, name: &str) -> Option<&ToolSpec> {
@@ -1255,7 +1264,7 @@ impl Agent {
                     let source = m.tool_call_id.as_deref().and_then(|id| self.untrusted_source(id));
                     out.push(ChatMessage::Tool {
                         tool_call_id: m.tool_call_id.clone().unwrap_or_default(),
-                        content: source.map_or(content.clone(), |s| crate::untrusted::wrap_untrusted(s, &content)),
+                        content: source.map_or(content.clone(), |s| crate::untrusted::wrap_untrusted(&s, &content)),
                     });
                 }
             }
@@ -1667,8 +1676,13 @@ impl Agent {
             let socket = self.web_socket.as_deref().filter(|_| !fetch_off);
             return web::execute(socket, &spec.name, args).await;
         }
-        let ctx =
-            ToolCtx { api: &self.api, lease_epoch: self.init.lease_epoch, user_id: &self.init.user_id, plan: None };
+        let ctx = ToolCtx {
+            api: &self.api,
+            lease_epoch: self.init.lease_epoch,
+            user_id: &self.init.user_id,
+            plan: None,
+            cdn_socket: self.cdn_socket.as_deref(),
+        };
         tools::execute(&ctx, spec, args).await
     }
 

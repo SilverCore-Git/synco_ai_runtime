@@ -148,6 +148,7 @@ pub async fn launch(rt: &Arc<Runtime>, session_id: &str) -> Result<(), &'static 
             pids_max: l.worker_pids_max,
         },
         web: None,
+        cdn: None,
         llm,
     };
     // Outils web (10 §4.2, 12 §11.2) : bail `webAllowed` ET proxy configuré ET route LLM (le socket vit à
@@ -158,8 +159,16 @@ pub async fn launch(rt: &Arc<Runtime>, session_id: &str) -> Result<(), &'static 
         provider: web.map(|w| w.provider.to_owned()),
         fetch: web.is_some_and(|w| w.fetch),
     });
+    // Relais CDN (10 §4.3) : lanceur configuré ET route LLM (le socket vit à côté de `llm.sock`).
+    let cdn = rt.launcher.cdn_relay() && spec.llm.is_some();
+    init.cdn_relay = cdn;
     let spec = WorkerSpec {
         web: web.map(|_| crate::sandbox::web_proxy::WebRoute {
+            user_id: user_id.clone(),
+            window_secs: init.limits.max_turn_duration_secs,
+            granted_at,
+        }),
+        cdn: cdn.then(|| crate::sandbox::cdn_proxy::CdnRoute {
             user_id: user_id.clone(),
             window_secs: init.limits.max_turn_duration_secs,
             granted_at,

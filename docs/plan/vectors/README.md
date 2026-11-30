@@ -416,3 +416,18 @@ réécrites à part) ; une mutation de deux `expect` a bien été détectée. Cl
 
 Rejoués sans modification par le lot de code L21c : crate et superviseur (`chainCases`, `walk`,
 `conversationKey`), app (tout sauf `writeCases` et `commitCases`), API (`writeCases`, `commitCases`).
+
+### 6.4 `hidden-chars.json` (PC111, L15-cdn)
+
+Plages de points de code refusées par `hasHiddenChars` de l'app (`hiddenChars.ts`), calculées en testant les
+`0x110000` points de code avec le code réel, et exemples. Généré par
+`crates/synco-e2ee/tests/ts/gen-hidden-chars.ts`, rejoué par `cargo test -p synco-e2ee --test hidden_chars` (chaque
+point de code) : le pré-contrôle du worker refuse exactement les mêmes caractères que l'app.
+
+### 6.5 `file-v2.json` (10 §4.3, L15-cdn)
+
+Fichiers E2EE v3 et anciens (un ou plusieurs morceaux, fichier vide) produits par le code réel de l'app
+(`fileKeyV3.ts`, `chunkedCryptoCore.ts`, `crypto.ts#wrapFileKey`), et cas refusés (mauvaise clé d'espace, `fileUid`
+altéré, nom ou taille du manifeste différents, morceau altéré, échangé, retiré ou ajouté, mauvais `iv`). Les IV sont
+aléatoires côté app : valeurs produites une fois. Généré par `crates/synco-e2ee/tests/ts/gen-file-vectors.ts`, rejoué
+par `cargo test -p synco-e2ee --test file_v2` et par les tests de `read_file` du worker (`tests/files.rs`).

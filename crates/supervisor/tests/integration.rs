@@ -914,6 +914,86 @@ async fn relais_signed_request_borne_et_decoupe() {
 }
 
 // ---------------------------------------------------------------------------
+// Relais CDN (L15-cdn, 10 §4.3) : init.cdnRelay, route du worker, fermeture à la révocation de délégation
+// ---------------------------------------------------------------------------
+
+/// Lanceur qui annonce un relais CDN : garde la route donnée au worker, l'`init` reçu et les révocations.
+#[derive(Default)]
+struct CdnProbe {
+    specs: std::sync::Mutex<Vec<(Option<synco_ai_runtime::sandbox::cdn_proxy::CdnRoute>, bool)>>,
+    revoked: std::sync::Mutex<Vec<String>>,
+    relay: bool,
+    inits: std::sync::Mutex<Vec<bool>>,
+}
+
+/// Lanceur de sonde (type local : `WorkerLauncher` n'est pas implémentable pour `Arc<_>`).
+struct CdnLauncher(Arc<CdnProbe>);
+
+impl WorkerLauncher for CdnLauncher {
+    fn spawn(&self, spec: WorkerSpec) -> BoxFuture<'_, Result<SpawnedWorker, LaunchError>> {
+        Box::pin(async move {
+            self.0.specs.lock().unwrap().push((spec.cdn.clone(), spec.llm.is_some()));
+            let (ours, theirs) = tokio::io::duplex(1 << 20);
+            let me = Arc::clone(&self.0);
+            let task = tokio::spawn(async move {
+                let (mut rd, _wr) = tokio::io::split(theirs);
+                let SupervisorMsg::Init(init) = read(&mut rd).await else { panic!("init attendu") };
+                me.inits.lock().unwrap().push(init.cdn_relay);
+                // Garde le worker en vie jusqu'à son arrêt.
+                std::future::pending::<()>().await;
+            });
+            Ok(SpawnedWorker { io: Box::new(ours), process: Box::new(Task(Some(task))) })
+        })
+    }
+    fn name(&self) -> &'static str {
+        "cdn-probe"
+    }
+    fn cdn_relay(&self) -> bool {
+        self.0.relay
+    }
+    fn revoke_cdn(&self, user_id: &str) {
+        self.0.revoked.lock().unwrap().push(user_id.to_owned());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relais_cdn_route_init_et_revocation_de_delegation() {
+    // Lanceur sans relais : aucune route cdn, `cdnRelay` faux.
+    let off = Arc::new(CdnProbe::default());
+    let env = setup_with(Arc::new(CdnLauncher(Arc::clone(&off)))).await;
+    wait_until("délégations traitées", || env.api.with(|st| st.delegation_status.len() == 2)).await;
+    authorize(&env).await;
+    env.api.push(json!({ "type": "conversation.wake", "sessionId": SESSION, "authId": AUTH, "reason": "inbox" }));
+    wait_until("worker lancé sans relais", || off.inits.lock().unwrap().len() == 1).await;
+    assert_eq!(off.inits.lock().unwrap().as_slice(), [false]);
+    assert!(off.specs.lock().unwrap().iter().all(|(cdn, _)| cdn.is_none()));
+    synco_ai_runtime::app::shutdown(&env.running.runtime).await;
+
+    // Lanceur avec relais : `cdnRelay` vrai seulement avec une route LLM (le socket vit à côté de llm.sock) ;
+    // route au nom du propriétaire, fenêtre de maxTurnDurationSecs.
+    let on = Arc::new(CdnProbe { relay: true, ..CdnProbe::default() });
+    let env = setup_with(Arc::new(CdnLauncher(Arc::clone(&on)))).await;
+    wait_until("délégations traitées", || env.api.with(|st| st.delegation_status.len() == 2)).await;
+    authorize(&env).await;
+    env.api.push(json!({ "type": "conversation.wake", "sessionId": SESSION, "authId": AUTH, "reason": "inbox" }));
+    wait_until("worker lancé avec relais", || on.inits.lock().unwrap().len() == 1).await;
+    let (route, has_llm) = on.specs.lock().unwrap()[0].clone();
+    assert_eq!(on.inits.lock().unwrap().as_slice(), [has_llm], "cdnRelay = relais ET route LLM");
+    assert_eq!(route.is_some(), has_llm);
+    if let Some(r) = route {
+        assert_eq!(r.user_id, USER);
+        assert!(r.window_secs > 0);
+    }
+    // Révocation de la délégation : le relais du propriétaire est fermé AVANT l'arrêt des workers.
+    assert!(on.revoked.lock().unwrap().is_empty());
+    env.api.push(
+        json!({ "type": "delegation.revoked", "userId": USER, "delegationId": "d-good", "reason": "user_revoked" }),
+    );
+    wait_until("relais fermé à la révocation", || on.revoked.lock().unwrap().iter().any(|u| u == USER)).await;
+    synco_ai_runtime::app::shutdown(&env.running.runtime).await;
+}
+
+// ---------------------------------------------------------------------------
 // Une délégation révoquée ne « ressuscite » pas (chargement en cours)
 // ---------------------------------------------------------------------------
 

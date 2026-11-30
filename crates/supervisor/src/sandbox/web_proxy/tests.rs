@@ -630,3 +630,34 @@ fn adresses_de_l_hote_lues_dans_proc() {
     assert!(v6.contains(&"2001:db8::1".parse::<IpAddr>().expect("ip")));
     assert_eq!(v6.len(), 1);
 }
+
+#[tokio::test]
+async fn connexions_muettes_fermees_et_places_rendues() {
+    use tokio::io::AsyncReadExt as _;
+    let mut resolver = FakeResolver::default();
+    resolver.0.insert("www.exemple.org".into(), vec!["93.184.215.14".parse().expect("ip")]);
+    let proxy = WebProxy::with_parts(
+        Some(service(SearchProvider::Searxng, "http://127.0.0.1:9", None)),
+        &WebSettings::default(),
+        Vec::new(),
+        Arc::new(resolver),
+        Arc::new(FakeTransport::default()),
+    )
+    .expect("proxy");
+    let dir = tempfile::tempdir().expect("dossier");
+    let socket = dir.path().join(WEB_SOCKET_NAME);
+    let listener = tokio::net::UnixListener::bind(&socket).expect("socket");
+    let _task = proxy.serve(listener, socket.clone(), WebRoute::new("u1", 60));
+    let mut mute = Vec::new();
+    for _ in 0..CONNECTIONS_PER_WORKER {
+        mute.push(tokio::net::UnixStream::connect(&socket).await.expect("connexion"));
+    }
+    for s in &mut mute {
+        let mut buf = [0u8; 64];
+        within("connexion muette non fermée", async { while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {} })
+            .await;
+    }
+    let page = json!({ "url": "https://www.exemple.org/x" });
+    let served = within("place non rendue", post(&socket, "/fetch", &page)).await;
+    assert_eq!(served.0, 200, "places rendues après la fermeture des connexions muettes");
+}

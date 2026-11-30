@@ -89,6 +89,12 @@ impl KeyStore {
         latest(&self.spaces, space_id)
     }
 
+    /// Clé d'un espace en une **version donnée** (celle qui emballe la clé d'un fichier), jamais une autre.
+    #[must_use]
+    pub fn space_version(&self, space_id: &str, version: u32) -> Option<SymmetricKey> {
+        self.spaces.get(space_id)?.get(&version).cloned()
+    }
+
     /// Salons dont une clé est détenue (entrées `thread:<id>` de la délégation courante, 12 §4.2).
     #[must_use]
     pub fn thread_ids(&self) -> Vec<String> {

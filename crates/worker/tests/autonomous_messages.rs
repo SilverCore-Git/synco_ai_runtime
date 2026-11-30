@@ -280,6 +280,39 @@ async fn message_edit_d_un_message_devenu_non_m3_abandon_avant_signature() {
     }
 }
 
+/// PC111 : un texte à caractère invisible ou de contrôle, même couvert par une déclaration valide (app
+/// modifiée), est refusé avant toute demande de signature : rien n'est écrit, jamais de nettoyage silencieux.
+#[tokio::test]
+async fn texte_a_caracteres_invisibles_abandon_avant_signature() {
+    let llm = FakeLlm::start();
+    for text in ["Bon\u{200b}jour", "Bonjour\u{e0041}", "Bon\u{202e}jour", "Bon\rjour", "\u{feff}Bonjour"] {
+        let api = FakeApi::new();
+        let actions = [json!({ "n": 1, "kind": "message.send", "args": { "threadId": THREAD, "text": text } })];
+        let pid = propose(&api, &llm, &args(&actions), auto_init()).await;
+        let td = declaration(&pid, 1, DeclarationKind::Send, json!({ "threadId": THREAD }), None, text);
+        api.decide_with(&pid, &[1], &[(1, td)]);
+        let (done, raw) = resume_frames(&api, &llm).await;
+        assert_eq!(done, DoneReason::Idle);
+        assert!(raw.iter().all(|f| !f.contains("sign_message")), "aucune demande de signature ({text:?})");
+        api.with(|st| {
+            assert!(st.message_posts.is_empty(), "rien n'est écrit ({text:?})");
+            assert!(st.thread_messages.is_empty());
+            let abandoned = &st.abandon_posts.last().expect("abandon déclaré")["abandoned"];
+            assert_eq!(abandoned, &json!([{ "n": 1, "state": "failed", "code": "action_not_accepted" }]), "{text:?}");
+            assert_eq!(st.plans[&pid].state(1), "failed", "{text:?}");
+        });
+    }
+    // Contrôle : un texte avec saut de ligne, tabulation, émoji et sélecteur FE0F reste accepté.
+    let api = FakeApi::new();
+    let text = "Bonjour\n\tà tous \u{1f44d}\u{fe0f}";
+    let actions = [json!({ "n": 1, "kind": "message.send", "args": { "threadId": THREAD, "text": text } })];
+    let pid = propose(&api, &llm, &args(&actions), auto_init()).await;
+    let td = declaration(&pid, 1, DeclarationKind::Send, json!({ "threadId": THREAD }), None, text);
+    api.decide_with(&pid, &[1], &[(1, td)]);
+    assert_eq!(resume(&api, &llm, auto_init()).await, DoneReason::Idle);
+    api.with(|st| assert_eq!(st.thread_messages.len(), 1, "texte permis écrit"));
+}
+
 /// Relecture M5 : plus de 10 jetons `<@:id>` dans le texte engagé : abandon avant toute signature (jamais
 /// une liste de références tronquée en silence).
 #[tokio::test]

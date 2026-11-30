@@ -57,6 +57,7 @@ pub fn run_in_sandbox(stream: UnixStream, test: &str, args: &[String], llm_socke
         "write_fs" => write_fs(stream),
         "proxy" => proxy(stream, args, llm_socket),
         "web" => web(stream, args, llm_socket),
+        "cdn" => cdn(stream, args, llm_socket),
         _ => finish(stream, true, "unknown_test"),
     }
 }
@@ -305,6 +306,36 @@ fn web(stream: UnixStream, args: &[String], llm_socket: Option<PathBuf>) -> u8 {
     let req = synco_ai_runtime_worker::llm::LlmRequest::new("POST", path)
         .header("content-type", "application/json")
         .body(body);
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => return finish(stream, true, &format!("runtime:{}", errno_of(&e))),
+    };
+    let res = rt.block_on(async move {
+        let mut resp = synco_ai_runtime_worker::llm::send(&socket, req).await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.next_chunk().await? {
+            body.extend_from_slice(&chunk);
+        }
+        Ok::<_, synco_ai_runtime_worker::llm::LlmError>((resp.status(), body))
+    });
+    match res {
+        Ok((status, body)) => {
+            let text = String::from_utf8_lossy(&body).replace('\n', "\\n");
+            finish(stream, false, &format!("status={status} body={text}"))
+        }
+        Err(e) => finish(stream, false, &format!("error={e}")),
+    }
+}
+
+/// Lecture au relais `cdn` (`cdn.sock`, à côté de `llm.sock`) : `args[0]` = chemin d'objet, `args[1]` = ticket.
+/// Ligne : `status=<n> body=<corps>`, ou `error=…` sans socket.
+fn cdn(stream: UnixStream, args: &[String], llm_socket: Option<PathBuf>) -> u8 {
+    let Some(socket) = llm_socket.map(|s| s.with_file_name(super::cdn_proxy::CDN_SOCKET_NAME)) else {
+        return finish(stream, false, "no_cdn_socket");
+    };
+    let req = synco_ai_runtime_worker::llm::LlmRequest::new("GET", "/object")
+        .header(super::cdn_proxy::OBJECT_HEADER, args.first().map_or("", String::as_str))
+        .header(super::cdn_proxy::TICKET_HEADER, args.get(1).map_or("", String::as_str));
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => return finish(stream, true, &format!("runtime:{}", errno_of(&e))),

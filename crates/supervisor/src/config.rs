@@ -58,6 +58,9 @@ pub struct Config {
     /// Outils web de l'agent (10 §4.2, L15-web) : service de recherche, lecture de pages, quotas.
     #[serde(default)]
     pub web: crate::sandbox::web_proxy::WebSettings,
+    /// Relais CDN des fichiers d'espace lus par l'agent (10 §4.3, L15-cdn) : CDN de Synco, quotas.
+    #[serde(default)]
+    pub cdn: crate::sandbox::cdn_proxy::CdnSettings,
     /// Journal : `error`, `warn`, `info`, `debug`.
     #[serde(default = "default_log_level")]
     pub log_level: String,
@@ -458,6 +461,7 @@ impl Config {
         }
         self.limits.validate()?;
         crate::sandbox::web_proxy::validate_settings(&self.web).map_err(invalid)?;
+        crate::sandbox::cdn_proxy::validate_settings(&self.cdn).map_err(invalid)?;
         for (id, p) in &self.llm.providers {
             if !KNOWN_PROVIDERS.contains(&id.as_str()) {
                 return Err(invalid(format!("llm.providers.{id} : fournisseur inconnu")));
@@ -530,7 +534,7 @@ impl Config {
     #[must_use]
     pub fn derived_synco_hosts(&self) -> Vec<String> {
         let gateway = self.llm.providers.get("gateway").and_then(|p| p.base_url.clone());
-        [Some(self.api_url.clone()), Some(self.public_url.clone()), gateway]
+        [Some(self.api_url.clone()), Some(self.public_url.clone()), gateway, self.cdn.base_url.clone()]
             .into_iter()
             .flatten()
             .filter_map(|u| reqwest::Url::parse(&u).ok()?.host_str().map(str::to_owned))
@@ -545,6 +549,11 @@ impl Config {
         };
         crate::sandbox::web_proxy::WebProxy::new(search, &self.web, self.derived_synco_hosts())
             .map_err(|e| invalid(e.to_owned()))
+    }
+
+    /// Relais `cdn` (10 §4.3) : `None` sans `[cdn] base_url`.
+    pub fn cdn_proxy(&self) -> Result<Option<std::sync::Arc<crate::sandbox::cdn_proxy::CdnProxy>>> {
+        crate::sandbox::cdn_proxy::CdnProxy::from_settings(&self.cdn).map_err(|e| invalid(e.to_owned()))
     }
 
     /// Lit les secrets des fournisseurs (D1). Jamais journalisés.
@@ -663,6 +672,29 @@ allowed_origins = ["https://app.example.com"]
             "[web.search]\nprovider = \"brave\"\nbase_url = \"https://localhost\"\napi_key_env = \"K\"\n",
             "[web.quotas]\nfetch_per_hour = 0\n",
             "[web]\napi_key = \"en-clair\"\n",
+        ] {
+            assert!(Config::parse(&format!("{MIN}\n{bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn section_cdn() {
+        let c = Config::parse(MIN).unwrap();
+        assert!(c.cdn.base_url.is_none() && c.cdn_proxy().unwrap().is_none(), "sans [cdn], aucun relais");
+        let ok = format!("{MIN}\n[cdn]\nbase_url = \"https://cdn.example.com\"\n[cdn.quotas]\nper_window = 5\n");
+        let c = Config::parse(&ok).unwrap();
+        assert_eq!((c.cdn.quotas.per_window, c.cdn.quotas.per_worker), (5, 100));
+        assert!(c.cdn_proxy().unwrap().is_some());
+        // L'hôte du CDN est refusé par `web_fetch` sans être listé dans `web.synco_hosts`.
+        assert!(c.derived_synco_hosts().contains(&"cdn.example.com".to_owned()));
+        for bad in [
+            "[cdn]\nbase_url = \"http://cdn.example.com\"\n",
+            "[cdn]\nbase_url = \"https://cdn.example.com/v1\"\n",
+            "[cdn]\nbase_url = \"https://127.0.0.1\"\n",
+            "[cdn]\nbase_url = \"https://localhost\"\n",
+            "[cdn]\nbase_url = \"https://cdn.example.com:8443\"\n",
+            "[cdn.quotas]\nper_window = 0\n",
+            "[cdn]\nurl = \"https://cdn.example.com\"\n",
         ] {
             assert!(Config::parse(&format!("{MIN}\n{bad}")).is_err(), "{bad}");
         }

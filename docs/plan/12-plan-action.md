@@ -264,12 +264,23 @@ signature par la trame `sign_message` (06 §2) ; le superviseur **reconstruit** 
 avec `senderId` = propriétaire et `author` = `rt1:<délégation courante du coffre>` (jamais des octets choisis par le
 worker), seulement sous un mandat vérifié v2 `auto`, pour un salon délégué et une déclaration `td1:` lisible de CE
 propriétaire dans CETTE org, 200 signatures au plus par worker (refus `autonomy_required`, `delegation_changed`,
-`sign_refused`, `sign_limit`). `Init.delegationId` donne au worker l'auteur à mettre dans l'AAD. Exécutant
+`sign_refused`, `sign_duplicate`, `sign_limit`). Le contenu signé est **lié à l'action** (relecture I1, 2026-11-30) :
+le superviseur relit le chiffré avec la clé du salon qu'il détient, exige l'enveloppe `{ salt, text }`, recalcule le
+sel `HKDF(CK, sessionId|planId|n)` et compare `textCommit(sel, texte)` à la déclaration ; la déclaration doit être
+signée par la clé d'identité **épinglée** du propriétaire ; `target.threadId` = salon signé (sauf salon venu par
+`argsRefs`) ; `message.send` en révision 0, `message.edit` en révision ≥ 1 ; une seule signature par
+`(planId, n, rev)`. Mentions (relecture M5) : au plus 10 jetons `<@:id>` dans le texte relu ; le relais du
+superviseur n'envoie le `POST`/`PATCH` du message que si ses `references` sont **exactement** ces jetons
+(`{ type: "user", id }`, dans l'ordre), sinon `relay_refused` sans appel à l'API ; le worker abandonne
+(`action_not_accepted`) au-delà de 10, sans rien faire signer. Un `message.edit` dont le message visé n'est plus un
+`m3` `rt1:` à l'exécution est abandonné par le worker avant toute signature (relecture M3). `Init.delegationId` donne au worker l'auteur à mettre dans l'AAD. Exécutant
 conditionnel de `message.edit` côté worker : en-tête `iv` du message visé **et** `authoredByRuntime` de
 `GET /e2ee/messages/:messageId` (04 §4.3, même contrôle que `409 not_agent_message`) ; côté appareil : mandat de la
 délégation de l'auteur vérifié par la clé de l'utilisateur, même utilisateur, runtime de sa délégation courante.
 `thread.add_members` : un membre sans clé publique exploitable est un **abandon** `key_unavailable` du worker (rien
-n'est envoyé ; la liste fermée des codes d'abandon de PC74 n'a pas `member_without_key`).
+n'est envoyé ; la liste fermée des codes d'abandon de PC74 n'a pas `member_without_key`). Enveloppe FC4 (PC109) :
+l'API recopie l'enveloppe **complète** de la `ThreadKey` de l'utilisateur (`creatorId` compris, avec `commitment`,
+`signature`, `envelopeDelegationId`) et refuse (`envelope_not_set`) si `envelopeResetAt` n'est pas nul.
 
 **Codes d'échec d'une action** (`code` d'un `outcome` `failed`, §9, en plus des codes d'abandon) :
 `file_changed`, `member_without_key`, `key_share_failed`, `not_own_message`, `not_agent_message`,

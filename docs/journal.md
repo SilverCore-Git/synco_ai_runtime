@@ -1622,4 +1622,26 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   n'a pas d'exécutant d'appareil dans l'app (L15c) : un plan qui en contient est refusé par l'app tant que le kind n'y
   est pas déclaré.
 - **Ouvert** : `creatorId` des `ThreadKey` ajoutées par `addThreadMembers` (= utilisateur) alors que l'enveloppe FC4
-  recopiée est celle du créateur d'origine (doute à trancher avec L15c) ; relais `cdn` (reporté).
+  recopiée est celle du créateur d'origine (tranché : PC109, corrigé le 2026-11-30) ; relais `cdn` (reporté).
+
+## L15-rt : corrections après revue de sécurité (I1, I2/PC109, I3, M1 à M6), 2026-11-30
+
+- **Runtime** : `sign_message` lie le contenu signé à l'action (I1) : déclaration signée par la clé d'identité
+  épinglée du propriétaire, clair relu sous la clé du salon (enveloppe `{ salt, text }`, sel `HKDF(CK, …)`,
+  `textCommit`), `target.threadId` = salon (sauf `argsRefs`), `message.send` en révision 0 et `message.edit` ≥ 1, une
+  seule signature par `(planId, n, rev)` (`sign_duplicate`). M5 : ≤ 10 jetons `<@:id>` relus par le superviseur, et le
+  relais n'envoie l'écriture du message que si ses `references` sont exactement ces jetons (`relay_refused` sinon) ;
+  le worker abandonne au-delà de 10. M3 : `message.edit` d'un message qui n'est plus un `m3` `rt1:` → abandon avant
+  signature. Le test qui faisait signer un chiffré quelconque avec une fausse signature `[7; 64]` est remplacé par
+  21 demandes (17 refus) et 8 écritures relayées. Spec : 12 §4.3 (réalisation), 06 §2 (`sign_message`).
+- **API** (synco_api) : enveloppe FC4 complète recopiée, `creatorId` compris (PC109), refus si `envelopeResetAt` ;
+  écriture de la révision conditionnée à l'`iv` lu (M1) ; `out_of_scope` pour un message d'un salon sans accès (M4) ;
+  kind de l'action contrôlé au verrou (M6).
+- **App** (synco_app) : cache du vérificateur `rt1:` limité aux verdicts sur données lues (I3) ;
+  `runtimeAuthoredMessages` exige la signature `csk` du message (M2).
+- **Vérifié** : `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
+  --workspace` (395 réussis, 11 ignorés ; 392 avant), bac à sable hôte (12/12 et `aller_retour_avec_bac_a_sable`),
+  test croisé `read-from-worker.ts` : OK. Mutations : porte du relais, signature utilisateur, sel, unicité, salon,
+  borne des mentions (superviseur) ; filtre `rt1:` et borne des mentions (worker) → un test échoue.
+- **Ouvert** : un salon `rt1` réinitialisé puis reposé garde `envelopeResetAt` (marque historique) : avec la règle
+  PC109 telle quelle, l'agent n'y ajoute plus de membres (à confirmer).

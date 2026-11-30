@@ -62,6 +62,9 @@ pub enum Error {
     /// Fichier E2EE v3 dont le manifeste authentifié ne correspond pas à l'enregistrement (nom, taille) : contenu
     /// peut-être substitué par le serveur (FC11).
     FileSubstituted,
+    /// Maillon de chaîne de clés `skc1` refusé : forme, version, contexte, clé ou longueur du clair
+    /// (docs/plan/14 §3.2). Code interne, jamais transmis à l'API.
+    ChainInvalid,
 }
 
 impl Error {
@@ -96,6 +99,7 @@ impl Error {
             Self::ActionNotAccepted => "action_not_accepted",
             Self::FileUnusable => "file_unusable",
             Self::FileSubstituted => "file_substituted",
+            Self::ChainInvalid => "chain_invalid",
         }
     }
 }

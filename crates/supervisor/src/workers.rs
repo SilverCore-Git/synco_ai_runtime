@@ -956,6 +956,18 @@ async fn on_worker_msg(
                 .filter(|k| matches!(k, KeyKind::Thread | KeyKind::Space))
                 .ok_or("worker_bad_need_key")?;
             let st = rt.state.lock().await;
+            // Version ancienne demandée (14 §7) : dérivée par la chaîne depuis la clé de la délégation du
+            // propriétaire ; hors d'ici, le comportement ordinaire (renvoyer ce qui est détenu).
+            if let Some(v) = n.version
+                && st
+                    .vault
+                    .highest_version(user_id, kind, &n.reference, now_secs())
+                    .is_some_and(|top| u64::from(v) < top)
+            {
+                drop(st);
+                spawn_chain_derivation(rt, user_id, auth_id, tx, kind, n.reference, u64::from(v));
+                return Ok(());
+            }
             let ids: Vec<crate::vault::KeyId> = st
                 .vault
                 .get(user_id)
@@ -1000,6 +1012,67 @@ async fn on_worker_msg(
         WorkerMsg::Done(_) => {}
     }
     Ok(())
+}
+
+/// Remonte la chaîne `skc1` (14 §5.1, §7) jusqu'à `target` : le superviseur lit les maillons par le canal
+/// (même contrôles que les autres lectures : org de l'autorisation, accès actuel, clé dans la
+/// délégation), les ouvre depuis la clé la plus récente de la délégation du propriétaire et remet les
+/// versions dérivées au worker. Rien n'est écrit ni journalisé hors des codes.
+fn spawn_chain_derivation(
+    rt: &Arc<Runtime>,
+    user_id: &str,
+    auth_id: &str,
+    tx: &mpsc::Sender<ToWorker>,
+    kind: KeyKind,
+    reference: String,
+    target: u64,
+) {
+    let (rt, tx) = (Arc::clone(rt), tx.clone());
+    let (user, auth) = (user_id.to_owned(), auth_id.to_owned());
+    tokio::spawn(async move {
+        let kind_name = if kind == KeyKind::Space { "space" } else { "thread" };
+        let Some(top) = rt.state.lock().await.vault.highest_version(&user, kind, &reference, now_secs()) else {
+            return;
+        };
+        let mut links: Vec<(u64, String)> = Vec::new();
+        let mut from = top;
+        for _ in 0..crate::vault::CHAIN_PAGES {
+            let path = format!(
+                "/api/runtime/v1/e2ee/key-chain/{kind_name}/{reference}?from={from}&limit={}",
+                crate::vault::MAX_CHAIN_STEPS
+            );
+            let Ok(r) = rt.api.signed(Method::Get, &path, None, Some(&auth)).await else { return };
+            if !(200..300).contains(&r.status) {
+                return;
+            }
+            let (page, next) = parse_chain_page(&r.body);
+            links.extend(page);
+            match next {
+                Some(n) if n > target => from = n,
+                _ => break,
+            }
+        }
+        let entries = rt.state.lock().await.vault.derive_chain(&user, kind, &reference, &links, target, now_secs());
+        for f in KeyFrame::split(KeyOp::Add, entries).unwrap_or_default() {
+            let _ = tx.send(ToWorker::Keys(f)).await;
+        }
+    });
+}
+
+/// `{ links: [{ version, chain }], next }` de `GET …/key-chain/…` : `(version, chain)` bien formés
+/// seulement, au plus une page ; `next` = version suivante à demander.
+fn parse_chain_page(body: &[u8]) -> (Vec<(u64, String)>, Option<u64>) {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else { return (vec![], None) };
+    let links = v
+        .get("links")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .take(100)
+        .filter_map(|l| Some((l.get("version")?.as_u64()?, l.get("chain")?.as_str()?.to_owned())))
+        .collect();
+    (links, v.get("next").and_then(serde_json::Value::as_u64))
 }
 
 fn reply(tx: &mpsc::Sender<ToWorker>, resp: SignedResponse) {

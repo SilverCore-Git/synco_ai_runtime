@@ -258,6 +258,8 @@ pub enum Outcome {
         kind: &'static str,
         /// Identifiant.
         reference: String,
+        /// Version minimale attendue (14 §7) : la clé détenue est plus ancienne que celle de la ressource.
+        min_version: Option<u32>,
     },
     /// Le bail n'est plus à ce worker : il doit s'arrêter sans rien écrire.
     LeaseLost,

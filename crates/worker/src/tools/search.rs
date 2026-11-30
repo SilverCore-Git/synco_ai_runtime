@@ -96,7 +96,7 @@ pub async fn run(ctx: &ToolCtx<'_>, args: &Value) -> Outcome {
                 return error("invalid_arguments");
             }
             if link.with_keys(|k| k.space(id).is_none()) {
-                return Outcome::NeedKey { kind: "space", reference: id.to_owned() };
+                return Outcome::NeedKey { kind: "space", reference: id.to_owned(), min_version: None };
             }
             vec![id.to_owned()]
         }

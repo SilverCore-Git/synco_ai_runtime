@@ -14,9 +14,10 @@
 //!
 //! Aucun texte n'est journalisé ; les textes lus sont du texte de tiers (`untrusted: message`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
-use runtime_protocol::pipe::{HttpMethod, SignMessageReq};
+use runtime_protocol::pipe::{HttpMethod, NeedKeyMsg, SignMessageReq, WorkerMsg};
 use serde_json::{Map, Value, json};
 use synco_e2ee::encoding::hex;
 use synco_e2ee::message::{
@@ -78,9 +79,9 @@ async fn read_thread(ctx: &ToolCtx<'_>, args: &Value) -> Outcome {
         return error("invalid_arguments");
     }
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 100);
-    let Some(key) = ctx.api.link().with_keys(|k| k.thread(&thread)) else {
-        return Outcome::NeedKey { kind: "thread", reference: thread };
-    };
+    if ctx.api.link().with_keys(|k| k.thread_latest(&thread)).is_none() {
+        return Outcome::NeedKey { kind: "thread", reference: thread, min_version: None };
+    }
     let mut path = format!("{PREFIX}/e2ee/threads/{thread}/messages?limit={limit}");
     if let Some(b) = before {
         path.push_str(&format!("&before={b}"));
@@ -93,7 +94,11 @@ async fn read_thread(ctx: &ToolCtx<'_>, args: &Value) -> Outcome {
         return api_error(&r);
     }
     let list = r.body.get("messages").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    let views: Vec<Value> = list.iter().map(|m| read_view(&key, &thread, m)).collect();
+    let keys = match resolve_keys(ctx, &thread, list.iter()).await {
+        Ok(k) => k,
+        Err(o) => return o,
+    };
+    let views: Vec<Value> = list.iter().map(|m| read_view(&keys, &thread, m)).collect();
     let (messages, truncated) = bound(views);
     Outcome::Done(json!({ "threadId": thread, "messages": messages, "truncated": truncated }))
 }
@@ -114,20 +119,66 @@ async fn get_message(ctx: &ToolCtx<'_>, args: &Value) -> Outcome {
     else {
         return error("tool_failed");
     };
-    let Some(key) = ctx.api.link().with_keys(|k| k.thread(thread)) else {
-        return Outcome::NeedKey { kind: "thread", reference: thread.to_owned() };
+    if ctx.api.link().with_keys(|k| k.thread_latest(thread)).is_none() {
+        return Outcome::NeedKey { kind: "thread", reference: thread.to_owned(), min_version: None };
+    }
+    let reply_list = r.body.get("replies").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let keys = match resolve_keys(ctx, thread, reply_list.iter().chain(std::iter::once(msg))).await {
+        Ok(k) => k,
+        Err(o) => return o,
     };
-    let replies: Vec<Value> = r
-        .body
-        .get("replies")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .map(|m| read_view(&key, thread, m))
-        .collect();
+    let replies: Vec<Value> = reply_list.iter().map(|m| read_view(&keys, thread, m)).collect();
     let (replies, truncated) = bound(replies);
-    Outcome::Done(json!({ "message": read_view(&key, thread, msg), "replies": replies, "truncated": truncated }))
+    Outcome::Done(json!({ "message": read_view(&keys, thread, msg), "replies": replies, "truncated": truncated }))
+}
+
+/// Attente, au plus 5 s (200 × 25 ms), des versions anciennes dérivées par le superviseur (chaîne `skc1`, 14 §7).
+const CHAIN_POLLS: u32 = 200;
+const CHAIN_POLL: Duration = Duration::from_millis(25);
+
+/// Version de clé d'un message servi : `keyVersion` ; absente ou `null` = 1 (14 §6).
+fn message_key_version(m: &Value) -> u32 {
+    m.get("keyVersion").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).filter(|v| *v >= 1).unwrap_or(1)
+}
+
+/// Clés du salon pour toutes les versions des messages lus (14 §7). Une version **plus récente** que la
+/// plus haute détenue : [`Outcome::NeedKey`] avec `min_version` (la délégation n'a pas encore reçu la
+/// nouvelle clé). Une version **ancienne** absente : demande au superviseur, qui la dérive de la
+/// clé de la délégation du propriétaire par la chaîne ; sans réponse à temps, le message reste illisible.
+async fn resolve_keys<'a>(
+    ctx: &ToolCtx<'_>,
+    thread: &str,
+    messages: impl Iterator<Item = &'a Value>,
+) -> Result<BTreeMap<u32, SymmetricKey>, Outcome> {
+    let wanted: BTreeSet<u32> = messages.map(message_key_version).collect();
+    let link = ctx.api.link();
+    let mut keys = link.with_keys(|k| k.thread_versions(thread));
+    let Some(highest) = keys.keys().next_back().copied() else {
+        return Err(Outcome::NeedKey { kind: "thread", reference: thread.to_owned(), min_version: None });
+    };
+    if let Some(max) = wanted.iter().next_back().copied().filter(|v| *v > highest) {
+        return Err(Outcome::NeedKey { kind: "thread", reference: thread.to_owned(), min_version: Some(max) });
+    }
+    let Some(lowest_missing) = wanted.iter().copied().find(|v| !keys.contains_key(v)) else { return Ok(keys) };
+    if link
+        .send(WorkerMsg::NeedKey(NeedKeyMsg {
+            kind: "thread".to_owned(),
+            reference: thread.to_owned(),
+            version: Some(lowest_missing),
+        }))
+        .await
+        .is_err()
+    {
+        return Ok(keys);
+    }
+    for _ in 0..CHAIN_POLLS {
+        keys = link.with_keys(|k| k.thread_versions(thread));
+        if wanted.iter().all(|v| keys.contains_key(v)) || link.is_closed() {
+            break;
+        }
+        tokio::time::sleep(CHAIN_POLL).await;
+    }
+    Ok(keys)
 }
 
 /// Les plus récents gardés dans [`READ_RESULT_MAX_BYTES`] ; `truncated` si des messages sont retirés.
@@ -159,7 +210,12 @@ fn aad_v2(thread: &str, sender: &str, cmid: &str, rev: u64) -> String {
 
 /// Clair d'un message servi par le canal (`m3`, `m2` ou ancien `iv`), et marque de l'agent lue dans
 /// l'en-tête (non vérifiée : le worker n'a pas les clés de signature des membres).
-fn decrypt_served(key: &SymmetricKey, thread: &str, m: &Value) -> Option<(String, Option<&'static str>)> {
+fn decrypt_served(
+    keys: &BTreeMap<u32, SymmetricKey>,
+    thread: &str,
+    m: &Value,
+) -> Option<(String, Option<&'static str>)> {
+    let key = keys.get(&message_key_version(m))?;
     let iv = m.get("iv").and_then(Value::as_str)?;
     let content = m.get("content").and_then(Value::as_str)?;
     let sender = m.get("senderId").and_then(Value::as_str).unwrap_or_default();
@@ -190,8 +246,8 @@ fn decrypt_served(key: &SymmetricKey, thread: &str, m: &Value) -> Option<(String
 }
 
 /// Vue d'un message pour le modèle (forme de `toReadView` de l'app) : sans clé, sans `iv` ni chiffré.
-fn read_view(key: &SymmetricKey, thread: &str, m: &Value) -> Value {
-    let (text, agent) = decrypt_served(key, thread, m).unwrap_or_else(|| ("[message illisible]".to_owned(), None));
+fn read_view(keys: &BTreeMap<u32, SymmetricKey>, thread: &str, m: &Value) -> Value {
+    let (text, agent) = decrypt_served(keys, thread, m).unwrap_or_else(|| ("[message illisible]".to_owned(), None));
     let chars = text.chars().count();
     let shown: String = if chars > READ_TEXT_MAX { text.chars().take(READ_TEXT_MAX).collect() } else { text };
     let mut v = json!({
@@ -411,6 +467,8 @@ fn answered(
     }
     match r.code() {
         Some("lease_conflict") => Exec::LeaseLost,
+        // 14 §7 : rotation exigée ou version retirée. Le runtime ne renouvelle jamais lui-même (D2 = A).
+        Some("key_rotation_required" | "key_rotated") => Exec::Failed("key_unavailable".into()),
         Some(c @ ("action_not_accepted" | "plan_not_executing" | "plan_phase_mismatch" | "action_state_conflict")) => {
             Exec::Blocked(c.to_owned())
         }
@@ -486,7 +544,7 @@ async fn send_or_edit(p: &Planned<'_>, kind: DeclarationKind) -> Exec {
     };
     // Relecture M5 : au plus 10 mentions, toutes celles du texte (sinon abandon, rien n'est signé).
     let Some(refs) = user_references(&text) else { return Exec::Failed("action_not_accepted".into()) };
-    let Some(key) = p.api.link().with_keys(|k| k.thread(&thread)) else {
+    let Some((key_version, key)) = p.api.link().with_keys(|k| k.thread_latest(&thread)) else {
         // 12 §4.2 : entrée retirée de la délégation depuis la création du plan.
         return Exec::Failed("key_unavailable".into());
     };
@@ -520,7 +578,8 @@ async fn send_or_edit(p: &Planned<'_>, kind: DeclarationKind) -> Exec {
     let iv = M3Iv { iv: ct.iv_b64, client_msg_id, author, signature, rev, td: Some(td.to_owned()) };
     let Ok(iv) = m3::format_m3_iv(&iv) else { return Exec::Failed("tool_failed".into()) };
     // 5. Route du canal, avec le verrou (plan, cible non résolue, argsRefs, refs).
-    let mut body = json!({ "leaseEpoch": p.lease_epoch, "content": ct.ciphertext_b64, "iv": iv });
+    let mut body =
+        json!({ "leaseEpoch": p.lease_epoch, "content": ct.ciphertext_b64, "iv": iv, "keyVersion": key_version });
     if !refs.is_empty() {
         crate::json_set(&mut body, "references", Value::Array(refs));
     }
@@ -552,7 +611,9 @@ async fn add_members(p: &Planned<'_>) -> Exec {
     if users.is_empty() {
         return Exec::Failed("action_not_accepted".into());
     }
-    let Some(key) = p.api.link().with_keys(|k| k.thread(thread)) else { return Exec::Failed("key_unavailable".into()) };
+    let Some((key_version, key)) = p.api.link().with_keys(|k| k.thread_latest(thread)) else {
+        return Exec::Failed("key_unavailable".into());
+    };
     // Annuaire de l'org, déjà comparé aux épingles par le superviseur (06 §4.3).
     let Ok(dir) = p.api.call(HttpMethod::Get, &format!("{PREFIX}/e2ee/members/keys"), None).await else {
         return Exec::Failed("key_unavailable".into());
@@ -573,7 +634,7 @@ async fn add_members(p: &Planned<'_>) -> Exec {
         };
         members.push(json!({ "userId": u, "encryptedKey": sealed }));
     }
-    let mut body = json!({ "leaseEpoch": p.lease_epoch, "members": members });
+    let mut body = json!({ "leaseEpoch": p.lease_epoch, "members": members, "keyVersion": key_version });
     if let Err(code) = lock_fields(p, &mut body) {
         return Exec::Failed(code.into());
     }

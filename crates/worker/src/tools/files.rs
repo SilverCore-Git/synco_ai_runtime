@@ -199,7 +199,7 @@ async fn read_file(ctx: &ToolCtx<'_>, args: &Value) -> Outcome {
     }
     // 2. Clé d'espace de la version qui emballe la clé du fichier : absente → attente de clé (03 §11).
     let Some(kek) = ctx.api.link().with_keys(|k| k.space_version(space, key_version)) else {
-        return Outcome::NeedKey { kind: "space", reference: space.to_owned() };
+        return Outcome::NeedKey { kind: "space", reference: space.to_owned(), min_version: None };
     };
     // Formats lus AVANT l'appel : un fichier illisible ne coûte aucune lecture au CDN.
     let Ok(format) = parse_file_iv(iv) else { return error("file_unreadable") };

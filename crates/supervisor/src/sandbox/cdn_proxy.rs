@@ -35,7 +35,7 @@ use serde_json::json;
 use tokio::sync::{Semaphore, watch};
 use zeroize::Zeroizing;
 
-use super::web_proxy::{Counters, LimitedListener, SearchProvider, lock, refuse, search_base_allowed};
+use super::web_proxy::{CONN_LIFE_SLACK, Counters, LimitedListener, SearchProvider, lock, refuse, search_base_allowed};
 use crate::launcher::BoxFuture;
 
 /// Nom du socket, à côté de `llm.sock`.
@@ -378,6 +378,7 @@ impl CdnProxy {
             worker: Arc::new(Semaphore::new(CONNECTIONS_PER_WORKER)),
             runtime: Arc::clone(&self.runtime_conns),
             busy_body: BUSY_BODY,
+            max_life: self.total_timeout.saturating_add(CONN_LIFE_SLACK),
         };
         let mut stop = rx;
         let handle = tokio::spawn(async move {

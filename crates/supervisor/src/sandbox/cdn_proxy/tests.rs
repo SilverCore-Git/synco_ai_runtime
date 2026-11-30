@@ -535,3 +535,50 @@ fn client_de_production_https_seulement() {
     assert_eq!(cdn.base, "https://cdn.example.org");
     assert!(CdnProxy::from_settings(&CdnSettings::default()).expect("sans CDN").is_none());
 }
+
+/// Lit jusqu'à la fermeture par le relais (EOF ou erreur), bornée à 5 s.
+async fn closed_by_proxy(stream: &mut tokio::net::UnixStream) {
+    use tokio::io::AsyncReadExt as _;
+    let mut buf = [0u8; 64];
+    within("connexion non fermée par le relais", async {
+        while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn connexions_muettes_fermees_et_places_rendues() {
+    let t = FakeCdn::new(Ok(Bytes::from_static(b"x")));
+    let proxy = proxy_with(&t, CdnQuotas::default(), TOTAL_TIMEOUT);
+    let dir = tempfile::tempdir().expect("dossier");
+    let (socket, _task) = serve_on(&proxy, dir.path(), CDN_SOCKET_NAME, CdnRoute::new("u1", 60));
+    let mut mute = Vec::new();
+    for _ in 0..CONNECTIONS_PER_WORKER {
+        mute.push(tokio::net::UnixStream::connect(&socket).await.expect("connexion"));
+    }
+    for s in &mut mute {
+        closed_by_proxy(s).await;
+    }
+    let (status, ..) = within("place non rendue", send(&socket, get_object(ID, &fresh(ID)))).await;
+    assert_eq!(status, 200, "places rendues après la fermeture des connexions muettes");
+}
+
+#[tokio::test]
+async fn connexion_a_corps_promis_fermee_a_la_duree_de_vie_maximale() {
+    use tokio::io::AsyncWriteExt as _;
+    let t = FakeCdn::new(Ok(Bytes::from_static(b"x")));
+    let proxy = proxy_with(&t, CdnQuotas::default(), Duration::from_millis(100));
+    let dir = tempfile::tempdir().expect("dossier");
+    let (socket, _task) = serve_on(&proxy, dir.path(), CDN_SOCKET_NAME, CdnRoute::new("u1", 60));
+    let mut slow = Vec::new();
+    for _ in 0..CONNECTIONS_PER_WORKER {
+        let mut s = tokio::net::UnixStream::connect(&socket).await.expect("connexion");
+        s.write_all(b"GET /object HTTP/1.1\r\nhost: x\r\ncontent-length: 100\r\n\r\n").await.expect("écriture");
+        slow.push(s);
+    }
+    for s in &mut slow {
+        closed_by_proxy(s).await;
+    }
+    let (status, ..) = within("place non rendue", send(&socket, get_object(ID, &fresh(ID)))).await;
+    assert_eq!(status, 200);
+}

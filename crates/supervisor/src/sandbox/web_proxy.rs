@@ -22,6 +22,7 @@
 //! Journaux et métriques : aucun corps, aucune requête, aucune URL ; codes et comptes seulement (P9).
 
 use std::collections::BTreeSet;
+use std::future::Future as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -1149,6 +1150,7 @@ impl WebProxy {
             worker: Arc::new(Semaphore::new(CONNECTIONS_PER_WORKER)),
             runtime: Arc::clone(&self.runtime_conns),
             busy_body: r#"{"error":"web_quota"}"#,
+            max_life: FETCH_TOTAL_TIMEOUT.saturating_add(CONN_LIFE_SLACK),
         };
         let mut stop = rx;
         let handle = tokio::spawn(async move {
@@ -1440,21 +1442,76 @@ async fn refuse_busy(mut io: tokio::net::UnixStream, body: &'static str) {
     .await;
 }
 
-/// Connexion comptée (places du worker et du runtime rendues à la fermeture).
+/// Délai pour recevoir les en-têtes d'une requête (connexion muette ou au compte-gouttes : fermée).
+#[cfg(not(test))]
+pub(super) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+pub(super) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(1);
+/// Marge ajoutée au délai total d'une requête pour la durée de vie maximale d'une connexion.
+#[cfg(not(test))]
+pub(super) const CONN_LIFE_SLACK: Duration = Duration::from_secs(5);
+#[cfg(test)]
+pub(super) const CONN_LIFE_SLACK: Duration = Duration::from_secs(1);
+
+/// Connexion comptée (places du worker et du runtime rendues à la fermeture). Les places sont épuisables par
+/// des connexions muettes : durée de vie maximale (`max_life`) et délai de lecture des en-têtes ; à
+/// l'échéance, la lecture échoue, hyper ferme la connexion et les places sont rendues.
 pub(super) struct LimitedConn {
     io: tokio::net::UnixStream,
     _worker: OwnedSemaphorePermit,
     _runtime: OwnedSemaphorePermit,
+    life: Pin<Box<tokio::time::Sleep>>,
+    /// Armé jusqu'à la fin des premiers en-têtes (`\r\n\r\n`).
+    header: Option<Pin<Box<tokio::time::Sleep>>>,
+    tail: [u8; 3],
+}
+
+fn timed_out(what: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, what.to_owned())
+}
+
+impl LimitedConn {
+    fn expired(&mut self, cx: &mut Context<'_>) -> bool {
+        self.life.as_mut().poll(cx).is_ready()
+    }
 }
 
 impl AsyncRead for LimitedConn {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_read(cx, buf)
+        if self.expired(cx) {
+            return Poll::Ready(Err(timed_out("durée de vie de la connexion dépassée")));
+        }
+        if let Some(h) = self.header.as_mut()
+            && h.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(Err(timed_out("en-têtes non reçus à temps")));
+        }
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.io).poll_read(cx, buf);
+        if matches!(r, Poll::Ready(Ok(()))) && self.header.is_some() {
+            let fresh = buf.filled().get(before..).unwrap_or_default();
+            let mut seen = self.tail.to_vec();
+            seen.extend_from_slice(fresh);
+            if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                self.header = None;
+            } else {
+                let keep = seen.len().saturating_sub(3);
+                let mut tail = [0u8; 3];
+                for (d, s) in tail.iter_mut().rev().zip(seen.iter().skip(keep).rev()) {
+                    *d = *s;
+                }
+                self.tail = tail;
+            }
+        }
+        r
     }
 }
 
 impl AsyncWrite for LimitedConn {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        if self.expired(cx) {
+            return Poll::Ready(Err(timed_out("durée de vie de la connexion dépassée")));
+        }
         Pin::new(&mut self.io).poll_write(cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -1473,6 +1530,8 @@ pub(super) struct LimitedListener {
     pub(super) runtime: Arc<Semaphore>,
     /// Corps JSON du `429` d'une connexion sans place.
     pub(super) busy_body: &'static str,
+    /// Durée de vie maximale d'une connexion (délai total d'une requête + marge).
+    pub(super) max_life: Duration,
 }
 
 impl axum::serve::Listener for LimitedListener {
@@ -1489,7 +1548,17 @@ impl axum::serve::Listener for LimitedListener {
                 }
             };
             match (Arc::clone(&self.worker).try_acquire_owned(), Arc::clone(&self.runtime).try_acquire_owned()) {
-                (Ok(w), Ok(r)) => return (LimitedConn { io, _worker: w, _runtime: r }, addr),
+                (Ok(w), Ok(r)) => {
+                    let conn = LimitedConn {
+                        io,
+                        _worker: w,
+                        _runtime: r,
+                        life: Box::pin(tokio::time::sleep(self.max_life)),
+                        header: Some(Box::pin(tokio::time::sleep(HEADER_READ_TIMEOUT))),
+                        tail: [0; 3],
+                    };
+                    return (conn, addr);
+                }
                 // Les places éventuellement prises sont rendues ici (fin de portée).
                 _ => {
                     tokio::spawn(refuse_busy(io, self.busy_body));

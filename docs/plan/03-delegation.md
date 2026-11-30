@@ -30,6 +30,10 @@ fait par le runtime (mandat, AAD) et, en amont, par le client (certificat, épin
 | `space` | `workspaceId` | version de la `WorkspaceKey` (`schema.prisma:696`) | Clé AES-256 de l'espace, **toutes** les versions détenues (les fichiers anciens restent chiffrés sous les anciennes) | `workspaceCrypto.ts` |
 | `conv` | `sessionId` | `1` | Clé de conversation `CK` (§6) | §6.2 |
 
+**Amendé par 14 (L21, 2026-11-30)** : les clés de salon deviennent versionnées (`ThreadKey.version`,
+`Thread.keyVersion`) ; une entrée `thread` accepte `version ≥ 1` et l'API n'accepte au dépôt que la version
+**courante** ; l'historique se relit par la chaîne `skc1` (14 §3, §7).
+
 Valeurs **réservées, refusées en v1** par l'API et par le runtime : `org` (`OrgKey`, `schema.prisma:682`,
 aucun usage dans `synco_app/src`), `ai` (`AiSessionKey` partagée par l'org, cf. 00 §6 Q1).
 
@@ -184,6 +188,11 @@ runtime a donc sa propre clé `CK`, et le runtime ne reçoit que les `CK` des co
    `commitment`, `signature` ; le contexte `aiconv:<sessionId>` s'ajoute au type `KeyContext`
    (`keyPinning.ts:22`) ;
 4. dépose le tout avec la bascule (§6.4) : modèle `AiConversationKey` (07 §3).
+
+**Amendé par 14 §8 (L00h, 2026-11-30)** : l'enveloppe FC4 écrite signe désormais `aiconv:<orgId>:<sessionId>`
+(`envelopeCtxVersion = 2`) ; l'ancien contexte `aiconv:<sessionId>` reste lu. L'appareil ne délègue une `CK` que si
+son enveloppe v2, signée par lui, nomme l'org courante, ou si elle est ancienne et dans le registre local
+`rt-conv`, qui n'est plus écrit.
 
 Lecture : `GET /api/orgs/:orgId/ai/sessions/:sessionId/key` (propriétaire seulement) →
 `{ encryptedKey, version, creatorId, commitment, signature }` ; RSA-OAEP →
@@ -428,6 +437,11 @@ Perte d'accès à un salon ou un espace (`revokeSpaceMembership`, `membershipRev
 l'API supprime les entrées concernées et notifie `delegation.entries_removed` ; de toute façon elle
 refuse de servir au runtime le contenu d'un salon auquel l'utilisateur n'a plus accès (04 §5).
 Ce que le runtime a déjà vu reste vu (risque assumé, `03_securite.md §2`).
+
+**Rotation après le retrait (14, L21, 2026-11-30)** : le retrait d'un salon, d'un espace ou de l'org crée une
+rotation exigée de chaque clé que le retiré détenait ; tant qu'elle n'est pas faite par un appareil d'un
+membre restant, l'API refuse toute écriture sous l'ancienne version, runtime compris (`409
+key_rotation_required`, 14 §4.2, §7).
 
 ## 9. Côté runtime (L05) : conservation et cloisonnement (révisé après L05, 2026-11-20)
 

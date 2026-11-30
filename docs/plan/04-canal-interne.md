@@ -278,6 +278,11 @@ réveille le runtime si la conversation repasse `queued` (`afterWorkerWrite`,
 
 ### 4.3 Données E2EE de l'org (dans le périmètre de la délégation) (révisé après L03c, 2026-11-20 ; après L03d, 2026-11-21)
 
+**Amendé par 14 (L21, 2026-11-30)** : route S+A ajoutée `GET /e2ee/key-chain/:kind/:ref?from=&limit=` (maillons
+`skc1`, mêmes contrôles que les lectures ci-dessous) ; `keyVersion` dans les lectures de messages et dans le corps
+des écritures (`409 key_rotation_required`, `409 key_rotated`) ; `awaitingKey.minVersion` (§4.2) ; ajout de membres
+refusé pendant une rotation exigée (14 §7).
+
 Toutes **S+A**, **sauf** `POST /e2ee/threads/:threadId/key-envelope/repose` (**S** seule, voir plus bas). En plus de §3.2, chaque route vérifie : la ressource appartient à l'org de
 l'autorisation ; l'utilisateur y a accès **maintenant** (`getPermission`, mêmes services que les routes
 HTTP de l'utilisateur) ; la délégation active contient l'entrée de la clé nécessaire (sinon

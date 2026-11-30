@@ -211,6 +211,19 @@ async fn lecture_dechiffrement_et_enveloppe_untrusted() {
 }
 
 #[tokio::test]
+async fn ancien_format_signale_et_v3_non_signale() {
+    let c = case("ancien format (sans manifeste ni fileUid), deux morceaux");
+    let name = c["expectedName"].as_str().unwrap_or("notes.md").to_owned();
+    let (api, llm, _cdn) = setup(&c, &name, (200, encrypted_of(&c)));
+    assert_eq!(run_read(&api, &llm, &json!({ "fileId": FILE }), cdn_init(1), keys_with(&c)).await, DoneReason::Idle);
+    assert_eq!(tool_results(&api)[0]["legacyFormat"], true, "ancien format : liaison nom/taille/id absente, signalée");
+    let v3 = case("v3, un seul morceau de 4 Mio");
+    let (api, llm, _cdn) = setup(&v3, "notes.md", (200, encrypted_of(&v3)));
+    assert_eq!(run_read(&api, &llm, &json!({ "fileId": FILE }), cdn_init(1), keys_with(&v3)).await, DoneReason::Idle);
+    assert!(tool_results(&api)[0].get("legacyFormat").is_none(), "v3 : pas de marque");
+}
+
+#[tokio::test]
 async fn max_bytes_coupe_sans_couper_un_caractere() {
     let c = case("v3, un seul morceau de 4 Mio");
     let (api, llm, _cdn) = setup(&c, "notes.md", (200, encrypted_of(&c)));

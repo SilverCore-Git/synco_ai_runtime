@@ -13,6 +13,10 @@
 //!    `{ id, name, spaceId, version, content, truncated }`, enveloppé `<untrusted source="file:<id>">` par
 //!    l'agent (texte de tiers).
 //!
+//! Fichier à l'ancien format (clé emballée sans `v3:`) : aucun manifeste, donc ni nom, ni taille, ni identifiant
+//! du fichier ne sont liés au contenu (seule l'authenticité des morceaux l'est) ; le résultat porte alors
+//! `"legacyFormat": true`.
+//!
 //! Aucun contenu, nom de fichier ni ticket n'est journalisé. `create_file` et `create_folder` restent à
 //! l'appareil : le relais ne sait que **lire** (10 §4.3 : une seule requête admise, `GET /object`).
 
@@ -223,14 +227,20 @@ async fn read_file(ctx: &ToolCtx<'_>, args: &Value) -> Outcome {
         Err(_) => return error("file_unreadable"),
     };
     let (content, truncated) = decode_clipped(&plain, max);
-    Outcome::Done(json!({
+    let mut result = json!({
         "id": id,
         "name": name,
         "spaceId": space,
         "version": version,
         "content": content,
         "truncated": truncated,
-    }))
+    });
+    // Fichier à l'ancien format (sans `v3:`) : ni nom, ni taille, ni identifiant liés à un manifeste authentifié ;
+    // seule l'authenticité des morceaux est prouvée. Le modèle (et l'utilisateur) en sont avertis (12 §4.2).
+    if opened.manifest().is_none() {
+        crate::json_set(&mut result, "legacyFormat", json!(true));
+    }
+    Outcome::Done(result)
 }
 
 #[cfg(test)]

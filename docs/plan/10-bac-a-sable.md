@@ -305,10 +305,21 @@ Kio, et rend le ticket ; (2) rien n'est lu pour un fichier qui n'est pas du text
 `awaiting_key`), clé du fichier déballée, manifeste authentifié dont le nom doit être `originalName`
 (`file_substituted`, FC11) ; (4) `GET /object` sur `cdn.sock`, taille reçue = taille annoncée ; (5) déchiffrement de
 tous les morceaux avant toute sortie (`file_unreadable` au moindre écart) ; (6) UTF-8 coupé à `maxBytes` (≤ 256
-Kio) sans couper un caractère ; résultat `{ id, name, spaceId, version, content, truncated }`, enveloppé
+Kio) sans couper un caractère ; résultat `{ id, name, spaceId, version, content, truncated }` (plus
+`"legacyFormat": true` pour un fichier à l'ancien format, voir **Limites** ci-dessous), enveloppé
 `<untrusted source="file:<id>">` (texte de tiers : la garde de fuite du proxy `web` le compte). `read_file` n'est
 **proposé** au modèle que si `init.cdnRelay`. `create_file`, `create_folder` et `update_text_file` restent à
 l'appareil : le relais ne sait que **lire** (une seule requête admise ; aucune route d'envoi sur le canal).
+
+**Limites de la liaison du contenu (`read_file`).** (a) Un fichier à l'**ancien format** (clé emballée sans le
+préfixe `v3:`) n'a pas de manifeste : ni son nom, ni sa taille, ni son identifiant ne sont liés à son contenu ;
+seule l'authenticité des morceaux (AES-GCM, ordre, dernier morceau) est prouvée. Le résultat porte alors
+`"legacyFormat": true` pour que l'agent et l'utilisateur sachent que la substitution par un autre fichier de
+l'espace n'est pas détectable (FC11 ne s'applique pas). (b) Le manifeste v3 lie le **nom** et la **taille du
+clair** (et le `fileUid` aux AAD des morceaux), mais **ni le `fileId` de l'enregistrement ni le `workspaceId`** :
+un fichier v3 valide de la même clé d'espace présenté sous un autre enregistrement de même nom serait accepté.
+Limite assumée, bornée par le contrôle d'accès de l'API (même espace, appartenance actuelle exigée aussi du
+propriétaire du fichier, entrée de clé déléguée) ; la lier exigerait un nouveau format de manifeste côté app.
 
 ### 4.4 Garde de fuite et provenance (worker ; PC93)
 

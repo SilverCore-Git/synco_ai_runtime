@@ -32,6 +32,7 @@ pub mod device;
 pub mod ec;
 pub mod encoding;
 pub mod error;
+pub mod file;
 pub mod identity;
 pub mod keys;
 pub mod message;

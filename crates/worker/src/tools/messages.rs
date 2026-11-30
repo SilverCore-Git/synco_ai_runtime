@@ -353,20 +353,13 @@ pub fn check_declaration(
     Ok((final_text, salt))
 }
 
-/// Jetons `<@:id>` du texte final, en références `user` (notifications de mention, ≤ 10 destinataires).
-fn user_references(text: &str) -> Vec<Value> {
-    let mut out: Vec<String> = Vec::new();
-    let mut rest = text;
-    while let Some(i) = rest.find("<@:") {
-        let after = rest.get(i.saturating_add(3)..).unwrap_or_default();
-        let Some(end) = after.find('>') else { break };
-        let id = after.get(..end).unwrap_or_default();
-        if runtime_protocol::ids::is_identifier(id) && !out.iter().any(|x| x == id) {
-            out.push(id.to_owned());
-        }
-        rest = after.get(end..).unwrap_or_default();
-    }
-    out.into_iter().take(m3::MAX_MENTIONS).map(|id| json!({ "type": "user", "id": id })).collect()
+/// Jetons `<@:id>` du texte final, en références `user` (notifications de mention) : **exactement** ceux
+/// du texte, comme l'app (`extractReferenceTokens`) ; `None` au-delà de 10 destinataires (relecture M5 :
+/// rien n'est tronqué en silence, l'action est abandonnée avant toute signature). Le superviseur refait
+/// le même calcul sur le texte qu'il relit et le relais refuse toute autre liste.
+fn user_references(text: &str) -> Option<Vec<Value>> {
+    let ids = m3::mention_ids(text);
+    (ids.len() <= m3::MAX_MENTIONS).then(|| ids.into_iter().map(|id| json!({ "type": "user", "id": id })).collect())
 }
 
 fn lock_fields(p: &Planned<'_>, body: &mut Value) -> Result<(), &'static str> {
@@ -473,14 +466,20 @@ async fn send_or_edit(p: &Planned<'_>, kind: DeclarationKind) -> Exec {
             let Some(thread) = msg.and_then(|m| m.get("threadId")).and_then(Value::as_str) else {
                 return Exec::Failed("key_unavailable".into());
             };
-            // Un message qui n'est pas un `m3` `rt1:` est refusé par l'API (`not_agent_message`) ; le worker
-            // envoie quand même pour que l'API clôture l'action en échec.
-            let current = msg.and_then(|m| m.get("iv")).and_then(Value::as_str).and_then(|iv| parse_m3_iv(iv).ok());
-            let (cmid, rev) =
-                current.map_or_else(|| (String::from("x"), 1), |c| (c.client_msg_id, c.rev.saturating_add(1)));
-            (thread.to_owned(), cmid, rev, Some(mid.to_owned()))
+            // Relecture M3 : un message qui n'est pas un `m3` d'auteur `rt1:` n'est pas un message de l'agent
+            // autonome ; abandon AVANT toute demande de signature (l'API le refuserait, `not_agent_message`),
+            // avec un code de la liste fermée des abandons.
+            let current = msg
+                .and_then(|m| m.get("iv"))
+                .and_then(Value::as_str)
+                .and_then(|iv| parse_m3_iv(iv).ok())
+                .filter(|c| m3::is_rt1_author(&c.author));
+            let Some(current) = current else { return Exec::Failed("action_not_accepted".into()) };
+            (thread.to_owned(), current.client_msg_id, current.rev.saturating_add(1), Some(mid.to_owned()))
         }
     };
+    // Relecture M5 : au plus 10 mentions, toutes celles du texte (sinon abandon, rien n'est signé).
+    let Some(refs) = user_references(&text) else { return Exec::Failed("action_not_accepted".into()) };
     let Some(key) = p.api.link().with_keys(|k| k.thread(&thread)) else {
         // 12 §4.2 : entrée retirée de la délégation depuis la création du plan.
         return Exec::Failed("key_unavailable".into());
@@ -506,7 +505,9 @@ async fn send_or_edit(p: &Planned<'_>, kind: DeclarationKind) -> Exec {
         Ok(s) => match (s.signature, s.error.as_deref()) {
             (Some(sig), None) => sig,
             (_, Some("delegation_changed")) => return Exec::Failed("key_unavailable".into()),
-            _ => return Exec::Failed("autonomy_required".into()),
+            (_, Some("autonomy_required")) | (None, None) => return Exec::Failed("autonomy_required".into()),
+            // `sign_refused`, `sign_duplicate`, `sign_limit` : le superviseur refuse ce contenu pour cette action.
+            _ => return Exec::Failed("action_not_accepted".into()),
         },
         Err(_) => return Exec::Failed("autonomy_required".into()),
     };
@@ -514,7 +515,6 @@ async fn send_or_edit(p: &Planned<'_>, kind: DeclarationKind) -> Exec {
     let Ok(iv) = m3::format_m3_iv(&iv) else { return Exec::Failed("tool_failed".into()) };
     // 5. Route du canal, avec le verrou (plan, cible non résolue, argsRefs, refs).
     let mut body = json!({ "leaseEpoch": p.lease_epoch, "content": ct.ciphertext_b64, "iv": iv });
-    let refs = user_references(&text);
     if !refs.is_empty() {
         crate::json_set(&mut body, "references", Value::Array(refs));
     }
@@ -582,7 +582,11 @@ mod tests {
     #[test]
     fn references_des_mentions() {
         let r = user_references("Bonjour <@:u1> et <@:u2> <@:u1> <@:a b> <@:");
-        assert_eq!(r, vec![json!({ "type": "user", "id": "u1" }), json!({ "type": "user", "id": "u2" })]);
+        assert_eq!(r, Some(vec![json!({ "type": "user", "id": "u1" }), json!({ "type": "user", "id": "u2" })]));
+        let ten: String = (0..10).map(|i| format!("<@:u{i}> ")).collect();
+        assert_eq!(user_references(&ten).map(|r| r.len()), Some(10));
+        // Onze destinataires : refus, jamais une liste tronquée.
+        assert_eq!(user_references(&format!("{ten}<@:u10>")), None);
     }
 
     #[test]

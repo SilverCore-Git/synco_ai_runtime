@@ -239,6 +239,67 @@ async fn message_edit_d_un_message_humain_reste_a_l_appareil() {
     });
 }
 
+/// Reprise qui garde les trames du worker (aucune demande `sign_message` attendue).
+async fn resume_frames(api: &FakeApi, llm: &FakeLlm) -> (DoneReason, Vec<String>) {
+    llm.push(Script::ok(sse_text(&["Fait."], (5, 2))));
+    let (peer, _t) = spawn_worker(api, llm, auto_init(), default_keys(true));
+    let done = peer.wait_done().await;
+    let raw = peer.raw.lock().unwrap().clone();
+    (done, raw)
+}
+
+/// Relecture M3 : le message visé n'est plus un `m3` `rt1:` à l'exécution (relu par le worker) ; abandon
+/// AVANT toute demande de signature, rien n'est écrit.
+#[tokio::test]
+async fn message_edit_d_un_message_devenu_non_m3_abandon_avant_signature() {
+    let llm = FakeLlm::start();
+    let id = "cm3agent0000000000000001";
+    // Entre la création du plan et l'exécution, le message est devenu un `m2`, ou un `m3` d'auteur `ai`.
+    for iv in ["m2.AAECAwQFBgcICQoL.c1.c2ln", "m3.AAECAwQFBgcICQoL.c1.ai.c2ln.0"] {
+        let api = FakeApi::new();
+        api.with(|st| {
+            st.thread_messages.push(json!({ "id": id, "threadId": THREAD, "senderId": USER,
+                "content": "x", "iv": format!("m3.AAECAwQFBgcICQoL.c1.rt1:{DELEGATION}.c2ln.0"), "replyToId": null,
+                "createdAt": "2026-11-25T09:00:00.000Z" }));
+            st.runtime_authored.push(id.into());
+        });
+        let actions = [json!({ "n": 1, "kind": "message.edit", "args": { "messageId": id, "text": "y" } })];
+        let pid = propose(&api, &llm, &args(&actions), auto_init()).await;
+        api.with(|st| assert_eq!(st.plan_posts[0]["plan"]["actions"][0]["executor"], "agent"));
+        let td = declaration(&pid, 1, DeclarationKind::Edit, json!({ "messageId": id }), None, "y");
+        api.decide_with(&pid, &[1], &[(1, td)]);
+        api.with(|st| st.thread_messages[0]["iv"] = json!(iv));
+        let (done, raw) = resume_frames(&api, &llm).await;
+        assert_eq!(done, DoneReason::Idle);
+        assert!(raw.iter().all(|f| !f.contains("sign_message")), "aucune demande de signature ({iv})");
+        api.with(|st| {
+            assert!(st.message_posts.is_empty(), "rien n'est écrit : {:?}", st.message_posts);
+            let abandoned = &st.abandon_posts.last().expect("abandon déclaré")["abandoned"];
+            assert_eq!(abandoned, &json!([{ "n": 1, "state": "failed", "code": "action_not_accepted" }]), "{iv}");
+        });
+    }
+}
+
+/// Relecture M5 : plus de 10 jetons `<@:id>` dans le texte engagé : abandon avant toute signature (jamais
+/// une liste de références tronquée en silence).
+#[tokio::test]
+async fn plus_de_dix_mentions_abandon_avant_signature() {
+    let api = FakeApi::new();
+    let llm = FakeLlm::start();
+    let text: String = (0..11).map(|i| format!("<@:cm3user{i:016}> ")).collect();
+    let actions = [json!({ "n": 1, "kind": "message.send", "args": { "threadId": THREAD, "text": text } })];
+    let pid = propose(&api, &llm, &args(&actions), auto_init()).await;
+    let td = declaration(&pid, 1, DeclarationKind::Send, json!({ "threadId": THREAD }), None, &text);
+    api.decide_with(&pid, &[1], &[(1, td)]);
+    let (done, raw) = resume_frames(&api, &llm).await;
+    assert_eq!(done, DoneReason::Idle);
+    assert!(raw.iter().all(|f| !f.contains("sign_message")), "aucune demande de signature");
+    api.with(|st| {
+        assert!(st.message_posts.is_empty());
+        assert_eq!(st.plans[&pid].state(1), "failed");
+    });
+}
+
 #[tokio::test]
 async fn mode_plan_tout_message_par_l_appareil() {
     let api = FakeApi::new();

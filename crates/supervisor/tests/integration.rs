@@ -2044,6 +2044,363 @@ async fn created_key_exige_un_mandat_v2_autonome() {
     assert!(alerts.contains(&"autonomy_disabled_by_config"), "{alerts:?}");
 }
 
+/// Plan des demandes `sign_message` de test.
+const SIGN_PLAN: &str = "6c2d3e4f-5061-4b72-8c83-a4b5c6d7e8f9";
+const SIGN_CMID: &str = "5f1e2d3c-4b5a-4968-8776-655443322110";
+
+/// Une demande `sign_message` : valide par défaut (message.send de `text` dans `THREAD`, révision 0),
+/// chaque cas de refus ne change qu'un seul champ.
+#[derive(Clone)]
+struct SignCase {
+    id: &'static str,
+    n: u64,
+    kind: synco_e2ee::message::DeclarationKind,
+    rev: u64,
+    /// Salon signé (AAD, octets) ; sa clé chiffre le message.
+    thread: String,
+    thread_key: [u8; 32],
+    /// Cible déclarée (`None` : salon venu par `argsRefs`, ou `messageId` pour une modification).
+    target: Value,
+    args_refs: Option<Value>,
+    text: String,
+    /// Texte réellement chiffré (défaut : `text`).
+    sealed_text: Option<String>,
+    /// `n` du sel (défaut : `n`).
+    salt_n: Option<u64>,
+    /// Sel de l'enveloppe remplacé.
+    envelope_salt: Option<[u8; 32]>,
+    /// Clair brut au lieu de l'enveloppe `{ salt, text }`.
+    raw_plain: bool,
+    /// Chiffré quelconque.
+    junk_ciphertext: bool,
+    user: &'static str,
+    org: &'static str,
+    /// Signature de la déclaration : `None` = clé épinglée de `USER` ; `Some(k)` = autre clé ; `fake_sig` = [7; 64].
+    other_signer: Option<[u8; 32]>,
+    fake_sig: bool,
+    delegation: Option<&'static str>,
+    td_override: Option<&'static str>,
+}
+
+impl SignCase {
+    fn ok(id: &'static str, n: u64) -> Self {
+        Self {
+            id,
+            n,
+            kind: synco_e2ee::message::DeclarationKind::Send,
+            rev: 0,
+            thread: THREAD.into(),
+            thread_key: THREAD_KEY,
+            target: json!({ "threadId": THREAD }),
+            args_refs: None,
+            text: "Bonjour <@:cm3member00000000000001>".into(),
+            sealed_text: None,
+            salt_n: None,
+            envelope_salt: None,
+            raw_plain: false,
+            junk_ciphertext: false,
+            user: USER,
+            org: ORG,
+            other_signer: None,
+            fake_sig: false,
+            delegation: None,
+            td_override: None,
+        }
+    }
+
+    /// Demande construite comme le worker (sel HKDF sous `CK`, enveloppe, AAD `rt1:<délégation>`).
+    fn request(&self, deleg: &str, user_key: &EcSigningKey) -> wire::SignMessageReq {
+        use synco_e2ee::message::{
+            TextDeclaration, declaration_signed_bytes, encode_text_envelope, encrypt_thread_message_v3, format_td,
+            text_commit, text_salt, thread_aad_v3,
+        };
+        let ck = SymmetricKey::from_bytes(CK);
+        let salt = text_salt(&ck, SESSION, SIGN_PLAN, self.salt_n.unwrap_or(self.n)).unwrap();
+        let d = TextDeclaration {
+            org_id: self.org.into(),
+            user_id: self.user.into(),
+            plan_id: SIGN_PLAN.into(),
+            n: self.n,
+            kind: self.kind,
+            target: self.target.as_object().unwrap().clone(),
+            args_refs: self.args_refs.as_ref().map(|r| r.as_object().unwrap().clone()),
+            text_commit: text_commit(&salt, &self.text),
+        };
+        let bytes = declaration_signed_bytes(&d).unwrap();
+        let sig = match (self.fake_sig, self.other_signer) {
+            (true, _) => [7u8; 64],
+            (false, Some(k)) => EcSigningKey::from_scalar(&k).unwrap().sign(bytes.as_bytes()),
+            (false, None) => user_key.sign(bytes.as_bytes()),
+        };
+        let td = self.td_override.map_or_else(|| format_td(&d, &sig).unwrap(), str::to_owned);
+        let delegation = self.delegation.unwrap_or(deleg);
+        let sealed = self.sealed_text.as_deref().unwrap_or(&self.text);
+        let envelope_salt = self.envelope_salt.unwrap_or(*salt);
+        let plain = if self.raw_plain {
+            sealed.to_owned()
+        } else {
+            encode_text_envelope(&synco_e2ee::encoding::hex(&envelope_salt), sealed).unwrap()
+        };
+        let aad = thread_aad_v3(&self.thread, USER, SIGN_CMID, &format!("rt1:{deleg}"), self.rev);
+        let ct =
+            encrypt_thread_message_v3(&SymmetricKey::from_bytes(self.thread_key), &aad, &plain, &mut OsRandom).unwrap();
+        wire::SignMessageReq {
+            id: self.id.into(),
+            thread_id: self.thread.clone(),
+            client_msg_id: SIGN_CMID.into(),
+            delegation_id: delegation.into(),
+            iv_b64: ct.iv_b64,
+            ciphertext_b64: if self.junk_ciphertext { "Y2hpZmZyZS1kZS10ZXN0".into() } else { ct.ciphertext_b64 },
+            rev: self.rev,
+            td,
+        }
+    }
+}
+
+/// Cas de `sign_message` : un valide, puis des refus qui ne diffèrent du valide que par un champ.
+fn sign_cases() -> Vec<SignCase> {
+    use synco_e2ee::message::DeclarationKind::Edit;
+    let ok = SignCase::ok;
+    let edit = |id, n, rev| SignCase {
+        kind: Edit,
+        rev,
+        target: json!({ "messageId": "cm3messageexample00000001" }),
+        ..ok(id, n)
+    };
+    let mentions = |k: usize| (0..k).map(|i| format!(" <@:cm3member{i:014}>")).collect::<String>();
+    vec![
+        ok("ok", 1),
+        // Rejeu de la même action, même révision (nouveau chiffré) : une seule signature.
+        ok("rejeu", 1),
+        SignCase { delegation: Some("b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e"), ..ok("autre-delegation", 3) },
+        SignCase { user: BAD_USER, ..ok("autre-utilisateur", 4) },
+        SignCase { org: "cm3orgautre0000000000001", ..ok("autre-org", 5) },
+        SignCase {
+            thread: "cm3threadinconnu00000001".into(),
+            target: json!({ "threadId": "cm3threadinconnu00000001" }),
+            ..ok("salon-non-delegue", 6)
+        },
+        SignCase { td_override: Some("td1:x:y"), ..ok("td-illisible", 7) },
+        SignCase { fake_sig: true, ..ok("signature-utilisateur-fausse", 8) },
+        SignCase { other_signer: Some([0x42; 32]), ..ok("signee-par-une-autre-cle", 9) },
+        SignCase { sealed_text: Some("Autre texte".into()), ..ok("autre-texte", 10) },
+        SignCase { envelope_salt: Some([0x5a; 32]), ..ok("sel-de-l-enveloppe-faux", 11) },
+        SignCase { junk_ciphertext: true, ..ok("chiffre-quelconque", 12) },
+        SignCase { raw_plain: true, ..ok("sans-enveloppe", 13) },
+        // Salon délégué, mais autre que la cible déclarée.
+        SignCase { thread: burst_thread(0), thread_key: BURST_KEY, ..ok("autre-salon", 14) },
+        // Salon venu par `argsRefs` (sortie d'une autre action) : le superviseur ne peut pas le comparer.
+        SignCase {
+            thread: burst_thread(0),
+            thread_key: BURST_KEY,
+            target: json!({}),
+            args_refs: Some(json!({ "threadId": "$1.id" })),
+            ..ok("salon-par-argsrefs", 15)
+        },
+        SignCase { rev: 1, ..ok("envoi-en-revision-1", 16) },
+        edit("modification-en-revision-0", 17, 0),
+        edit("modification-en-revision-1", 18, 1),
+        SignCase { text: format!("Onze{}", mentions(11)), ..ok("onze-mentions", 19) },
+        SignCase { text: format!("Dix{}", mentions(10)), ..ok("dix-mentions", 20) },
+        // Sel d'une autre action (texte engagé avec ce sel, de façon cohérente).
+        SignCase { salt_n: Some(99), ..ok("sel-d-une-autre-action", 21) },
+    ]
+}
+
+/// Demandes `sign_message` d'un worker scripté sous le mandat donné ; rend `init.delegationId`, les
+/// réponses, les demandes et la `csk` du runtime.
+async fn sign_under_mandate(
+    mandate: Mandate,
+) -> (
+    Option<String>,
+    Vec<wire::MessageSignatureMsg>,
+    Vec<wire::SignMessageReq>,
+    Vec<(&'static str, u16)>,
+    synco_e2ee::ec::EcPublicKey,
+) {
+    type Seen =
+        (Option<Option<String>>, Vec<wire::MessageSignatureMsg>, Vec<wire::SignMessageReq>, Vec<(&'static str, u16)>);
+    let seen = Arc::new(std::sync::Mutex::new(Seen::default()));
+    // Clé d'identité de `USER`, connue une fois le banc monté (la déclaration est signée par l'app).
+    let user_scalar: Arc<std::sync::Mutex<Option<[u8; 32]>>> = Arc::default();
+    let (s2, u2) = (Arc::clone(&seen), Arc::clone(&user_scalar));
+    let script: ScriptFn = Arc::new(move |_, io| {
+        let (seen, user_scalar) = (Arc::clone(&s2), Arc::clone(&u2));
+        Box::pin(async move {
+            let (mut rd, mut wr) = tokio::io::split(io);
+            let init = handshake(&mut rd, &mut wr).await;
+            let deleg = init.delegation_id.clone().unwrap_or_else(|| "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d".into());
+            let user_key = EcSigningKey::from_scalar(&user_scalar.lock().unwrap().unwrap()).unwrap();
+            let reqs: Vec<wire::SignMessageReq> = sign_cases().iter().map(|c| c.request(&deleg, &user_key)).collect();
+            let mut out = Vec::new();
+            for r in reqs.clone() {
+                wire::write_json(&mut wr, &WorkerMsg::SignMessage(r)).await.unwrap();
+                loop {
+                    if let SupervisorMsg::MessageSignature(m) = read(&mut rd).await {
+                        out.push(m);
+                        break;
+                    }
+                }
+            }
+            // Relecture M5 : écritures relayées d'un message signé, `references` = jetons du texte déclaré.
+            let mut relayed = Vec::new();
+            if let (Some(ok), Some(ten)) = (out[0].signature.clone(), out[19].signature.clone()) {
+                // `iv` `m3` à sept parties (délégation de test `d-good` : pas un UUID, `format_m3_iv` la refuserait).
+                let iv = |r: &wire::SignMessageReq, sig: &str| {
+                    format!("m3.{}.{}.rt1:{deleg}.{sig}.{}.{}", r.iv_b64, r.client_msg_id, r.rev, r.td)
+                };
+                let user = |id: &str| json!({ "type": "user", "id": id });
+                let member = user("cm3member00000000000001");
+                let ten_refs: Vec<Value> = (0..10).map(|i| user(&format!("cm3member{i:014}"))).collect();
+                let post = format!("/api/runtime/v1/e2ee/threads/{THREAD}/messages");
+                let cases: Vec<(&'static str, HttpMethod, String, Value)> = vec![
+                    (
+                        "refs-exactes",
+                        HttpMethod::Post,
+                        post.clone(),
+                        json!({ "iv": iv(&reqs[0], &ok), "references": [member] }),
+                    ),
+                    ("refs-absentes", HttpMethod::Post, post.clone(), json!({ "iv": iv(&reqs[0], &ok) })),
+                    (
+                        "refs-en-plus",
+                        HttpMethod::Post,
+                        post.clone(),
+                        json!({ "iv": iv(&reqs[0], &ok), "references": [member, user("cm3intrus000000000000001")] }),
+                    ),
+                    (
+                        "refs-d-un-autre-type",
+                        HttpMethod::Post,
+                        post.clone(),
+                        json!({ "iv": iv(&reqs[0], &ok), "references": [{ "type": "role", "id": "cm3member00000000000001" }] }),
+                    ),
+                    (
+                        "variante-du-chemin",
+                        HttpMethod::Post,
+                        format!("/api/runtime/v1/e2ee/THREADS/{THREAD}/Messages/"),
+                        json!({ "iv": iv(&reqs[0], &ok) }),
+                    ),
+                    (
+                        "signature-inconnue",
+                        HttpMethod::Post,
+                        post.clone(),
+                        json!({ "iv": iv(&reqs[0], &synco_e2ee::encoding::b64(&[9u8; 64])), "references": [member] }),
+                    ),
+                    (
+                        "dix-mentions",
+                        HttpMethod::Post,
+                        post,
+                        json!({ "iv": iv(&reqs[19], &ten), "references": ten_refs }),
+                    ),
+                    (
+                        "patch-refs-en-plus",
+                        HttpMethod::Patch,
+                        "/api/runtime/v1/e2ee/messages/cm3messageexample00000001".into(),
+                        json!({ "iv": iv(&reqs[0], &ok), "references": [member, member] }),
+                    ),
+                ];
+                for (name, method, path, body) in cases {
+                    for p in SignedRequest::split(name, method, &path, body.to_string().as_bytes(), true) {
+                        wire::write_json(&mut wr, &WorkerMsg::SignedRequest(p)).await.unwrap();
+                    }
+                    let (status, error, _) = response(&mut rd, name).await;
+                    relayed.push((name, if error.as_deref() == Some("relay_refused") { 0 } else { status.max(1) }));
+                }
+            }
+            *seen.lock().unwrap() = (Some(init.delegation_id), out, reqs, relayed);
+            let _ = wire::write_json(&mut wr, &WorkerMsg::Done(wire::DoneMsg { reason: wire::DoneReason::Idle })).await;
+        })
+    });
+    let launcher = ScriptedEach { script, n: Default::default() };
+    let env = setup_hops_mandate(Arc::new(launcher), 0, None, "http://127.0.0.1:9/v1", 0, mandate, "").await;
+    *user_scalar.lock().unwrap() = Some(*env.user_key.to_scalar());
+    wait_until("délégations traitées", || env.api.with(|st| st.delegation_status.len() == 2)).await;
+    authorize(&env).await;
+    env.api.push(json!({ "type": "conversation.wake", "sessionId": SESSION, "authId": AUTH, "reason": "inbox" }));
+    wait_until("signatures rendues", || seen.lock().unwrap().0.is_some()).await;
+    let csk = env.running.runtime.keys.csk().public_key().unwrap();
+    let (deleg, out, reqs, relayed) = seen.lock().unwrap().clone();
+    synco_ai_runtime::app::shutdown(&env.running.runtime).await;
+    (deleg.flatten(), out, reqs, relayed, csk)
+}
+
+/// L15-rt (12 §4.3, relecture I1, M5) : la `csk` ne signe un `m3` `rt1:` que sous un mandat v2 `auto`, pour
+/// la délégation courante et un salon délégué, et seulement un contenu **lié à l'action** : déclaration
+/// signée par la clé épinglée du propriétaire, enveloppe `{ salt, text }` relue sous la clé du salon, sel
+/// HKDF(CK) et empreinte de la déclaration, cible, révision, ≤ 10 mentions, une seule signature par
+/// `(planId, n, rev)`. Les octets sont reconstruits par le superviseur (propriétaire, `rt1:<délégation>`, `td`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sign_message_lie_le_contenu_signe_a_l_action() {
+    use synco_e2ee::delegation::MandateMode::{Auto, Plan};
+    let (deleg, out, reqs, relayed, csk) = sign_under_mandate(Mandate::V2(Auto, owner_pin())).await;
+    let deleg = deleg.expect("init.delegationId");
+    let got: Vec<(&str, Option<&str>)> = out.iter().map(|m| (m.id.as_str(), m.error.as_deref())).collect();
+    let refused = Some("sign_refused");
+    assert_eq!(
+        got,
+        [
+            ("ok", None),
+            ("rejeu", Some("sign_duplicate")),
+            ("autre-delegation", Some("delegation_changed")),
+            ("autre-utilisateur", refused),
+            ("autre-org", refused),
+            ("salon-non-delegue", refused),
+            ("td-illisible", refused),
+            ("signature-utilisateur-fausse", refused),
+            ("signee-par-une-autre-cle", refused),
+            ("autre-texte", refused),
+            ("sel-de-l-enveloppe-faux", refused),
+            ("chiffre-quelconque", refused),
+            ("sans-enveloppe", refused),
+            ("autre-salon", refused),
+            ("salon-par-argsrefs", None),
+            ("envoi-en-revision-1", refused),
+            ("modification-en-revision-0", refused),
+            ("modification-en-revision-1", None),
+            ("onze-mentions", refused),
+            ("dix-mentions", None),
+            ("sel-d-une-autre-action", refused),
+        ]
+    );
+    assert!(out.iter().all(|m| m.signature.is_some() == m.error.is_none()));
+    let ok = &reqs[0];
+    let bytes = synco_e2ee::message::thread_signed_v3(
+        &ok.thread_id,
+        USER,
+        &ok.client_msg_id,
+        &format!("rt1:{deleg}"),
+        &ok.iv_b64,
+        &ok.ciphertext_b64,
+        0,
+        Some(&ok.td),
+    );
+    let sig = synco_e2ee::encoding::from_b64(out[0].signature.as_deref().unwrap()).unwrap();
+    assert!(csk.verify(bytes.as_bytes(), &sig), "octets reconstruits par le superviseur, td compris");
+    // Sans `td` dans les octets, la signature ne vaut rien (la csk couvre la déclaration).
+    let without = bytes.rsplit_once('|').unwrap().0;
+    assert!(!csk.verify(without.as_bytes(), &sig));
+    // Relecture M5 : seules les écritures dont les `references` sont exactement les jetons du texte
+    // déclaré partent vers l'API (0 = refusé au relais, sans appel).
+    let passed: Vec<(&str, bool)> = relayed.iter().map(|(n, s)| (*n, *s != 0)).collect();
+    assert_eq!(
+        passed,
+        [
+            ("refs-exactes", true),
+            ("refs-absentes", false),
+            ("refs-en-plus", false),
+            ("refs-d-un-autre-type", false),
+            ("variante-du-chemin", false),
+            ("signature-inconnue", false),
+            ("dix-mentions", true),
+            ("patch-refs-en-plus", false),
+        ]
+    );
+    for m in [Mandate::V2(Plan, owner_pin()), Mandate::V1] {
+        let (_, out, _, relayed, _) = sign_under_mandate(m).await;
+        assert!(relayed.is_empty());
+        assert!(out.iter().all(|m| m.error.as_deref() == Some("autonomy_required") && m.signature.is_none()));
+    }
+}
+
 const MARKER: &str = "MARQUEUR-CONFIDENTIEL-9f3a7c";
 
 struct Marked;

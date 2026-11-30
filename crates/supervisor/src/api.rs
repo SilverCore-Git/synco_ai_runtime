@@ -109,6 +109,8 @@ pub enum Method {
     Put,
     /// DELETE.
     Delete,
+    /// PATCH.
+    Patch,
 }
 
 impl Method {
@@ -118,6 +120,7 @@ impl Method {
             Self::Post => "POST",
             Self::Put => "PUT",
             Self::Delete => "DELETE",
+            Self::Patch => "PATCH",
         }
     }
 
@@ -127,6 +130,7 @@ impl Method {
             Self::Post => reqwest::Method::POST,
             Self::Put => reqwest::Method::PUT,
             Self::Delete => reqwest::Method::DELETE,
+            Self::Patch => reqwest::Method::PATCH,
         }
     }
 }
@@ -139,6 +143,7 @@ impl From<runtime_protocol::pipe::HttpMethod> for Method {
             H::Post => Self::Post,
             H::Put => Self::Put,
             H::Delete => Self::Delete,
+            H::Patch => Self::Patch,
         }
     }
 }

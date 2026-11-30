@@ -420,9 +420,9 @@ pub fn parse_arg_ref(text: &str) -> Option<(u64, &str)> {
     Some((m.parse().ok()?, field))
 }
 
-/// Champs qu'une action peut exporter, tous `kind` confondus (12 §4).
+/// Champs qu'une action peut exporter, tous `kind` confondus (12 §4, §4.2).
 fn is_export_field(field: &str) -> bool {
-    matches!(field, "id" | "spaceId")
+    matches!(field, "id" | "spaceId" | "threadId" | "peerId")
 }
 
 /// Verrou de l'API pour un `server.call` (12 §8.4, point 4) : condensat de l'appel reçu égal à
@@ -518,6 +518,8 @@ pub enum ParamType {
     Integer,
     /// Booléen.
     Boolean,
+    /// Liste d'identifiants distincts (bornes en nombre d'éléments, kinds de L00i seulement).
+    Ids,
 }
 
 /// Contrainte d'un champ d'`args`.
@@ -546,6 +548,9 @@ impl ParamSpec {
     }
     const fn free_text() -> Self {
         Self { kind: ParamType::String, required: false, min: None, max: None, id: false, one_of: None }
+    }
+    const fn ids(required: bool, min: u64, max: u64) -> Self {
+        Self { kind: ParamType::Ids, required, min: Some(min), max: Some(max), id: true, one_of: None }
     }
 }
 
@@ -635,7 +640,7 @@ fn bound(value: Option<&Value>) -> Option<Option<u64>> {
     }
 }
 
-/// Types d'action v1 (12 §4, liste fermée).
+/// Types d'action (12 §4, liste fermée ; neuf `kind` ajoutés par L00i, 12 §4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionKind {
     /// `category.create`.
@@ -648,6 +653,24 @@ pub enum ActionKind {
     FileCreateText,
     /// `server.call`.
     ServerCall,
+    /// `message.send` (`send_message`, `forward_message`).
+    MessageSend,
+    /// `message.edit` (`edit_message`).
+    MessageEdit,
+    /// `dm.send` (`send_dm`).
+    DmSend,
+    /// `dm.edit` (`edit_dm`).
+    DmEdit,
+    /// `file.update_text` (`update_text_file`).
+    FileUpdateText,
+    /// `space.add_members` (`add_space_members`).
+    SpaceAddMembers,
+    /// `thread.add_members` (`add_thread_members`).
+    ThreadAddMembers,
+    /// `support.create` (`create_support_ticket`).
+    SupportCreate,
+    /// `support.reply` (`reply_support_ticket`).
+    SupportReply,
 }
 
 /// Extensions de `textFileFormats.ts` (`TEXT_FILE_FORMATS`, synco_app) admises par
@@ -657,30 +680,127 @@ pub const TEXT_FILE_EXTENSIONS: [&str; 25] = [
     "sh", "java", "c", "cpp", "cs", "php", "go", "rs", "rb",
 ];
 
+/// Texte d'un message, d'une MP ou d'un ticket (12 §4.2).
+const MAX_MESSAGE_TEXT: u64 = 8_000;
+/// Commentaire d'un transfert (`forwardOf`).
+const MAX_FORWARD_COMMENT: u64 = 2_000;
+
+/// Ce que l'exécutant conditionnel lit hors de l'action (12 §4.2) : connu du worker **et** de l'appareil.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecutorFacts {
+    /// Salons dont l'entrée `thread:<id>` figure dans la délégation courante (`thread.add_members`).
+    pub delegated_threads: BTreeSet<String>,
+    /// Messages dont l'en-tête `iv` est un `m3` d'auteur `rt1:` d'une délégation du **même** utilisateur
+    /// vers **ce** runtime dans **cette** org (`message.edit`, 12 §4.3).
+    pub runtime_authored_messages: BTreeSet<String>,
+    /// Outils proposables à l'org (au manifeste, politique non `deny`) : un kind de L00i n'est admis que si
+    /// son outil y figure (même règle que `declaredToolAvailable` de l'app).
+    pub available_tools: BTreeSet<String>,
+}
+
 impl ActionKind {
     /// Lecture stricte.
     pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "category.create" => Ok(Self::CategoryCreate),
-            "thread.create" => Ok(Self::ThreadCreate),
-            "folder.create" => Ok(Self::FolderCreate),
-            "file.create_text" => Ok(Self::FileCreateText),
-            "server.call" => Ok(Self::ServerCall),
-            _ => Err(Error::InvalidInput),
+        Ok(match value {
+            "category.create" => Self::CategoryCreate,
+            "thread.create" => Self::ThreadCreate,
+            "folder.create" => Self::FolderCreate,
+            "file.create_text" => Self::FileCreateText,
+            "server.call" => Self::ServerCall,
+            "message.send" => Self::MessageSend,
+            "message.edit" => Self::MessageEdit,
+            "dm.send" => Self::DmSend,
+            "dm.edit" => Self::DmEdit,
+            "file.update_text" => Self::FileUpdateText,
+            "space.add_members" => Self::SpaceAddMembers,
+            "thread.add_members" => Self::ThreadAddMembers,
+            "support.create" => Self::SupportCreate,
+            "support.reply" => Self::SupportReply,
+            _ => return Err(Error::InvalidInput),
+        })
+    }
+
+    /// Valeur JSON.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CategoryCreate => "category.create",
+            Self::ThreadCreate => "thread.create",
+            Self::FolderCreate => "folder.create",
+            Self::FileCreateText => "file.create_text",
+            Self::ServerCall => "server.call",
+            Self::MessageSend => "message.send",
+            Self::MessageEdit => "message.edit",
+            Self::DmSend => "dm.send",
+            Self::DmEdit => "dm.edit",
+            Self::FileUpdateText => "file.update_text",
+            Self::SpaceAddMembers => "space.add_members",
+            Self::ThreadAddMembers => "thread.add_members",
+            Self::SupportCreate => "support.create",
+            Self::SupportReply => "support.reply",
         }
     }
 
-    /// Champs exportés (12 §4).
+    /// Kind de L00i (12 §4.2) : lié à un outil de l'agent, exécutant éventuellement conditionnel.
+    #[must_use]
+    pub const fn is_l00i(self) -> bool {
+        !matches!(
+            self,
+            Self::CategoryCreate | Self::ThreadCreate | Self::FolderCreate | Self::FileCreateText | Self::ServerCall
+        )
+    }
+
+    /// Kind dont l'exécutant dépend du contexte en mode autonome et dont la **cible** est engagée par
+    /// `serverDigests[n]` quand il est exécuté par le runtime (12 §4.2, §8.4 point 6).
+    #[must_use]
+    pub const fn is_targeted(self) -> bool {
+        matches!(self, Self::MessageSend | Self::MessageEdit | Self::ThreadAddMembers)
+    }
+
+    /// Champs exportés (12 §4, §4.2).
     #[must_use]
     pub const fn exports(self) -> &'static [&'static str] {
         match self {
-            Self::ServerCall => &["id"],
-            _ => &["id", "spaceId"],
+            Self::ServerCall | Self::DmEdit | Self::SupportCreate | Self::SupportReply => &["id"],
+            Self::MessageSend | Self::MessageEdit => &["id", "threadId"],
+            Self::DmSend => &["id", "peerId"],
+            Self::FileUpdateText => &["id", "spaceId"],
+            Self::SpaceAddMembers => &["spaceId"],
+            Self::ThreadAddMembers => &["threadId"],
+            Self::CategoryCreate | Self::ThreadCreate | Self::FolderCreate | Self::FileCreateText => &["id", "spaceId"],
         }
+    }
+
+    /// Outil de l'agent d'un kind de L00i (`message.send` : `forward_message` si `forwardOf`) ; `None` pour
+    /// un kind historique.
+    #[must_use]
+    pub fn tool(self, args: &Map<String, Value>, args_refs: Option<&Map<String, Value>>) -> Option<&'static str> {
+        Some(match self {
+            Self::MessageSend => {
+                let forward = args.contains_key("forwardOf") || args_refs.is_some_and(|r| r.contains_key("forwardOf"));
+                if forward { "forward_message" } else { "send_message" }
+            }
+            Self::MessageEdit => "edit_message",
+            Self::DmSend => "send_dm",
+            Self::DmEdit => "edit_dm",
+            Self::FileUpdateText => "update_text_file",
+            Self::SpaceAddMembers => "add_space_members",
+            Self::ThreadAddMembers => "add_thread_members",
+            Self::SupportCreate => "create_support_ticket",
+            Self::SupportReply => "reply_support_ticket",
+            Self::CategoryCreate
+            | Self::ThreadCreate
+            | Self::FolderCreate
+            | Self::FileCreateText
+            | Self::ServerCall => {
+                return None;
+            }
+        })
     }
 
     /// Exécutant (12 §4) selon le mode du mandat vérifié et la politique effective de
     /// `create_thread` ; `None` : action hors plan (`thread.create` en mode autonome sous `auto`).
+    /// Kinds de L00i : appareil ici ; leur exécutant conditionnel est [`conditional_executor`].
     #[must_use]
     pub const fn executor(self, mode: MandateMode, create_thread_ask: bool) -> Option<Executor> {
         match (self, mode) {
@@ -699,6 +819,7 @@ impl ActionKind {
     fn schema(self) -> ArgsSchema {
         const TYPES: &[&str] = &["text", "voice"];
         let name = ParamSpec::text(true, 1, 255);
+        let message = ParamSpec::text(true, 1, MAX_MESSAGE_TEXT);
         let fields: Vec<(&str, ParamSpec)> = match self {
             Self::CategoryCreate => vec![("name", name), ("spaceId", ParamSpec::id(false))],
             Self::ThreadCreate => vec![
@@ -717,9 +838,141 @@ impl ActionKind {
                 ("folderId", ParamSpec::id(false)),
             ],
             Self::ServerCall => vec![],
+            // Texte : 0 à 8 000 ici, puis 1 à 8 000 (ou 0 à 2 000 avec `forwardOf`) dans `validate_plan`.
+            Self::MessageSend => vec![
+                ("threadId", ParamSpec::id(true)),
+                ("text", ParamSpec::text(true, 0, MAX_MESSAGE_TEXT)),
+                ("replyTo", ParamSpec::id(false)),
+                ("mentionUserIds", ParamSpec::ids(false, 0, 10)),
+                ("fileIds", ParamSpec::ids(false, 0, 10)),
+                ("forwardOf", ParamSpec::id(false)),
+            ],
+            Self::MessageEdit => vec![("messageId", ParamSpec::id(true)), ("text", message)],
+            Self::DmSend => {
+                vec![("peerId", ParamSpec::id(true)), ("text", message), ("fileIds", ParamSpec::ids(false, 0, 10))]
+            }
+            Self::DmEdit => vec![("dmMessageId", ParamSpec::id(true)), ("text", message)],
+            Self::FileUpdateText => vec![
+                ("fileId", ParamSpec::id(true)),
+                ("content", ParamSpec { max: Some(262_144), ..ParamSpec::free_text() }.required()),
+                ("baseVersion", ParamSpec::text(true, 1, 100)),
+            ],
+            Self::SpaceAddMembers => vec![("spaceId", ParamSpec::id(true)), ("userIds", ParamSpec::ids(true, 1, 100))],
+            Self::ThreadAddMembers => {
+                vec![("threadId", ParamSpec::id(true)), ("userIds", ParamSpec::ids(true, 1, 100))]
+            }
+            Self::SupportCreate => vec![("subject", ParamSpec::text(true, 1, 200)), ("text", message)],
+            Self::SupportReply => vec![("ticketId", ParamSpec::id(true)), ("text", message)],
         };
         fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
     }
+}
+
+/// Champs de cible d'un kind ciblé (12 §8.4 point 6) : seuls ceux-là peuvent venir par `argsRefs` pour
+/// une exécution par le runtime (PC94 : un texte venu d'une autre action → appareil).
+#[must_use]
+pub const fn target_fields(kind: ActionKind) -> &'static [&'static str] {
+    match kind {
+        ActionKind::MessageSend => &["threadId", "replyTo"],
+        ActionKind::MessageEdit => &["messageId"],
+        ActionKind::ThreadAddMembers => &["threadId"],
+        _ => &[],
+    }
+}
+
+/// Exécutant conditionnel d'un kind de L00i (12 §4.2, §10.7) ; même fonction côté appareil (règle 8 du
+/// §5, `messageKindExecutor` de l'app). `prior` = kind et exécutant des actions antérieures (`n - 1`
+/// premières), pour les cibles venues par `argsRefs`.
+///
+/// - mode `plan`, MP, fichiers, espaces, support : **appareil** (EX-13, CDN, FC1, 03 §2) ;
+/// - `message.send` : runtime sans fichier (liste non vide) ni transfert, `argsRefs` limité à `threadId` / `replyTo` ;
+/// - `message.edit` : runtime si le message visé est de l'agent autonome de ce même utilisateur vers ce
+///   runtime, ou s'il vient par `argsRefs` (`$m.id`) d'un `message.send` d'exécutant agent ; `argsRefs`
+///   limité à `messageId` ;
+/// - `thread.add_members` : runtime si `thread:<threadId>` est délégué, ou si `threadId` vient par
+///   `argsRefs` (`$m.id`) d'un `thread.create` d'exécutant agent.
+#[must_use]
+pub fn conditional_executor(
+    kind: ActionKind,
+    action: &Map<String, Value>,
+    mode: MandateMode,
+    facts: &ExecutorFacts,
+    prior: &[(ActionKind, Executor)],
+) -> Executor {
+    if mode != MandateMode::Auto || !kind.is_targeted() {
+        return Executor::Device;
+    }
+    let empty = Map::new();
+    let args = action.get("args").and_then(Value::as_object).unwrap_or(&empty);
+    let refs = action.get("argsRefs").and_then(Value::as_object).unwrap_or(&empty);
+    let allowed = target_fields(kind);
+    if refs.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return Executor::Device;
+    }
+    // Cible venue de l'action `m` : `$m.id` d'un kind et d'un exécutant donnés.
+    let from = |field: &str, source: ActionKind| -> Option<bool> {
+        let (m, export) = refs.get(field)?.as_str().and_then(parse_arg_ref)?;
+        let src = index(m).and_then(|i| prior.get(i)).copied();
+        Some(export == "id" && src == Some((source, Executor::Agent)))
+    };
+    let agent = match kind {
+        ActionKind::MessageSend => {
+            let files = args.get("fileIds").and_then(Value::as_array).is_some_and(|f| !f.is_empty());
+            !files && !args.contains_key("forwardOf")
+        }
+        ActionKind::MessageEdit => from("messageId", ActionKind::MessageSend).unwrap_or_else(|| {
+            args.get("messageId").and_then(Value::as_str).is_some_and(|m| facts.runtime_authored_messages.contains(m))
+        }),
+        ActionKind::ThreadAddMembers => from("threadId", ActionKind::ThreadCreate).unwrap_or_else(|| {
+            args.get("threadId").and_then(Value::as_str).is_some_and(|t| facts.delegated_threads.contains(t))
+        }),
+        _ => false,
+    };
+    if agent { Executor::Agent } else { Executor::Device }
+}
+
+/// `(kind, target, argsRefs)` d'une action ciblée.
+pub type ActionTarget = (ActionKind, Map<String, Value>, Option<Map<String, Value>>);
+
+/// Cible d'une action ciblée (12 §8.4 point 6) : `{ threadId, replyTo? }`, `{ messageId }` ou
+/// `{ threadId, userIds }` (`userIds` triés par unités UTF-16, sans doublon), sans les champs venus par
+/// `argsRefs`. `None` pour un autre kind.
+#[must_use]
+pub fn action_target(action: &Map<String, Value>) -> Option<ActionTarget> {
+    let kind = str_field(action, "kind").and_then(|k| ActionKind::parse(k).ok()).filter(|k| k.is_targeted())?;
+    let empty = Map::new();
+    let args = action.get("args").and_then(Value::as_object).unwrap_or(&empty);
+    let mut target = Map::new();
+    for f in target_fields(kind) {
+        if let Some(v) = args.get(*f).filter(|v| v.is_string()) {
+            target.insert((*f).to_owned(), v.clone());
+        }
+    }
+    if kind == ActionKind::ThreadAddMembers
+        && let Some(list) = args.get("userIds").and_then(Value::as_array)
+    {
+        let mut ids: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+        ids.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+        ids.dedup();
+        target
+            .insert("userIds".to_owned(), Value::Array(ids.into_iter().map(|s| Value::String(s.to_owned())).collect()));
+    }
+    let refs = action.get("argsRefs").and_then(Value::as_object).cloned();
+    Some((kind, target, refs))
+}
+
+/// Condensats de cible (`n`, hex) des actions ciblées d'exécutant agent, dans l'ordre de `n`
+/// (12 §8.4 point 6) ; à joindre à `serverDigests` à la création.
+pub fn plan_target_digests(plan: &Value, graph: &PlanGraph) -> Result<Vec<(u64, String)>> {
+    let actions = plan.get("actions").and_then(Value::as_array).ok_or(Error::InvalidInput)?;
+    let mut out = Vec::new();
+    for a in graph.actions().iter().filter(|a| a.executor == Executor::Agent) {
+        let action = index(a.n).and_then(|i| actions.get(i)).and_then(Value::as_object).ok_or(Error::InvalidInput)?;
+        if let Some((kind, target, refs)) = action_target(action) {
+            out.push((a.n, crate::message::target_digest(kind.as_str(), &target, refs.as_ref())?));
+        }
+    }
+    Ok(out)
 }
 
 impl ParamSpec {
@@ -742,6 +995,8 @@ pub struct PlanContext<'a> {
     pub mode: MandateMode,
     /// Politique effective de `create_thread` = `ask` (exécutants en mode autonome, §4).
     pub create_thread_ask: bool,
+    /// Faits de l'exécutant conditionnel et outils proposables (kinds de L00i, §4.2).
+    pub facts: &'a ExecutorFacts,
 }
 
 /// Action du graphe : ce que l'API connaît sans le contenu (12 §8.1, §12.2).
@@ -864,6 +1119,14 @@ fn check_arg(spec: &ParamSpec, value: &Value) -> bool {
                 || n.as_i64().is_some_and(|i| i < 0 && i.unsigned_abs() <= MAX_SAFE_INTEGER && spec.min.is_none())
         }
         (ParamType::Boolean, Value::Bool(_)) => true,
+        (ParamType::Ids, Value::Array(items)) => {
+            let len = u64::try_from(items.len()).unwrap_or(u64::MAX);
+            let distinct: BTreeSet<&str> = items.iter().filter_map(Value::as_str).collect();
+            spec.min.is_none_or(|m| len >= m)
+                && spec.max.is_none_or(|m| len <= m)
+                && distinct.len() == items.len()
+                && distinct.iter().all(|id| is_valid_id(id))
+        }
         _ => false,
     }
 }
@@ -950,6 +1213,14 @@ pub fn validate_plan(plan: &Value, ctx: &PlanContext<'_>) -> core::result::Resul
 
         // Règle 4 : kind, tool, args.
         let kind = str_field(a, "kind").and_then(|k| ActionKind::parse(k).ok()).ok_or(P::Kind)?;
+        // Kind de L00i : lié à son outil, qui doit être proposable à l'org (pas `deny`, 12 §4.2).
+        if kind.is_l00i() {
+            let args = a.get("args").and_then(Value::as_object).ok_or(P::Args)?;
+            let refs = a.get("argsRefs").and_then(Value::as_object);
+            if !kind.tool(args, refs).is_some_and(|t| ctx.facts.available_tools.contains(t)) {
+                return Err(P::Kind);
+            }
+        }
         let schema = match (kind, a.get("tool")) {
             (ActionKind::ServerCall, Some(tool)) => {
                 tool.as_str().and_then(|t| ctx.manifest.get(t)).cloned().ok_or(P::Kind)?
@@ -960,6 +1231,16 @@ pub fn validate_plan(plan: &Value, ctx: &PlanContext<'_>) -> core::result::Resul
         let args = a.get("args").and_then(Value::as_object).ok_or(P::Args)?;
         for (field, value) in args {
             if !schema.get(field).is_some_and(|spec| check_arg(spec, value)) {
+                return Err(P::Args);
+            }
+        }
+        if kind == ActionKind::MessageSend {
+            // 12 §4.2 : 1 à 8 000 caractères, ou 0 à 2 000 avec `forwardOf` (args ou argsRefs).
+            let forward = args.contains_key("forwardOf")
+                || a.get("argsRefs").and_then(Value::as_object).is_some_and(|r| r.contains_key("forwardOf"));
+            let len = str_field(args, "text").map(char_len);
+            let ok = len.is_none_or(|l| if forward { l <= MAX_FORWARD_COMMENT } else { l >= 1 });
+            if !ok {
                 return Err(P::Args);
             }
         }
@@ -993,10 +1274,13 @@ pub fn validate_plan(plan: &Value, ctx: &PlanContext<'_>) -> core::result::Resul
         for (field, target) in refs.into_iter().flatten() {
             let (m, export) = target.as_str().and_then(parse_arg_ref).ok_or(P::ArgsRefs)?;
             let source = index(m).and_then(|j| kinds.get(j)).ok_or(P::ArgsRefs)?;
+            // Kinds de L00i : une référence ne remplace qu'un champ chaîne (jamais une liste d'identifiants).
+            let string_field = schema.get(field).is_some_and(|spec| spec.kind == ParamType::String);
             if !after.contains(&m)
                 || !source.exports().contains(&export)
                 || !schema.contains_key(field)
                 || args.contains_key(field)
+                || (kind.is_l00i() && !string_field)
             {
                 return Err(P::ArgsRefs);
             }
@@ -1006,7 +1290,13 @@ pub fn validate_plan(plan: &Value, ctx: &PlanContext<'_>) -> core::result::Resul
             return Err(P::Args);
         }
 
-        let executor = kind.executor(ctx.mode, ctx.create_thread_ask).ok_or(P::Kind)?;
+        let executor = if kind.is_l00i() {
+            let prior: Vec<(ActionKind, Executor)> =
+                kinds.iter().copied().zip(graph.iter().map(|g: &GraphAction| g.executor)).collect();
+            conditional_executor(kind, a, ctx.mode, ctx.facts, &prior)
+        } else {
+            kind.executor(ctx.mode, ctx.create_thread_ask).ok_or(P::Kind)?
+        };
         kinds.push(kind);
         graph.push(GraphAction { n, executor, after });
     }

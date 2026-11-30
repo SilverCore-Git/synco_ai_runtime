@@ -79,6 +79,7 @@ autre trame `0x02` du worker (retrait, `space`, `conv`, `llm_credential`, plusie
 | `signed_request_response` | `id`, `status`, `headers`, `body`, `part?`, `last?`, `error?` | Réponse à `signed_request` (§4), en une ou plusieurs parties |
 | `snapshot_request` | `requestId` | **Ajout L05** : un client reprend hors du tampon de rejeu (05 §3) ; le worker répond par `snapshot` (§4) |
 | `created_key` | `ref`, `envelope?`, `error?` | **Ajout L07** : réponse à la trame `0x02` du worker (§2.1, §3.2) |
+| `message_signature` | `id`, `signature?`, `error?` | **Ajout L15-rt** : réponse à `sign_message` (signature `csk` `b64` d'un `m3` `rt1:`, ou `autonomy_required`, `delegation_changed`, `sign_refused`, `sign_duplicate`, `sign_limit` ; 12 §4.2) |
 
 ### 3.1 Configuration LLM (`llm`)
 
@@ -139,6 +140,7 @@ gardée). Source : `crates/runtime-protocol/src/pipe.rs` (`CreatedKeyMsg`),
 | `event` | `event` : trame runtime → client complète (05 §5), déjà chiffrée, avec `epoch` et `seq` | Le superviseur la met dans le tampon de reprise et la diffuse aux WebSocket de la conversation **sans la lire** |
 | `status` | `status`, `reason?` | Changement d'état (le worker l'a déjà enregistré dans l'API) |
 | `need_key` | `kind`, `ref` | Clé absente de la délégation (03 §11) ; le superviseur répond par `keys` si elle arrive |
+| `sign_message` | `id`, `threadId`, `clientMsgId`, `delegationId`, `ivB64`, `ciphertextB64`, `rev`, `td` | **Ajout L15-rt** : le superviseur reconstruit et signe avec `csk` les octets `m3` signés (préfixe `synco-sig-v2`, `td` compris, 12 §4.3) d'un message autonome, `senderId` = propriétaire, auteur `rt1:<délégation courante>` ; mandat v2 `auto`, salon délégué, `td` de CE propriétaire dans CETTE org signée par sa clé épinglée, contenu relu et lié à l'action (enveloppe, sel HKDF sous `CK`, `textCommit`, cible, révision, ≤ 10 mentions), une seule signature par `(planId, n, rev)`, 200 au plus par worker ; le relais n'envoie ensuite l'écriture du message que si ses `references` sont exactement les jetons `<@:id>` du texte (12 §4.3) |
 | `signed_request` | `id`, `method`, `path`, `body` (b64), `withAuth` (bool), `part?`, `last?` | Requête vers l'API que **le superviseur signe** avec `sig` (le worker n'a jamais la clé privée, mesure 7) ; `path` doit commencer par `/api/runtime/v1/conversations/<sessionId>`, `/api/runtime/v1/e2ee/`, `/api/runtime/v1/tickets/llm` ou `/api/runtime/v1/delegations/<délégation du propriétaire>/entries` ; sinon refus |
 | `snapshot` | `requestId`, `event` | **Ajout L05** : réponse à `snapshot_request` ; `event` = la trame `snapshot` complète de 05 §5.2, déjà chiffrée (seul le worker peut produire `state`). Le superviseur ne l'envoie qu'au client demandeur, sans la mettre dans le tampon |
 | `inbox_ack` | `ids` | Éléments consommés (après écriture de l'historique) |

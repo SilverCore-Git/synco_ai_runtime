@@ -12,8 +12,8 @@ use runtime_protocol::pipe::{PlanInit, PlanMode, ToolPolicy};
 use serde_json::{Map, Value, json};
 use synco_e2ee::delegation::MandateMode;
 use synco_e2ee::plan::{
-    ActionKind, ActionState, Executor, GraphAction, PlanContext, PlanGraph, ToolManifest, parse_arg_ref,
-    plan_server_digests, validate_plan,
+    ActionKind, ActionState, Executor, ExecutorFacts, GraphAction, PlanContext, PlanGraph, ToolManifest, parse_arg_ref,
+    plan_server_digests, plan_target_digests, validate_plan,
 };
 
 use crate::provider::ToolDef;
@@ -26,6 +26,24 @@ pub const MAX_PLANS_PER_TURN: usize = 3;
 
 /// Description de l'outil donnée au modèle (12 §3.1, PC58), reprise telle quelle.
 pub const DESCRIPTION: &str = "Propose un plan d'actions que l'utilisateur validera. Déclare pour chaque action, dans `after`, toutes les actions dont elle a **réellement** besoin, et seulement celles-là : une action sans `after` démarre tout de suite, et les actions prêtes s'exécutent **en parallèle**. N'ajoute jamais de dépendance pour imposer un ordre d'affichage ou par prudence : chaque `after` superflu ralentit le plan. Quand une action utilise l'identifiant créé par une autre, mets cette autre dans `after` et l'identifiant dans `argsRefs` (`\"$<n>.id\"`). Regroupe les actions liées avec `groups` (par exemple une catégorie et ses salons) pour que l'utilisateur lise le plan facilement ; les groupes ne changent pas l'exécution. Un plan compte **au plus 100 actions** (et 2 000 dépendances au total) : au-delà, découpe le travail en plusieurs plans successifs, chacun cohérent et utile seul (par exemple une catégorie complète par plan), et propose le suivant une fois le précédent exécuté. Tu as droit à 3 plans consécutifs par tour.";
+
+/// `kind` proposables (12 §4, §4.2) ; un kind de L00i n'est admis que si son outil est proposable.
+pub const KINDS: [&str; 14] = [
+    "category.create",
+    "thread.create",
+    "folder.create",
+    "file.create_text",
+    "server.call",
+    "message.send",
+    "message.edit",
+    "dm.send",
+    "dm.edit",
+    "file.update_text",
+    "space.add_members",
+    "thread.add_members",
+    "support.create",
+    "support.reply",
+];
 
 /// `propose_actions` tel que le voit le modèle.
 #[must_use]
@@ -43,7 +61,7 @@ pub fn tool_def() -> ToolDef {
                     "required": ["id", "label"] } },
                 "actions": { "type": "array", "items": { "type": "object", "properties": {
                     "n": { "type": "integer", "description": "Position, de 1 sans trou." },
-                    "kind": { "type": "string", "enum": ["category.create", "thread.create", "folder.create", "file.create_text", "server.call"] },
+                    "kind": { "type": "string", "enum": KINDS },
                     "tool": { "type": "string", "description": "Seulement pour server.call." },
                     "args": { "type": "object" },
                     "group": { "type": "string" },
@@ -81,6 +99,7 @@ pub fn propose(
     cfg: &PlanInit,
     specs: &[ToolSpec],
     policy: &BTreeMap<String, ToolPolicy>,
+    facts: &ExecutorFacts,
 ) -> Result<Proposal, &'static str> {
     let (plan_id, session_id, tool_call_id) = ids;
     let root = args.as_object().ok_or("plan_header")?;
@@ -132,9 +151,13 @@ pub fn propose(
             PlanMode::Auto => MandateMode::Auto,
         },
         create_thread_ask,
+        facts,
     };
     let graph = validate_plan(&plan, &ctx).map_err(synco_e2ee::plan::PlanInvalid::detail)?;
-    let digests = plan_server_digests(&plan).map_err(|_| "plan_args")?;
+    // `server.call` (PC47) et cibles des actions de message ou de membres d'agent (12 §8.4 point 6).
+    let mut digests = plan_server_digests(&plan).map_err(|_| "plan_args")?;
+    digests.extend(plan_target_digests(&plan, &graph).map_err(|_| "plan_args")?);
+    digests.sort_by_key(|(n, _)| *n);
     let meta = json!({
         "planId": plan_id,
         "toolCallId": tool_call_id,
@@ -162,6 +185,9 @@ pub struct ViewAction {
     pub state: ActionState,
     /// Sortie enregistrée par l'API (identifiants), si elle existe.
     pub output: Option<Map<String, Value>>,
+    /// Déclaration du texte signée à la décision (`td1:…`, 12 §10.7), rangée par l'API ; **recontrôlée**
+    /// contre le plan déchiffré avant tout envoi.
+    pub text_declaration: Option<String>,
 }
 
 /// `PlanView` (12 §12.1) : seulement les champs utiles au worker. **Aucune** confiance : tout ce
@@ -191,6 +217,7 @@ impl PlanView {
                 ready: a.get("ready").and_then(Value::as_bool).unwrap_or(false),
                 state: ActionState::parse(a.get("state")?.as_str()?).ok()?,
                 output: a.get("output").and_then(Value::as_object).cloned(),
+                text_declaration: a.get("textDeclaration").and_then(Value::as_str).map(str::to_owned),
             });
         }
         let agent_results = v
@@ -288,8 +315,9 @@ pub fn graph_from(plan: &Value, view: &PlanView, mode: PlanMode) -> Option<PlanG
         let kind = ActionKind::parse(a.get("kind")?.as_str()?).ok()?;
         let plausible = match kind {
             ActionKind::ServerCall => served.executor == Executor::Agent,
-            // `thread.create` : appareil en mode `plan`, agent seulement en `auto` (12 §4).
-            ActionKind::ThreadCreate => match mode {
+            // `thread.create` : appareil en mode `plan`, agent seulement en `auto` (12 §4) ; idem pour les
+            // kinds ciblés de L00i (exécutant conditionnel, 12 §4.2).
+            k if k == ActionKind::ThreadCreate || k.is_targeted() => match mode {
                 PlanMode::Plan => served.executor == Executor::Device,
                 PlanMode::Auto => matches!(served.executor, Executor::Agent | Executor::Device),
             },

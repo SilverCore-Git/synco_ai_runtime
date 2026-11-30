@@ -515,6 +515,10 @@ pub struct Init {
     /// Outils web (L00i, 10 §4.2) : absent = ancien superviseur, aucun outil web.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<WebInit>,
+    /// Délégation courante du propriétaire (auteur `rt1:<delegationId>` des messages autonomes, 12 §4.3) :
+    /// absent = ancien superviseur ou aucune délégation, aucun message autonome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_id: Option<String>,
 }
 
 /// Outils web d'un worker (06 §3, 10 §4.2) : `available` = socket `web` monté (bail `webAllowed` et
@@ -571,6 +575,51 @@ pub enum SupervisorMsg {
     SnapshotRequest(SnapshotRequest),
     /// Réponse à une clé de salon créée par le worker (extension L07, 03 §10, §10.1).
     CreatedKey(CreatedKeyMsg),
+    /// Réponse à `sign_message` (L15-rt, 12 §4.3).
+    MessageSignature(MessageSignatureMsg),
+}
+
+/// Messages autonomes qu'un worker peut faire signer par le superviseur au cours de sa vie (L15-rt) ;
+/// au-delà, `sign_message` répond `sign_limit` (un plan compte au plus 100 actions, 12 §5).
+pub const MAX_SIGNED_MESSAGES_PER_WORKER: u32 = 200;
+
+/// `sign_message` (L15-rt, 12 §4.3, §10.7) : le worker demande la signature `csk` d'un message de salon
+/// `m3` d'auteur `rt1:` qu'il a chiffré. Le superviseur **reconstruit** lui-même les octets signés
+/// (`synco-sig-v2|thread|…`) avec `senderId` = propriétaire et `author` = `rt1:<délégation courante>` :
+/// jamais un oracle de signature sur des octets choisis par le worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SignMessageReq {
+    /// Corrélation (répétée dans la réponse).
+    pub id: String,
+    /// Salon.
+    pub thread_id: String,
+    /// Identifiant de message tiré par le worker (ou repris pour une révision).
+    pub client_msg_id: String,
+    /// Délégation que le worker a mise dans l'AAD (`rt1:<delegationId>`) ; doit être la courante.
+    pub delegation_id: String,
+    /// IV AES-GCM (`b64`).
+    pub iv_b64: String,
+    /// Chiffré (`b64`, champ `content`).
+    pub ciphertext_b64: String,
+    /// Révision.
+    pub rev: u64,
+    /// Septième partie `td1:…` (déclaration signée par l'utilisateur), couverte par la signature.
+    pub td: String,
+}
+
+/// Réponse à [`SignMessageReq`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MessageSignatureMsg {
+    /// Corrélation.
+    pub id: String,
+    /// Signature `csk` (P1363, `b64`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Code machine d'échec : `autonomy_required`, `delegation_changed`, `sign_limit`, `sign_refused`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Nombre maximal de clés créées qu'un worker peut faire sceller par le superviseur au cours de sa
@@ -785,6 +834,8 @@ pub enum HttpMethod {
     Put,
     /// DELETE.
     Delete,
+    /// PATCH (`PATCH /e2ee/messages/:messageId`, L15-rt).
+    Patch,
 }
 
 impl HttpMethod {
@@ -796,6 +847,7 @@ impl HttpMethod {
             Self::Post => "POST",
             Self::Put => "PUT",
             Self::Delete => "DELETE",
+            Self::Patch => "PATCH",
         }
     }
 }
@@ -824,6 +876,8 @@ pub enum WorkerMsg {
     Done(DoneMsg),
     /// Réponse à `snapshot_request` (extension L05).
     Snapshot(SnapshotMsg),
+    /// Signature `csk` d'un message autonome (L15-rt).
+    SignMessage(SignMessageReq),
 }
 
 /// `ready`.

@@ -62,7 +62,15 @@ pub fn manifest() -> Value {
         { "name": "ask_question", "description": "Question.", "category": "client", "mutating": false, "interactive": true,
           "parameters": { "type": "object", "properties": { "question": { "type": "string" } } } },
         { "name": "request_image_upload", "description": "Image.", "category": "client", "mutating": false, "interactive": true,
-          "parameters": { "type": "object" } }
+          "parameters": { "type": "object" } },
+        { "name": "send_message", "description": "Écrire.", "category": "client", "mutating": true, "interactive": false, "runtime": "yes",
+          "parameters": { "type": "object", "properties": { "threadId": { "type": "string" }, "text": { "type": "string" } } } },
+        { "name": "edit_message", "description": "Modifier.", "category": "client", "mutating": true, "interactive": false, "runtime": "yes",
+          "parameters": { "type": "object", "properties": { "messageId": { "type": "string" }, "text": { "type": "string" } } } },
+        { "name": "add_thread_members", "description": "Membres.", "category": "client", "mutating": true, "interactive": false, "runtime": "yes",
+          "parameters": { "type": "object", "properties": { "threadId": { "type": "string" } } } },
+        { "name": "read_thread_messages", "description": "Lire.", "category": "client", "mutating": false, "interactive": false, "runtime": "yes",
+          "untrusted": "message", "parameters": { "type": "object", "properties": { "threadId": { "type": "string" } } } }
     ])
 }
 
@@ -158,6 +166,12 @@ pub struct ApiState {
     pub max_active: usize,
     /// Outils dont l'exécution d'un plan échoue (`ok: false`).
     pub failing_tools: Vec<String>,
+    /// Messages de salon (`POST /e2ee/threads/:id/messages`, `PATCH /e2ee/messages/:id`) : forme servie.
+    pub thread_messages: Vec<Value>,
+    /// Corps reçus par les routes d'écriture de messages et de membres (L15-rt).
+    pub message_posts: Vec<Value>,
+    /// Messages `rt1:` de ce même utilisateur vers ce runtime (`authoredByRuntime`).
+    pub runtime_authored: Vec<String>,
     next_obj: u64,
 }
 
@@ -169,6 +183,8 @@ pub struct FakeAction {
     pub after: Vec<u64>,
     pub state: String,
     pub output: Option<Value>,
+    /// Déclaration du texte rangée à la décision (12 §10.7).
+    pub text_declaration: Option<String>,
 }
 
 /// Plan simulé (ligne `AiActionPlan` et ses actions).
@@ -231,7 +247,7 @@ impl FakePlan {
             "devicePhases": 0, "agentPhases": self.agent_phases, "claim": null,
             "actions": self.actions.iter().zip(levels).map(|(a, l)| json!({
                 "n": a.n, "executor": a.executor, "after": a.after, "level": l, "ready": self.ready(a),
-                "state": a.state, "output": a.output })).collect::<Vec<_>>(),
+                "state": a.state, "output": a.output, "textDeclaration": a.text_declaration })).collect::<Vec<_>>(),
             "agentResults": self.agent_results.iter().map(|(p, v)| json!({ "phase": p, "value": v })).collect::<Vec<_>>(),
         })
     }
@@ -390,6 +406,21 @@ impl FakeApi {
                 st.envelopes.push(((*tid).to_owned(), json.clone()));
                 (200, json!({ "threadId": tid, "updated": 1 }))
             }),
+            ("GET", ["e2ee", "messages", mid]) => self.with(|st| {
+                let Some(m) = st.thread_messages.iter().find(|m| m["id"] == *mid).cloned() else {
+                    return err(403, "out_of_scope");
+                };
+                let replies: Vec<Value> = st.thread_messages.iter().filter(|r| r["replyToId"] == *mid).cloned().collect();
+                let authored = st.runtime_authored.iter().any(|x| x == mid);
+                (200, json!({ "message": m, "replies": replies, "authoredByRuntime": authored }))
+            }),
+            ("GET", ["e2ee", "threads", tid, "messages"]) => self.with(|st| {
+                let list: Vec<Value> = st.thread_messages.iter().filter(|m| m["threadId"] == *tid).cloned().collect();
+                (200, json!({ "messages": list }))
+            }),
+            ("POST", ["e2ee", "threads", tid, "messages"]) => self.targeted(&json, "message.send", Some(tid), None),
+            ("PATCH", ["e2ee", "messages", mid]) => self.targeted(&json, "message.edit", None, Some(mid)),
+            ("POST", ["e2ee", "threads", tid, "members"]) => self.targeted(&json, "thread.add_members", Some(tid), None),
             ("POST", ["delegations", d, "entries"]) => self.with(|st| {
                 st.entries.push(((*d).to_owned(), json.clone()));
                 (201, json!({ "added": 1 }))
@@ -545,6 +576,7 @@ impl FakeApi {
                     after: a["after"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap()).collect(),
                     state: "pending".into(),
                     output: None,
+                    text_declaration: None,
                 }).collect();
                 let digests = meta["serverDigests"].as_array().unwrap().iter()
                     .map(|d| (d["n"].as_u64().unwrap(), d["sha256Hex"].as_str().unwrap().to_owned())).collect();
@@ -738,6 +770,135 @@ impl FakeApi {
         }
     }
 
+    /// Routes d'écriture du canal pour une action ciblée (L15-rt, 04 §4.3) : verrou du plan (12 §8.4
+    /// points 1 à 3), condensat de cible et `target ∪ refs` = cible réelle (point 6), `iv` `m3` d'auteur
+    /// `rt1:<délégation>` dont la septième partie est **octet pour octet** la déclaration rangée.
+    fn targeted(&self, b: &Value, kind: &str, thread: Option<&str>, message: Option<&str>) -> (u16, Value) {
+        self.with(|st| {
+            if b.get("leaseEpoch").and_then(Value::as_u64) != Some(st.lease_epoch) || st.lease_conflict {
+                return err(409, "lease_conflict");
+            }
+            st.message_posts.push(b.clone());
+            let pid = b["plan"]["planId"].as_str().unwrap_or_default().to_owned();
+            let n = b["plan"]["n"].as_u64().unwrap_or(0);
+            let Some(p) = st.plans.get_mut(&pid) else { return err(403, "action_not_accepted") };
+            if !matches!(p.status.as_str(), "accepted" | "executing") {
+                return err(409, "plan_not_executing");
+            }
+            let Some(idx) = usize::try_from(n).ok().and_then(|n| n.checked_sub(1)).filter(|i| *i < p.actions.len())
+            else {
+                return err(403, "action_not_accepted");
+            };
+            let a = p.actions[idx].clone();
+            if a.state != "pending" {
+                return err(409, "action_state_conflict");
+            }
+            if a.executor != "agent" || !p.ready(&a) {
+                return err(409, "plan_phase_mismatch");
+            }
+            // Point 6 : condensat de la cible annoncée, `refs` = sorties enregistrées, cible réelle.
+            let empty = serde_json::Map::new();
+            let target = b["target"].as_object().unwrap_or(&empty);
+            let refs = b.get("argsRefs").and_then(Value::as_object);
+            let Ok(digest) = synco_e2ee::message::target_digest(kind, target, refs) else {
+                return err(403, "action_not_accepted");
+            };
+            if p.digests.get(&n) != Some(&digest) {
+                return err(403, "action_not_accepted");
+            }
+            let mut effective = target.clone();
+            for (f, r) in refs.into_iter().flatten() {
+                let Some((m, export)) = r.as_str().and_then(synco_e2ee::plan::parse_arg_ref) else {
+                    return err(403, "action_not_accepted");
+                };
+                let recorded = p.actions.get(usize::try_from(m - 1).unwrap()).and_then(|x| x.output.clone());
+                let given = b["refs"][f].clone();
+                if recorded.as_ref().map(|o| o[export].clone()) != Some(given.clone()) || given.is_null() {
+                    return err(403, "action_not_accepted");
+                }
+                effective.insert(f.clone(), given);
+            }
+            let mut real = serde_json::Map::new();
+            if let Some(t) = thread {
+                real.insert("threadId".into(), json!(t));
+            }
+            if let Some(m) = message {
+                real.insert("messageId".into(), json!(m));
+            }
+            if let Some(r) = b.get("replyToId").and_then(Value::as_str) {
+                real.insert("replyTo".into(), json!(r));
+            }
+            if let Some(list) = b["members"].as_array() {
+                let mut ids: Vec<&str> = list.iter().filter_map(|m| m["userId"].as_str()).collect();
+                ids.sort_unstable();
+                real.insert("userIds".into(), json!(ids));
+            }
+            if effective != real {
+                return err(403, "action_not_accepted");
+            }
+            if kind != "thread.add_members" {
+                let iv = b["iv"].as_str().unwrap_or_default();
+                let Ok(h) = synco_e2ee::message::parse_m3_iv(iv) else { return err(400, "invalid_body") };
+                if h.author != format!("rt1:{DELEGATION}") {
+                    return err(400, "invalid_body");
+                }
+                if h.td.is_none() || h.td != a.text_declaration {
+                    return err(403, "action_not_accepted");
+                }
+            }
+            p.actions[idx].state = "executing".into();
+            p.status = "executing".into();
+            st.next_obj += 1;
+            let (output, body, status) = match kind {
+                "message.send" => {
+                    let id = format!("cm3msg{:020}", st.next_obj);
+                    let t = thread.unwrap_or_default();
+                    st.thread_messages.push(
+                        json!({ "id": id, "threadId": t, "senderId": USER, "content": b["content"],
+                        "nonce": "n", "iv": b["iv"], "replyToId": b.get("replyToId"), "edited": false,
+                        "createdAt": "2026-11-25T10:00:00.000Z", "updatedAt": "2026-11-25T10:00:00.000Z" }),
+                    );
+                    (json!({ "id": id, "threadId": t }), json!({ "id": id, "threadId": t }), 201)
+                }
+                "message.edit" => {
+                    let mid = message.unwrap_or_default();
+                    let Some(m) = st.thread_messages.iter_mut().find(|m| m["id"] == mid) else {
+                        return err(404, "not_found");
+                    };
+                    m["content"] = b["content"].clone();
+                    m["iv"] = b["iv"].clone();
+                    m["edited"] = json!(true);
+                    let t = m["threadId"].clone();
+                    (json!({ "id": mid, "threadId": t }), json!({ "id": mid, "threadId": t }), 200)
+                }
+                _ => {
+                    let t = thread.unwrap_or_default();
+                    (
+                        json!({ "threadId": t }),
+                        json!({ "threadId": t, "added": b["members"].as_array().map_or(0, Vec::len) }),
+                        200,
+                    )
+                }
+            };
+            let Some(p) = st.plans.get_mut(&pid) else { return err(404, "not_found") };
+            p.actions[idx].state = "done".into();
+            p.actions[idx].output = Some(output);
+            p.settle();
+            (status, body)
+        })
+    }
+
+    /// Décision avec les déclarations du texte (`textDeclarations`, 12 §10.7) des actions d'agent.
+    pub fn decide_with(&self, plan_id: &str, accepted: &[u64], declarations: &[(u64, String)]) {
+        self.with(|st| {
+            let p = st.plans.get_mut(plan_id).unwrap();
+            for (n, td) in declarations {
+                p.actions[usize::try_from(*n - 1).unwrap()].text_declaration = Some(td.clone());
+            }
+        });
+        self.decide(plan_id, accepted);
+    }
+
     /// Décision de l'utilisateur (`accept` d'un sous-ensemble) : états, cascade, dépôt de
     /// `plan_decision`, conversation `queued`.
     pub fn decide(&self, plan_id: &str, accepted: &[u64]) {
@@ -899,6 +1060,7 @@ pub fn init(epoch: u64) -> Init {
         log_level: "info".into(),
         plan: None,
         web: None,
+        delegation_id: None,
     }
 }
 
@@ -1131,6 +1293,26 @@ where
                                     }
                                 });
                             }
+                        }
+                        WorkerMsg::SignMessage(req) => {
+                            // Comme le superviseur réel : octets reconstruits (propriétaire, délégation courante).
+                            let (signature, error) = if req.delegation_id == DELEGATION {
+                                let bytes = synco_e2ee::message::thread_signed_v3(
+                                    &req.thread_id,
+                                    USER,
+                                    &req.client_msg_id,
+                                    &format!("rt1:{DELEGATION}"),
+                                    &req.iv_b64,
+                                    &req.ciphertext_b64,
+                                    req.rev,
+                                    Some(&req.td),
+                                );
+                                (Some(synco_e2ee::encoding::b64(&deleg.csk.sign(bytes.as_bytes()))), None)
+                            } else {
+                                (None, Some("delegation_changed".to_owned()))
+                            };
+                            let resp = pipe::MessageSignatureMsg { id: req.id.clone(), signature, error };
+                            let _ = wtx.send(Ok(SupervisorMsg::MessageSignature(resp))).await;
                         }
                         WorkerMsg::Log(l) => assert!(l.is_contentless(), "journal avec contenu possible : {l:?}"),
                         _ => {}

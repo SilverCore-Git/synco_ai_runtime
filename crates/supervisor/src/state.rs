@@ -79,6 +79,12 @@ pub struct WorkerHandle {
     pub created_keys: u32,
     /// Salons dont ce worker a relayé la création réussie, en attente de leur clé (`created_key`).
     pub created_threads: std::collections::HashSet<String>,
+    /// Messages autonomes signés par la `csk` pour ce worker (`sign_message`, L15-rt).
+    pub signed_messages: u32,
+    /// Références `user` attendues de chaque message signé pour ce worker (signature `b64` → jetons
+    /// `<@:id>` du texte déclaré, relecture M5) : le relais n'envoie l'écriture du message que si ses
+    /// `references` sont exactement celles-là. Au plus [`runtime_protocol::pipe::MAX_SIGNED_MESSAGES_PER_WORKER`].
+    pub signed_references: HashMap<String, Vec<String>>,
 }
 
 /// Requêtes relayées en vol par worker.
@@ -348,6 +354,38 @@ pub struct State {
     pub repose_inflight: std::collections::HashSet<String>,
     /// L'alerte `unpair_erase_failed` est levée (une seule tant que l'échec persiste).
     pub unpair_erase_alerted: bool,
+    /// Actions de message déjà signées par la `csk` (`sign_message`, relecture I1) : une seule signature
+    /// par `(planId, n, rev)`, tous workers confondus.
+    pub signed_actions: SignedActions,
+}
+
+/// Registre borné des `(planId, n, rev)` signés (en mémoire). Au-delà de [`SignedActions::MAX`], les
+/// plus anciens sont oubliés : leur plan est clos depuis longtemps (échéance) et l'API n'exécute
+/// toujours qu'une fois chaque `(planId, n)`.
+#[derive(Debug, Default)]
+pub struct SignedActions {
+    set: std::collections::HashSet<(String, u64, u64)>,
+    order: VecDeque<(String, u64, u64)>,
+}
+
+impl SignedActions {
+    /// Entrées gardées au plus.
+    pub const MAX: usize = 4_096;
+
+    /// Enregistre `(planId, n, rev)` ; `false` s'il était déjà signé.
+    pub fn insert(&mut self, plan_id: &str, n: u64, rev: u64) -> bool {
+        let key = (plan_id.to_owned(), n, rev);
+        if !self.set.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > Self::MAX {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
 }
 
 impl State {
@@ -375,6 +413,7 @@ impl State {
             repairs: crate::repair_queue::RepairQueue::in_memory(),
             repose_inflight: std::collections::HashSet::new(),
             unpair_erase_alerted: false,
+            signed_actions: SignedActions::default(),
         }
     }
 

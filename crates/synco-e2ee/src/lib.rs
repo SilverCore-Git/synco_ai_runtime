@@ -10,6 +10,7 @@
 //! | [`identity`] | Clés d'identité scellées par AK (compatibilité) ; chaîne de transitions d'identité |
 //! | [`device`] | Enveloppe d'AK d'un appareil, certificat d'appareil |
 //! | [`keys`] | Commitments et signatures FC4 des clés distribuées ; enveloppes `rt1` |
+//! | [`message`] | Messages `m3` de l'agent autonome : déclaration du texte (`td`), sel, empreinte, cible |
 //! | [`session`] | Champs `gcm1:` des conversations (AAD `session:message:champ`) |
 //! | [`delegation`] | Enveloppe de tête `srd1`, mandat v1 et v2, entrées `sre1` |
 //! | [`plan`] | Plan d'action : JCS, AAD, chiffrement sous `CK`, condensats, validation, graphe |
@@ -33,6 +34,7 @@ pub mod encoding;
 pub mod error;
 pub mod identity;
 pub mod keys;
+pub mod message;
 pub mod plan;
 pub mod primitives;
 pub mod rng;

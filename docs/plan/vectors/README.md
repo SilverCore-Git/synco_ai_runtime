@@ -383,6 +383,9 @@ de `synco_app` et doit retrouver les mêmes sels, empreintes, octets signés et 
 - `apiExecuteCases` : `td` du `iv` contre la déclaration rangée → `ok` ou `action_not_accepted` (égalité octet à
   octet).
 - `executorCases` : `argsRefs` hors champs de cible (`text`) → exécutant `device` (s'ajoute à `plan-kinds.json`).
+- `agentTextCases` (L15-rt, 2026-11-25) : texte final `agentMessageText` (mentions ajoutées en fin, dans l'ordre,
+  sans doublon, jeton déjà présent conservé, aucune normalisation ; identifiant invalide → `invalid_input`). Valeurs
+  calculées par la crate (`synco_e2ee::message::agent_message_text`) et rejouées par l'app (`agentMessage.test.ts`).
 
 Rejoués par L15f (app : écriture de la déclaration, lecture ; API : contrôles) et L15-rt (worker : sel, contrôle
 avant envoi, `iv` ; API côté canal).

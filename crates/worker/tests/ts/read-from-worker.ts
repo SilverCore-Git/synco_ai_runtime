@@ -153,6 +153,49 @@ try {
 }
 check(swapped, 'mandat v2 auto présenté en plan : refusé');
 
+// 6. Message de salon écrit par le worker en mode autonome (L15-rt, 12 §4.3, §10.7) : `m3` `rt1:` à sept parties,
+//    signé par la csk du superviseur, enveloppe { salt, text }. Le code RÉEL de l'app le déchiffre, vérifie l'auteur
+//    (`createRt1AuthorVerifier` : mandat v2, certificat du runtime, csk couvrant td) et la déclaration du texte
+//    (`verifyTextDeclaration`). Fixture : crates/worker/tests/fixtures/message-from-worker.json (régénérée par
+//    `L15RT_WRITE_FIXTURES=1 cargo test -p synco-ai-runtime-worker --test autonomous_messages`).
+{
+    const fx = JSON.parse(readFileSync(join(here, '../fixtures/message-from-worker.json'), 'utf8'));
+    const am = await import(join(app, 'src/assets/utils/agentMessage.ts'));
+    const verifier = await import(join(app, 'src/services/aiRuntime/rt1MessageVerifier.ts'));
+    const m = fx.message;
+    const p = am.parseM3Iv(m.iv);
+    check(p.author === `rt1:${fx.mandate.delegationId}` && typeof p.td === 'string', 'iv m3 rt1: à sept parties (parseM3Iv)');
+    const key = await crypto.subtle.importKey('raw', hexToBytes(fx.threadKeyHex), { name: 'AES-GCM' }, false, ['decrypt']);
+    const b64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+    const plain = new TextDecoder().decode(await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: b64(p.iv), additionalData: new TextEncoder().encode(am.threadAadV3(fx.threadId, m.senderId, p.clientMsgId, p.author, p.rev)) },
+        key, b64(m.content)));
+    const envelope = am.parseTextEnvelope(plain);
+    check(envelope?.text === fx.expectedText, 'enveloppe { salt, text } déchiffrée (threadAadV3, parseTextEnvelope)');
+    const keyOf: Record<string, string> = { [fx.adminId]: fx.adminSignKey, [fx.userId]: fx.userSignKey };
+    const verifyWith = (pub: string, bytes: Uint8Array, sig: Uint8Array) => crypto.subtle.importKey('jwk', JSON.parse(pub), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify'])
+        .then((k) => crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, k, sig as BufferSource, bytes as BufferSource));
+    const deps = {
+        api: { request: async (_m: string, path: string) => (path.endsWith(`/delegations/${fx.mandate.delegationId}/mandate`) ? { status: 200, body: fx.mandate } : { status: 404, body: {} }) },
+        signTrust: { verify: async (_u: string, served: string | null, verify: (k: string) => Promise<boolean>) => (served && (await verify(served)) ? 'trusted' : 'none') },
+        signKeyOf: (_o: string, u: string) => keyOf[u] ?? null,
+        production: true,
+    };
+    const rt1 = verifier.createRt1AuthorVerifier(deps);
+    const signed = am.threadSignedV3(fx.threadId, m.senderId, p.clientMsgId, p.author, p.iv, m.content, p.rev, p.td);
+    const input = { delegationId: fx.mandate.delegationId, senderId: m.senderId, threadId: fx.threadId, orgId: fx.orgId, signed: new TextEncoder().encode(signed), signature: b64(p.signature) };
+    check(await rt1(input) === 'verified', 'auteur rt1: vérifié par l\'app (mandat v2 auto, certificat, csk)');
+    const withoutTd = am.threadSignedV3(fx.threadId, m.senderId, p.clientMsgId, p.author, p.iv, m.content, p.rev, null);
+    check(await rt1({ ...input, signed: new TextEncoder().encode(withoutTd) }) === 'invalid', 'septième partie ôtée : signature csk refusée');
+    check(await rt1({ ...input, senderId: 'autre-utilisateur' }) === 'invalid', 'autre expéditeur que le mandat : refusé');
+    const reader = { orgId: fx.orgId, threadId: fx.threadId, senderId: m.senderId, messageId: m.id, replyToId: m.replyToId ?? null, rev: p.rev };
+    const signer = { verifySigner: async (_s: string, bytes: Uint8Array, sig: Uint8Array) => ((await verifyWith(fx.userSignKey, bytes, sig)) ? 'trusted' : 'none') };
+    const textCheck = await am.verifyTextDeclaration(reader, p.td, plain, signer);
+    check(textCheck.state === 'text_verified' && textCheck.display === fx.expectedText, 'déclaration du texte vérifiée par le lecteur (text_verified)');
+    const otherSigner = { verifySigner: async (_s: string, bytes: Uint8Array, sig: Uint8Array) => ((await verifyWith(fx.otherSignKey, bytes, sig)) ? 'trusted' : 'none') };
+    check((await am.verifyTextDeclaration(reader, p.td, plain, otherSigner)).reason === 'bad_signature', 'déclaration vérifiée avec une autre clé : bad_signature');
+}
+
 if (failures > 0) {
     console.error(`${failures} échec(s)`);
     process.exit(1);

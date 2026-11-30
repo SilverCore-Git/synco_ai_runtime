@@ -197,6 +197,8 @@ pub async fn launch(rt: &Arc<Runtime>, session_id: &str) -> Result<(), &'static 
             uploads: Default::default(),
             created_keys: 0,
             created_threads: Default::default(),
+            signed_messages: 0,
+            signed_references: Default::default(),
         }));
     }
     tracing::info!(code = "worker_launched", launcher = rt.launcher.name(), epoch = lease.lease_epoch, "worker lancé");
@@ -332,6 +334,223 @@ pub(crate) async fn created_key(
         }
         _ => created_key_error(&reference, "created_key_failed"),
     }
+}
+
+/// `sign_message` (L15-rt, 12 §4.3, §10.7) : signature `csk` d'un message de salon `m3` écrit par le
+/// worker en mode autonome. Le superviseur **reconstruit** les octets `synco-sig-v2|thread|…` avec
+/// `senderId` = propriétaire de la conversation et `author` = `rt1:<délégation courante>` : le worker ne
+/// fait jamais signer des octets de son choix (ni enveloppe `rt1`, ni défi, ni autre format).
+///
+/// Le contenu signé est **lié à l'action** (relecture I1) : le superviseur relit le message avec les clés
+/// qu'il détient (clé du salon, `CK` de la conversation), et ne signe que si
+///
+/// - la déclaration `td` est signée par la clé d'identité **épinglée** du propriétaire ;
+/// - le clair est l'enveloppe `{ salt, text }`, le sel est `HKDF(CK, session|planId|n)` et
+///   `textCommit(sel, texte)` est celui de la déclaration ;
+/// - la cible concorde : `target.threadId` = salon signé (sauf salon venu par `argsRefs`), `message.send`
+///   en révision 0, `message.edit` en révision ≥ 1 ;
+/// - le texte porte au plus [`synco_e2ee::message::MAX_MENTIONS`] jetons `<@:id>` (relecture M5 : ce sont
+///   les seules `references` que le relais laissera passer pour ce message, [`message_write_gate`]) ;
+/// - `(planId, n, rev)` n'a jamais été signé (une seule signature par action et révision).
+///
+/// Refus :
+///
+/// - `autonomy_required` : pas de délégation valide de mandat v2 `auto` (ou `autonomy.allowed` faux) ;
+/// - `delegation_changed` : la délégation de l'AAD n'est plus la courante (échec fermé, comme `created_key`) ;
+/// - `sign_refused` : forme, salon absent de la délégation, déclaration d'un autre propriétaire ou d'une
+///   autre org, signature de l'utilisateur fausse, contenu, cible, révision ou mentions non conformes ;
+/// - `sign_duplicate` : `(planId, n, rev)` déjà signé ;
+/// - `sign_limit` : plus de [`pipe::MAX_SIGNED_MESSAGES_PER_WORKER`] signatures pour ce worker.
+pub(crate) async fn sign_message(
+    rt: &Arc<Runtime>,
+    session: &str,
+    user_id: &str,
+    req: &pipe::SignMessageReq,
+) -> pipe::MessageSignatureMsg {
+    let refuse =
+        |code: &str| pipe::MessageSignatureMsg { id: req.id.clone(), signature: None, error: Some(code.to_owned()) };
+    let mut st = rt.state.lock().await;
+    let allowed = rt.config.autonomy.allowed;
+    let Some(delegation) = st.vault.get(user_id).filter(|d| d.exp() > now_secs()) else {
+        return refuse("autonomy_required");
+    };
+    if delegation.effective_mode(allowed) != synco_e2ee::delegation::MandateMode::Auto {
+        return refuse("autonomy_required");
+    }
+    if delegation.delegation_id() != req.delegation_id {
+        return refuse("delegation_changed");
+    }
+    // `delegation_id` = délégation du coffre (vérifiée ci-dessus) : identifiant sûr dans les octets signés.
+    let author = format!("{}{}", synco_e2ee::message::RT1_AUTHOR_PREFIX, req.delegation_id);
+    let org = st.org_id.clone().unwrap_or_default();
+    let owner_key = st.pins.get(user_id).and_then(|p| synco_e2ee::ec::EcPublicKey::from_canonical(&p.sign_key).ok());
+    let Ok(mentions) = check_message_content(&MessageToSign {
+        req,
+        session,
+        user_id,
+        org_id: &org,
+        author: &author,
+        owner_key: owner_key.as_ref(),
+        thread_keys: &delegation.thread_keys(&req.thread_id),
+        ck: delegation.conv_key(session),
+    }) else {
+        return refuse("sign_refused");
+    };
+    let plan = synco_e2ee::message::parse_td(&req.td).map(|t| (t.declaration.plan_id, t.declaration.n));
+    let Some((plan_id, n)) = plan else { return refuse("sign_refused") };
+    let Some(WorkerState::Running(w)) = st.convs.get_mut(session).map(|c| &mut c.worker) else {
+        return refuse("sign_refused");
+    };
+    if w.signed_messages >= pipe::MAX_SIGNED_MESSAGES_PER_WORKER {
+        return refuse("sign_limit");
+    }
+    w.signed_messages = w.signed_messages.saturating_add(1);
+    if !st.signed_actions.insert(&plan_id, n, req.rev) {
+        return refuse("sign_duplicate");
+    }
+    let bytes = synco_e2ee::message::thread_signed_v3(
+        &req.thread_id,
+        user_id,
+        &req.client_msg_id,
+        &author,
+        &req.iv_b64,
+        &req.ciphertext_b64,
+        req.rev,
+        Some(&req.td),
+    );
+    let signature = synco_e2ee::encoding::b64(&rt.keys.csk().sign(bytes.as_bytes()));
+    if let Some(WorkerState::Running(w)) = st.convs.get_mut(session).map(|c| &mut c.worker) {
+        w.signed_references.insert(signature.clone(), mentions);
+    }
+    drop(st);
+    pipe::MessageSignatureMsg { id: req.id.clone(), signature: Some(signature), error: None }
+}
+
+/// Ce que [`check_message_content`] relit d'une demande de signature.
+struct MessageToSign<'a> {
+    req: &'a pipe::SignMessageReq,
+    session: &'a str,
+    user_id: &'a str,
+    org_id: &'a str,
+    /// `rt1:<délégation courante>`.
+    author: &'a str,
+    /// Clé d'identité épinglée du propriétaire (`pins.rs`).
+    owner_key: Option<&'a synco_e2ee::ec::EcPublicKey>,
+    /// Clés détenues du salon (toutes versions).
+    thread_keys: &'a [&'a synco_e2ee::SymmetricKey],
+    /// `CK` de la conversation.
+    ck: Option<&'a synco_e2ee::SymmetricKey>,
+}
+
+/// Contrôles de contenu de `sign_message` (relecture I1, M5) ; rend les identifiants des jetons `<@:id>`
+/// du texte déclaré (les seules `references` admises). `Err(())` au moindre écart.
+fn check_message_content(m: &MessageToSign<'_>) -> Result<Vec<String>, ()> {
+    use synco_e2ee::message::{
+        DeclarationKind, MAX_MENTIONS, decrypt_thread_message, mention_ids, parse_td, parse_text_envelope, text_commit,
+        text_salt, thread_aad_v3,
+    };
+    let req = m.req;
+    let b64_ok = |s: &str| !s.is_empty() && synco_e2ee::encoding::from_b64(s).is_ok();
+    let well_formed = synco_e2ee::encoding::is_valid_id(&req.thread_id)
+        && synco_e2ee::encoding::is_valid_id(&req.client_msg_id)
+        && b64_ok(&req.iv_b64)
+        && b64_ok(&req.ciphertext_b64)
+        && req.rev <= synco_e2ee::encoding::MAX_SAFE_INTEGER;
+    // Salon délégué : une clé au moins (sinon rien à relire).
+    if !well_formed || m.thread_keys.is_empty() {
+        return Err(());
+    }
+    // 1. Déclaration de CE propriétaire dans CETTE org, signée par sa clé épinglée.
+    let parsed = parse_td(&req.td).ok_or(())?;
+    let d = &parsed.declaration;
+    let signed = format!("synco-text-decl-v1|{}", parsed.canonical);
+    let owner_signed = m.owner_key.is_some_and(|k| k.verify(signed.as_bytes(), &parsed.signature));
+    if d.user_id != m.user_id || d.org_id != m.org_id || !owner_signed {
+        return Err(());
+    }
+    // 2. Kind, révision et salon.
+    let rev_ok = match d.kind {
+        DeclarationKind::Send => req.rev == 0,
+        DeclarationKind::Edit => req.rev >= 1,
+    };
+    let declared_thread = d.target.get("threadId").and_then(serde_json::Value::as_str);
+    let thread_by_ref = d.args_refs.as_ref().is_some_and(|r| r.contains_key("threadId"));
+    let thread_ok = match (d.kind, declared_thread) {
+        (DeclarationKind::Send, Some(t)) => t == req.thread_id,
+        (DeclarationKind::Send, None) => thread_by_ref,
+        // Une modification vise un message (`messageId`) ; son salon est contrôlé par l'API (même `iv`).
+        (DeclarationKind::Edit, _) => true,
+    };
+    if !rev_ok || !thread_ok {
+        return Err(());
+    }
+    // 3. Contenu : enveloppe `{ salt, text }` sous la clé du salon, sel et empreinte de la déclaration.
+    let aad = thread_aad_v3(&req.thread_id, m.user_id, &req.client_msg_id, m.author, req.rev);
+    let plain = m
+        .thread_keys
+        .iter()
+        .find_map(|k| decrypt_thread_message(k, &req.iv_b64, aad.as_bytes(), &req.ciphertext_b64))
+        .map(zeroize::Zeroizing::new)
+        .ok_or(())?;
+    let (salt, text) = parse_text_envelope(&plain).ok_or(())?;
+    let text = zeroize::Zeroizing::new(text);
+    let expected = text_salt(m.ck.ok_or(())?, m.session, &d.plan_id, d.n).map_err(|_| ())?;
+    // Ni le sel ni l'empreinte ne sont des secrets vis-à-vis du worker (il les a calculés) : comparaison ordinaire.
+    if salt != *expected || text_commit(&salt, &text) != d.text_commit {
+        return Err(());
+    }
+    // 4. Mentions (≤ 10) : les seules références admises pour ce message.
+    let mentions = mention_ids(&text);
+    if mentions.len() > MAX_MENTIONS {
+        return Err(());
+    }
+    Ok(mentions)
+}
+
+/// Écriture d'un message par le canal (`POST /api/runtime/v1/e2ee/threads/:id/messages`,
+/// `PATCH /api/runtime/v1/e2ee/messages/:id`), chemin comparé comme Express le route : requête retirée,
+/// segments vides et `.` ignorés, casse ignorée.
+#[must_use]
+pub fn is_message_write(method: pipe::HttpMethod, path: &str) -> bool {
+    let raw = path.split(['?', '#']).next().unwrap_or_default();
+    let segments: Vec<String> =
+        raw.split('/').filter(|s| !s.is_empty() && *s != ".").map(str::to_ascii_lowercase).collect();
+    let s: Vec<&str> = segments.iter().map(String::as_str).collect();
+    matches!(
+        (method, s.as_slice()),
+        (pipe::HttpMethod::Post, ["api", "runtime", "v1", "e2ee", "threads", _, "messages"])
+            | (pipe::HttpMethod::Patch, ["api", "runtime", "v1", "e2ee", "messages", _])
+    )
+}
+
+/// Relecture M5 : une écriture de message relayée doit porter un `iv` `m3` dont la signature `csk` a été
+/// rendue à CE worker par [`sign_message`], et des `references` qui sont **exactement** les jetons
+/// `<@:id>` du texte déclaré (`{ "type": "user", "id" }`, dans l'ordre ; absentes = aucune mention).
+/// Sinon le relais refuse, sans appel à l'API : le worker ne peut ni notifier d'autres personnes que
+/// celles que le texte mentionne, ni dépasser 10 destinataires.
+#[must_use]
+pub fn message_write_allowed(signed: &std::collections::HashMap<String, Vec<String>>, body: Option<&[u8]>) -> bool {
+    use serde_json::Value;
+    let Some(v) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else { return false };
+    // Signature = quatrième partie de l'`iv` `m3` (la forme complète est contrôlée par l'API) ; seule une
+    // signature rendue par `sign_message` à ce worker est connue ici.
+    let signature = v
+        .get("iv")
+        .and_then(Value::as_str)
+        .and_then(|iv| iv.strip_prefix(synco_e2ee::message::M3_PREFIX))
+        .and_then(|rest| rest.split('.').nth(3));
+    let Some(expected) = signature.and_then(|sig| signed.get(sig)) else { return false };
+    let user_ref = |r: &Value| {
+        let o = r.as_object().filter(|o| o.len() == 2)?;
+        (o.get("type")?.as_str()? == "user").then_some(())?;
+        o.get("id")?.as_str().map(str::to_owned)
+    };
+    let refs: Option<Vec<String>> = match v.get("references") {
+        None => Some(Vec::new()),
+        Some(Value::Array(a)) => a.iter().map(user_ref).collect(),
+        Some(_) => None,
+    };
+    refs.as_ref() == Some(expected)
 }
 
 /// Route de création d'un salon par le runtime (04 §4.3).
@@ -742,6 +961,11 @@ async fn on_worker_msg(
             }
         }
         WorkerMsg::SignedRequest(req) => relay(rt, session, user_id, auth_id, tx, req).await?,
+        WorkerMsg::SignMessage(req) => {
+            let resp = sign_message(rt, session, user_id, &req).await;
+            tracing::info!(code = "worker_sign_message", ok = resp.error.is_none(), "message autonome signé");
+            let _ = tx.send(ToWorker::Json(SupervisorMsg::MessageSignature(resp))).await;
+        }
         WorkerMsg::InboxAck(a) => tracing::debug!(code = "inbox_ack", count = a.ids.len(), "éléments consommés"),
         WorkerMsg::Metrics(m) => {
             rt.history.on_metrics(run_id, &m, now_secs());
@@ -836,6 +1060,11 @@ async fn relay(
             let body = if buf.is_empty() { None } else { Some(buf.into_body()) };
             (head, body)
         };
+        // Relecture M5 : références d'un message autonome = jetons de son texte déclaré, sinon refus.
+        if is_message_write(req.method, &req.path) && !message_write_allowed(&w.signed_references, body.as_deref()) {
+            reply(tx, SignedResponse::failure(&req.id, "relay_refused"));
+            return Ok(());
+        }
         if !w.requests.take(Instant::now()) {
             reply(
                 tx,

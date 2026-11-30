@@ -89,6 +89,12 @@ impl KeyStore {
         latest(&self.spaces, space_id)
     }
 
+    /// Salons dont une clé est détenue (entrées `thread:<id>` de la délégation courante, 12 §4.2).
+    #[must_use]
+    pub fn thread_ids(&self) -> Vec<String> {
+        self.threads.keys().cloned().collect()
+    }
+
     /// Espaces dont une clé est détenue.
     #[must_use]
     pub fn space_ids(&self) -> Vec<String> {

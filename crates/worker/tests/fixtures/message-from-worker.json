@@ -1,0 +1,53 @@
+{
+  "adminId": "cm3adminexample0000000001",
+  "adminSignKey": "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"V-l39tt-M8P-es8oQu2YcAnK9W1FhoL8pEe309diqzQ\",\"y\":\"xas3cLpXO9_1QUBlZA_7WzRt-oTexNtNaOX1nMRxwuw\"}",
+  "description": "Message de salon écrit par le worker en mode autonome (L15-rt) : m3 rt1: à sept parties signé par la csk, enveloppe { salt, text }, mandat v2 auto et certificat du runtime.",
+  "expectedText": "Bonjour <@:77777777-7777-4888-9999-bbbbbbbbbbbb>",
+  "mandate": {
+    "certificate": {
+      "adminId": "cm3adminexample0000000001",
+      "issuedAt": 1795000000,
+      "keys": {
+        "csk": "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"OtOGGpViE5JRa7WT7wVYPtLlhm9ctiYKMBcjf9ibkK8\",\"y\":\"0JYcfjcHWmeRo5xh9WKVsCttJlZ7YV5gqkHuHI6DOI0\"}",
+        "kex": "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"C7vF6LyEvTPR084D_6yadH9MGZP92y7JOkEWqG8CKnc\",\"y\":\"w8FxkVWaTCoapX55uNGXfaLJWRcvR440HicCjWn_-3s\"}",
+        "sig": "ERERERERERERERERERERERERERERERERERERERERERE"
+      },
+      "orgId": "cm3orgexample000000000001",
+      "runtimeId": "5e4d3c2b-1a09-4f8e-9d7c-6b5a49382716",
+      "serial": 1,
+      "signature": "3sY0343k0EZ7kf8fZFPdc1vso49cwjCk7IXXC+ldH0Zp68TjUFaBhoUmLXUhDih6Sw3WBNu/q2sVkcmWmJIcZA==",
+      "url": "https://runtime.example.com",
+      "v": 1
+    },
+    "delegationId": "d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6",
+    "exp": 1795604800,
+    "iat": 1795000000,
+    "mode": "auto",
+    "orgId": "cm3orgexample000000000001",
+    "ownerRsaSpkiHex": "abababababababababababababababababababababababababababababababab",
+    "runtimeId": "5e4d3c2b-1a09-4f8e-9d7c-6b5a49382716",
+    "scope": "org",
+    "signature": "gtuCh6MTBn+urujRtzVij0Mx0zX6YgY7hk74poXDhJisCldM4U7EIhliNsm6rIVjUN2pSZi3oAzXalV78eK4mQ==",
+    "userId": "66666666-7777-4888-9999-aaaaaaaaaaaa",
+    "version": 2,
+    "wrapHash": "QbriqWs3fIM6I7z_gCcXwBZ9FpOFcWScku2jfgN7HSY"
+  },
+  "message": {
+    "content": "N+skuz/T719VMflkJlb7mWuYx2+ahqB8v/rnqGi2ijNnDUVxoqzhoue39/73wRHij+ZvRWq0B3zctUPAtQQC7XOpd7S8XiLxqeGGSVV14vnol+sXW7hFb1xQW3A4zHrcgLoRe43o5wbKglpnlX229GalXR+bcZWyEBNVQWz9BJVz/q4jbuvmC6uB9ktIoX0ZDisEirU=",
+    "createdAt": "2026-11-25T10:00:00.000Z",
+    "edited": false,
+    "id": "cm3msg00000000000000000001",
+    "iv": "m3.cW+NHtLnPYw09qL3.6eab2ef2-75fa-4d96-bd19-79d4eb4d3cef.rt1:d1e2f3a4-b5c6-4d7e-8f90-a1b2c3d4e5f6.3YR0NqBKH2WopebOIrI81/HRHowf9bstMoCTAKELTFqsM5ugxjO+P2Wtz7b6NG8xn1JoIImOwIpqGmwhNmsHdQ==.0.td1:eyJraW5kIjoibWVzc2FnZS5zZW5kIiwibiI6MSwib3JnSWQiOiJjbTNvcmdleGFtcGxlMDAwMDAwMDAwMDAxIiwicGxhbklkIjoiZWM3ZDk2YmItNThmYy00ODkxLWEyYzItOWUxMzZjMDhmZGFmIiwidGFyZ2V0Ijp7InRocmVhZElkIjoiY20zdGhyZWFkZXhhbXBsZTAwMDAwMDAwMSJ9LCJ0ZXh0Q29tbWl0IjoiN2M3ZWJhZjk1ZGQ0Njg3NTI4MjNiZjcwNzA0MTE1ZjQzYjE3ZjdiNmQxZGExYjFmZmQ0ZGMyNDNkMDYyNmM3ZSIsInVzZXJJZCI6IjY2NjY2NjY2LTc3NzctNDg4OC05OTk5LWFhYWFhYWFhYWFhYSIsInYiOjF9:_s7wbIUBpbgHF3XPUocsRjO5ETpK05ZBpPpa5HzINDgN3FgGYnfvVBuGD3T3tuB5XlR_iDduEj9Vb-7hPl3PjQ",
+    "nonce": "n",
+    "replyToId": null,
+    "senderId": "66666666-7777-4888-9999-aaaaaaaaaaaa",
+    "threadId": "cm3threadexample000000001",
+    "updatedAt": "2026-11-25T10:00:00.000Z"
+  },
+  "orgId": "cm3orgexample000000000001",
+  "otherSignKey": "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"MBWJ1Z1reMoj3MD2dKUhCkdF2OQtW0LuHE5yDT4F9LM\",\"y\":\"h1PHiia0allE5EljrTINbrRVKawhwm0E74oZSTNgC2A\"}",
+  "threadId": "cm3threadexample000000001",
+  "threadKeyHex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "userId": "66666666-7777-4888-9999-aaaaaaaaaaaa",
+  "userSignKey": "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"WzaJDay9fJqWu3Sh7iiz0tdbcuCaIO8lz45v2KnwNQ0\",\"y\":\"DhS-2NRoKjTYNTi9_1uW6JpmZuwNtXRdAvoSEAct91o\"}"
+}

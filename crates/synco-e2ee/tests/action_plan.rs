@@ -63,8 +63,11 @@ fn ctx<'a>(v: &'a Value, manifest: &'a ToolManifest) -> PlanContext<'a> {
         manifest,
         mode: MandateMode::Plan,
         create_thread_ask: true,
+        facts: &NO_FACTS,
     }
 }
+
+static NO_FACTS: std::sync::LazyLock<plan::ExecutorFacts> = std::sync::LazyLock::new(plan::ExecutorFacts::default);
 
 fn graph_of(plan: &Value, v: &Value, manifest: &ToolManifest) -> PlanGraph {
     plan::validate_plan(plan, &ctx(v, manifest)).unwrap_or_else(|e| panic!("plan invalide : {}", e.detail()))

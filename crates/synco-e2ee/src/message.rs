@@ -236,6 +236,39 @@ pub fn agent_message_text(text: &str, mention_user_ids: &[&str]) -> Result<Strin
     Ok(out)
 }
 
+/// Identifiants des jetons de mention `<@:id>` du texte, dans l'ordre, sans doublon : exactement les
+/// références `user` qu'extrait l'app (`REFERENCE_TOKEN_REGEX` de `useReferences.ts`, `id` en
+/// `[A-Za-z0-9_-]+`, recherche de gauche à droite sans chevauchement). Aucune borne ici : l'appelant
+/// refuse au-delà de [`MAX_MENTIONS`].
+#[must_use]
+pub fn mention_ids(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while let Some(off) = text.get(i..).and_then(|r| r.find("<@:")) {
+        let start = i.saturating_add(off).saturating_add(3);
+        let len = bytes
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || **b == b'-')
+            .count();
+        let end = start.saturating_add(len);
+        if len > 0 && bytes.get(end) == Some(&b'>') {
+            // Octets ASCII seulement : la tranche est sur des frontières de caractères.
+            let id = text.get(start..end).unwrap_or_default();
+            if !out.iter().any(|x| x == id) {
+                out.push(id.to_owned());
+            }
+            i = end.saturating_add(1);
+        } else {
+            // Comme une expression rationnelle : reprise au caractère suivant le `<`.
+            i = i.saturating_add(off).saturating_add(1);
+        }
+    }
+    out
+}
+
 /// `info` du sel : `synco-text-salt-v1|sessionId|planId|n`.
 #[must_use]
 pub fn text_salt_info(session_id: &str, plan_id: &str, n: u64) -> String {
@@ -502,6 +535,14 @@ mod tests {
         assert_eq!(agent_message_text("Salut", &["u1", "u2", "u1"]).unwrap(), "Salut <@:u1> <@:u2>");
         assert_eq!(agent_message_text("Salut <@:u1>", &["u1"]).unwrap(), "Salut <@:u1>");
         assert!(agent_message_text("x", &["a b"]).is_err());
+    }
+
+    #[test]
+    fn jetons_de_mention_comme_l_app() {
+        assert_eq!(mention_ids("Salut <@:u1> et <@:u-2_x> <@:u1>"), ["u1", "u-2_x"]);
+        // Jeton invalide ignoré, recherche reprise juste après le `<`.
+        assert_eq!(mention_ids("<@:a b> <@:<@:u3> <@:> <@:é> <#:t1> <@:u4"), ["u3"]);
+        assert!(mention_ids("aucune mention").is_empty());
     }
 
     #[test]

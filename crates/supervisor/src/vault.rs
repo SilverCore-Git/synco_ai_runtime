@@ -189,6 +189,24 @@ impl OpenDelegation {
         self.keys.get(&KeyId { kind: KeyKind::Thread, reference: thread_id.to_owned(), version })
     }
 
+    /// Toutes les versions détenues de la clé d'un salon, de la plus récente à la plus ancienne
+    /// (`sign_message` relit le message à signer).
+    #[must_use]
+    pub fn thread_keys(&self, thread_id: &str) -> Vec<&SymmetricKey> {
+        self.keys
+            .iter()
+            .rev()
+            .filter(|(id, _)| id.kind == KeyKind::Thread && id.reference == thread_id)
+            .map(|(_, k)| k)
+            .collect()
+    }
+
+    /// Clé `conv` d'une conversation (sel du texte d'un message autonome, `sign_message`).
+    #[must_use]
+    pub fn conv_key(&self, session_id: &str) -> Option<&SymmetricKey> {
+        self.keys.iter().find(|(id, _)| id.kind == KeyKind::Conv && id.reference == session_id).map(|(_, k)| k)
+    }
+
     /// Identités des clés détenues.
     #[must_use]
     pub fn key_ids(&self) -> Vec<KeyId> {

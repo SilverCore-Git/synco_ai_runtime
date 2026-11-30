@@ -389,3 +389,30 @@ de `synco_app` et doit retrouver les mêmes sels, empreintes, octets signés et 
 
 Rejoués par L15f (app : écriture de la déclaration, lecture ; API : contrôles) et L15-rt (worker : sel, contrôle
 avant envoi, `iv` ; API côté canal).
+
+## 7. L21 + L00h — vecteurs figés (rotation des clés, `CK` liée à l'org, 14)
+
+### 7.1 `key-rotation.json` (14 §3, §4, §8)
+
+Produit par du code jetable hors du dépôt (`node:crypto`, supprimé après usage) et **revérifié
+indépendamment en WebCrypto** (94 vérifications, dont la règle du lecteur de `CK` et la règle d'écriture
+réécrites à part) ; une mutation de deux `expect` a bien été détectée. Clés de **test** : scalaires ECDSA
+`0x46` × 32 (propriétaire, rotateur) et `0x47` × 32 (autre membre), clés AES en octets répétés (`0x61` à `0x65`,
+`CK` = `0x5d` × 32), IV fixés (`0x71` à `0x73`) **dans les vecteurs seulement**.
+
+- `chainFormat` : préfixe `skc1.`, AAD `synco-key-chain-v1|<ctx>|<version>`, 85 caractères.
+- `chainCases` : ouverture d'un maillon → `ok` (avec `plainHex`) ou `chain_invalid` : autre version, autre
+  contexte (salon / espace, autre salon), mauvaise clé, étiquette altérée, préfixe, longueur, clair de 31 octets
+  sous un GCM valide, version 1, encodage `b64` au lieu de `b64u`.
+- `walk` : remontée de `K3` à `K1` par deux maillons, avec les engagements FC4 de chaque version.
+- `rotationEnvelope`, `envelopeCases` : enveloppe FC4 d'une version 2 (octets inchangés), signature à
+  **vérifier** ; erreurs `commitment-mismatch` et `bad-signature` comme `keyEnvelope.ts`.
+- `conversationKey`, `ckCases` (L00h) : contextes `aiconv:<sessionId>` et `aiconv:<orgId>:<sessionId>`,
+  engagements et signatures ; règle du lecteur de 14 §8.3 → `bound`, `legacy_registry` ou `refused` (autre org,
+  autre signataire, rétrogradation dans les deux sens, hors registre, version inconnue).
+- `writeCases` : règle d'écriture de l'API (14 §4.2) → `ok`, `key_rotation_required`, `key_rotated`,
+  `invalid_body`.
+- `commitCases` : complétude au commit (14 §4.4) → `ok` (avec les copies écrites) ou `rotation_incomplete`.
+
+Rejoués sans modification par le lot de code L21c : crate et superviseur (`chainCases`, `walk`,
+`conversationKey`), app (tout sauf `writeCases` et `commitCases`), API (`writeCases`, `commitCases`).

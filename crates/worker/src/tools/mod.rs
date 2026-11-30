@@ -5,6 +5,7 @@
 //! |---|---|
 //! | `server` | par l'API au nom de l'utilisateur : `POST …/tools/:name/execute { leaseEpoch, args }` (04 §5) |
 //! | `client` E2EE | **dans le worker** avec les clés déléguées : `create_thread` ([`threads`]), `search_messages` ([`search`], repli lexical) |
+//! | `client` E2EE + CDN | `read_file` ([`files`]) : ticket de l'API, lecture par le relais `cdn` du superviseur, déchiffrement ici |
 //! | `client` hors d'atteinte | `create_file`, `create_folder`, documentation : résultat d'erreur explicite ([`unavailable`]) et retirés de la liste donnée au modèle |
 //! | interactif | `ask_question`, `request_image_upload` : `awaiting_user` (boucle d'agent) |
 
@@ -300,6 +301,8 @@ pub struct ToolCtx<'a> {
     pub user_id: &'a str,
     /// Action de plan exécutée par cet appel (`plan: { planId, n }` du verrou, 12 §8.4).
     pub plan: Option<(&'a str, u64)>,
+    /// Socket du relais `cdn` (`init.cdnRelay`, à côté de `llm.sock`) : lecture des fichiers d'espace.
+    pub cdn_socket: Option<&'a std::path::Path>,
 }
 
 /// Exécute un outil accepté (politique déjà appliquée).

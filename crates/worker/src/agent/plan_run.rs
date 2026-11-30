@@ -291,7 +291,7 @@ async fn call_targeted(
 
 /// `thread.create` du mode autonome (politique `ask`) : `POST /e2ee/threads` avec `rt1` et `plan`.
 async fn call_thread(api: &Api, epoch: u64, user_id: &str, plan_id: &str, job: &Job) -> (Called, Option<Option<u64>>) {
-    let ctx = ToolCtx { api, lease_epoch: epoch, user_id, plan: Some((plan_id, job.n)) };
+    let ctx = ToolCtx { api, lease_epoch: epoch, user_id, plan: Some((plan_id, job.n)), cdn_socket: None };
     let args = json!({ "threads": [Value::Object(job.args.clone())] });
     match tools::threads::run(&ctx, &args).await {
         Outcome::Done(v) => (Called::Done(thread_output(&v)), None),

@@ -344,6 +344,12 @@ pub fn check_declaration(
         .iter()
         .filter_map(Value::as_str)
         .collect();
+    // PC111 : un texte à caractères invisibles ou de contrôle n'est jamais écrit tel quel (l'app ne signe pas de
+    // déclaration pour un tel texte) : abandon AVANT toute demande de signature, sans nettoyage. Code de la
+    // liste fermée des abandons (12 §8.3).
+    if m3::has_hidden_chars(text) {
+        return Err(REFUSED);
+    }
     let final_text = agent_message_text(text, &mentions).map_err(|_| REFUSED)?;
     let salt = text_salt(p.ck, p.session_id, p.plan_id, p.n).map_err(|_| REFUSED)?;
     // L'empreinte n'est pas secrète (l'API la voit) : comparaison ordinaire.

@@ -129,7 +129,7 @@ const ptc = planVec.pendingToolCall;
 const plan = await ap.decryptPlan(planCk, planVec.sessionId, ptc.planId, ptc.args);
 check(ap.jcs(plan) === planVec.planCanonical, 'plan de pendingToolCall déchiffré (decryptPlan), JCS identique');
 const manifest = ap.ToolManifest.fromJson(planVec.toolManifest);
-const graph = ap.validatePlan(plan, { sessionId: planVec.sessionId, maxLifetimeSecs: 604800, manifest, mode: 'plan', createThreadAsk: true });
+const graph = ap.validatePlan(plan, { sessionId: planVec.sessionId, maxLifetimeSecs: 604800, manifest, mode: 'plan', createThreadAsk: true, availableTools: new Set(['create_thread', 'create_folder', 'create_file']) });
 check(JSON.stringify(graph.levels()) === JSON.stringify(planVec.planLevels), 'plan validé, niveaux identiques (validatePlan)');
 const digests = await ap.planServerDigests(plan);
 check(digests.get(5) === planVec.serverDigests[0].sha256Hex, 'serverDigests identique (planServerDigests)');

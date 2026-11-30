@@ -1688,5 +1688,14 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   `file_too_large` ; `read_file` en `runtime: yes` ; `add_thread_members` (client, RP, `ask`) dans le registre.
 - **PC111** : pré-contrôle des caractères invisibles dans le worker avant toute signature (mêmes plages que l'app,
   vérifiées pour chaque point de code).
-- **Vecteurs** : `hidden-chars.json`, `file-v2.json` (produits par le code réel de l'app).
+- **Vecteurs** : `hidden-chars.json`, `file-v2.json` (produits par le code réel de l'app).- **Vérifié** : `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
+  --workspace` (427 réussis, 12 ignorés ; 395 et 11 avant), bac à sable hôte (13/13 dont
+  `relais_cdn_joint_depuis_le_bac_a_sable`, et `aller_retour_avec_bac_a_sable`), test croisé `read-from-worker.ts` :
+  OK. API : type-check 4 erreurs préexistantes, `bun test` avec base 1901 réussis, 0 échec. Mutations : filtre
+  d'org, MP/support, borne de taille, version de clé, accès (API) ; dernier-morceau, nom, taille du manifeste, `fileUid`
+  (crate) ; `not_text`, borne annoncée, version d'espace, étiquette `file:<id>`, retrait sans relais, taille reçue
+  (worker) ; révocation de délégation et `init.cdnRelay` (superviseur) ; contrôle des caractères invisibles → un test échoue.
+- **Non vérifié / recette manuelle** : lecture réelle d'un fichier d'espace par un CDN de production (TLS, ticket
+  accepté par `synco_cdn`) ; `[cdn] base_url` d'un déploiement réel ; carte « Accès à un salon privé » côté app
+  (`add_thread_members` n'a pas encore de `threadsSummaries.ts`).
 

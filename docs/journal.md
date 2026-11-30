@@ -1672,3 +1672,21 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   D2 rotation par le runtime (A, non), D3 anciens clients (A, version minimale puis interrupteur), D4 clés
   concernées par un départ de l'org (A, toutes).
 - **Suite** : lot de code combiné L21c (API, app, runtime), plan et mutations en 14 §12.
+
+## L15-cdn : relais CDN (étape 2), `add_thread_members`, pré-contrôle des caractères invisibles, 2026-11-30
+
+- **Relais `cdn`** (superviseur, `sandbox/cdn_proxy.rs`) : socket `cdn.sock` à côté de `llm.sock` si `[cdn] base_url`,
+  `GET /object` avec `x-synco-object` (`/v1/files/<uuid>`) et `x-synco-cdn-ticket` (`sct1` `down` de cet objet, vie
+  ≤ 60 s) ; hôte fixe, https, sans redirection, résolution publique ; 256 Kio + 4 Kio, 10 s / 20 s, 20 par fenêtre et 100 par
+  worker, 2 connexions par worker et 8 pour le runtime, places prises après `accept` (gardes partagées avec le proxy
+  `web`) ; révocation de délégation (en cours et au lancement) ; `init.cdnRelay` ; hôte du CDN refusé par `web_fetch`.
+- **Worker** : `read_file` (`tools/files.rs`), ticket de l'API, lecture par le relais, déchiffrement ici (crate :
+  `synco_e2ee::file`, clé du fichier sous la clé d'espace de la **version annoncée**, manifeste authentifié, morceaux),
+  enveloppe `<untrusted source="file:<id>">`, outil retiré sans relais. `create_file` / `create_folder` /
+  `update_text_file` restent à l'appareil (le relais ne lit que).
+- **API** : `POST /e2ee/files/:fileId/download` (absente malgré 04 §4.3 : réalisée ici), ticket de 60 s, 413
+  `file_too_large` ; `read_file` en `runtime: yes` ; `add_thread_members` (client, RP, `ask`) dans le registre.
+- **PC111** : pré-contrôle des caractères invisibles dans le worker avant toute signature (mêmes plages que l'app,
+  vérifiées pour chaque point de code).
+- **Vecteurs** : `hidden-chars.json`, `file-v2.json` (produits par le code réel de l'app).
+

@@ -158,5 +158,5 @@ Sauf mention, les chemins sont relatifs à `synco_api/src/services/aiRuntime/` o
 | `web_fetch` | URL ≤ 2 000 ; 2 Mio téléchargés, sans décompression ; connexion 10 s, total 20 s ; 5 redirections ; texte rendu 20 000 caractères par défaut, 100 000 au plus ; worker : **20 par tour, 100 par conversation** ; superviseur : 20 par fenêtre, 100 par worker, 500 / h |
 | Socket `web` | corps de requête ≤ 4 Kio ; 2 connexions par worker, 8 pour le runtime |
 | Garde de fuite | 500 000 empreintes de 5 mots par worker (au-delà : confirmation systématique) ; 10 000 noms de membres |
-| Relais `cdn` (étape 2) | objet ≤ 256 Kio + 4 Kio ; ticket 60 s ; 20 par fenêtre, 100 par worker ; connexion 10 s, total 20 s |
+| Relais `cdn` (étape 2, L15-cdn) | objet ≤ 256 Kio + 4 Kio ; ticket 60 s (vie `exp − iat` ≤ 60 s contrôlée par le superviseur) ; 20 par fenêtre, 100 par worker (`[cdn.quotas]`) ; connexion 10 s, total 20 s ; 2 connexions par worker, 8 pour le runtime ; texte rendu ≤ 256 Kio (`maxBytes`) |
 | Messages du runtime (`POST /e2ee/threads/:threadId/messages`) | `content` ≤ 64 Kio ; texte ≤ 8 000 caractères ; ajout de membres : 1 à 100 par action |

@@ -832,6 +832,13 @@ elle rend `args.text` tel quel. **Aucune normalisation** : ni Unicode (NFC et NF
 ligne, ni espaces. Encodage : UTF-8 de la chaîne (un texte qui n'est pas de l'UTF-16 bien formé rend le plan invalide,
 §5, comme JCS).
 
+**Caractères refusés (PC111, L15-cdn).** Un texte écrit par l'agent qui contient un caractère de contrôle (hors `\n` et
+`\t`, dont `\r`), invisible, bidirectionnel ou « tag » est **refusé, jamais nettoyé** : l'app ne signe aucune
+déclaration pour lui (`text_hidden_chars`) et le **worker**, par défense en profondeur (app modifiée, déclaration
+forgée), abandonne l'action (`action_not_accepted`) **avant toute demande de signature** si le texte de l'action en
+contient. Mêmes plages que `hiddenChars.ts` de l'app, vérifiées pour chaque point de code contre le code réel
+(`hidden-chars.json`, vecteurs README §6.4).
+
 **Sel et empreinte.** L'API voit la déclaration ; une empreinte nue d'un texte court se devinerait. Elle est donc salée,
 avec un sel que l'API ignore et que l'app et le worker calculent tous deux sans rien échanger :
 

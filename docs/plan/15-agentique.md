@@ -479,8 +479,11 @@ souvenir demande un clic (ce n'est pas une action sur l'org, mais c'est durable 
   (`ref` = `userId`, version = `mkVersion` ≥ 1 ; 03 §2). Le superviseur actuel compte une entrée de `kind` inconnu comme
   inutilisable sans échouer (`vault.rs`, `add_entry`) : un runtime ancien ignore donc la mémoire
   sans casser (rétrocompatible). Le worker reçoit `MK` par le pipe, lit les souvenirs par une route
-  en lecture, ne les écrit jamais : l'écriture se fait **sur l'appareil** au clic (la carte
-  `propose_memory` est un élément de boîte de réception, comme un plan).
+  en lecture (04 §4.2, amendé), ne les écrit jamais : l'écriture se fait **sur l'appareil** au clic.
+  `propose_memory({ text, category? })` est un outil interne **non bloquant** (politique `auto`, hors
+  plan) : son résultat immédiat est `{ "status": "proposed" }` ; la carte « Retenir » est rendue par
+  l'app à partir de l'appel enregistré (transcript, `CK`), et le clic écrit le souvenir par
+  `PUT …/memory/entries/:id` (07 §12). Aucun élément de boîte, aucune attente.
 - Régime `server` (OpenAI/Mistral/Gemini par l'API, D7) : l'API ne peut pas déchiffrer `MK` ;
   l'app joint au message les souvenirs choisis, en clair dans la requête, comme le reste de la
   conversation dans ce régime (à dire sur la page « Mes données »).
@@ -729,7 +732,7 @@ automatique d'un enfant). Jamais de repli vers un autre fournisseur.
 | Résumé de compactage | transcript | `CK` | conversation | `ai.sessions` |
 | Souvenirs | `AiMemoryEntry` | `MK` (E2EE) | 1 an sans modification, départ de l'org (D8-4 = B) | **`ai.memory` (nouveau)** |
 | Clé de mémoire | `AiMemoryKey` + entrée de délégation `memory` | FC4 / délégation | vie de la mémoire | **`ai.memoryKeys` (nouveau)** ; `ai.delegations` (existant) |
-| Proposition de souvenir en attente | `AiChatInboxItem` | `CK` | comme la boîte | `ai.inbox` (existant) |
+| Proposition de souvenir | transcript (appel `propose_memory`) | `CK` | conversation | `ai.sessions` (existant) |
 | Paliers `lightModelId`, `strongModelId` | `aiConfig` de l'org (`AiProviderEntry`) | comme aujourd'hui | vie de l'org | entrée de config existante |
 | Extrait de MP copié (§3.6) | transcript (message utilisateur) | `CK` | conversation | `ai.sessions` (note ajoutée) |
 | Fournisseur personnel : type, libellé, configuration, clé (§12) | `AiPersonalProvider` | chiffrement de champ serveur (comme `aiProviderKeys`) | jusqu'au retrait par le membre, au départ, ou 30 j après le retrait de l'autorisation | **`ai.personalProviders` (nouveau)** |

@@ -76,7 +76,7 @@ Source : `SYNCOAI_REFONTE_FEATURE.md` §13.5, §13.7.
 | Ressources | 20 par conversation, 5 par message ; fiche ≤ 400 caractères ; ressource « petite » ≤ 8 Kio ; `read_resource` 64 Kio par appel ; `search_in_resource` lots de 500, 5 000 entrées par appel | — | worker, app |
 | Extrait de MP | **200** messages, **64 Kio** de texte, 1 par message | — | app (et worker à la lecture) |
 | Souvenirs | 100 par utilisateur et par org, 500 caractères ; injection ~2 000 tokens (20 au plus) ; expiration 365 j sans modification | — | API, app, worker |
-| Fournisseurs personnels | **5** par membre et par org ; clé ≤ 4 096 caractères ; effacement 30 j après le retrait de l'autorisation | — | API |
+| Fournisseurs personnels | **5** par membre et par org ; clé ≤ 4 096 caractères ; clé effacée tout de suite au blocage ou au retrait de l'autorisation (PC145) | — | API |
 
 Aucune de ces bornes ne dépend du nombre de membres de l'org.
 

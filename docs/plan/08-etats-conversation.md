@@ -12,7 +12,7 @@ le régime dans `AiChatSession.regime`. Conventions : [00 §3](00-vue-ensemble.m
 | `awaiting_client_tool` | `server` (historique) | Outil `client` à exécuter par le navigateur (`aiTurnRunner.ts:168`) | — |
 | `queued` | `runtime` | Du travail attend un worker (message, décision, clé arrivée, reprise) | à lancer |
 | `running` | `runtime` | Un worker détient le bail et travaille | 1 |
-| `awaiting_user` | `runtime` | Outil interactif (`ask_question`, `request_image_upload`) | aucun |
+| `awaiting_user` | `runtime` | Outil interactif (`ask_question`, `request_image_upload` ; **L17-spec** : `request_model_access`, 15 §6.6) | aucun |
 | `awaiting_key` | `runtime` | Clé de l'org absente de la délégation (03 §11) | aucun |
 | `failed` | `runtime` | Échec ; `lastErrorCode` dit pourquoi (§6) | aucun |
 | `cancelled` | `runtime` | Annulé par l'utilisateur | aucun |

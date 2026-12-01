@@ -431,3 +431,47 @@ Fichiers E2EE v3 et anciens (un ou plusieurs morceaux, fichier vide) produits pa
 altéré, nom ou taille du manifeste différents, morceau altéré, échangé, retiré ou ajouté, mauvais `iv`). Les IV sont
 aléatoires côté app : valeurs produites une fois. Généré par `crates/synco-e2ee/tests/ts/gen-file-vectors.ts`, rejoué
 par `cargo test -p synco-e2ee --test file_v2` et par les tests de `read_file` du worker (`tests/files.rs`).
+
+## 8. L17-spec — vecteurs figés (mode agentique, 15)
+
+Figés par la spécification comme ceux des §4 à §7, produits par des scripts jetables hors du dépôt
+(supprimés après usage) et rejoués sans modification par les sous-lots de L17 (15 §10).
+
+### 8.1 `prompt-cases.json` (15 §5.2)
+
+Sans cryptographie : liste, **ordre** et **conditions** des blocs du prompt système. Implémentation de
+référence en Python ; JSON produit par `json.dumps(ensure_ascii=False, indent=2)`.
+
+- `blockOrder` : les 21 blocs dans l'ordre d'assemblage ; `joiner` : séparateur des blocs ;
+  `inputFields` : sens des champs d'entrée.
+- `cases` : `input` (rôle, régime, format d'outils, mandat, effort, profil d'enfant, outils à la demande,
+  sous-agents permis, nombre de ressources, d'extraits de MP, de souvenirs) → `expect` = `ok` avec
+  `expectBlocks`, ou `prompt_case_invalid` (format texte hors `client`, enfant hors `runtime` ou sans
+  profil, profil `reader` de L16, parent `runtime` sans mandat, mandat hors `runtime`, sous-agents hors
+  `runtime`, effort inconnu).
+- `expectSha256` vaut `null` : **L17-prompt** le remplit (SHA-256 hexadécimal du texte assemblé) quand il
+  écrit les blocs ; il ne change ni `input`, ni `expect`, ni `expectBlocks` sans amender 15 §5.2.
+
+Rejoué par L17-prompt dans l'API (générateur), l'app (`clientAgentPrompt.ts`) et le runtime (worker
+parent et enfant).
+
+### 8.2 `memory-envelope.json` (15 §4.4, 03 §2, 07 §12)
+
+Produit par WebCrypto sous `bun` (IV fixes, signature ECDSA aléatoire produite une fois), contrôlé à la
+génération par un vérificateur de référence (même logique que `keyEnvelope.ts` : engagement puis
+signature ; `decryptAiField` pour les souvenirs ; ouverture `sre1` de 03 §5) et, pour l'engagement et le
+JCS, recalculé indépendamment en Python (`hashlib`).
+
+- `memoryKey` : `MK` de test (`0x6d` × 32), `mkVersion` 1, contexte `aimem:<orgId>:<userId>`,
+  engagement, octets signés, signature (clé `0x46` × 32 de `key-rotation.json`).
+- `envelopeCases` → `ok`, `commitment-mismatch` (autre org, autre utilisateur, autre version, autre
+  `MK`, contexte `aiconv:`) ou `bad-signature` (autre signataire).
+- `entry`, `entryCases` : souvenir `gcm1` sous `MK`, AAD `aimem:<orgId>:<userId>:<entryId>:memory`, clair
+  JCS (`plainCanonical`) → `ok` (avec `plaintext`), `decrypt-failed` (autre `entryId`, autre
+  utilisateur, autre org, autre nom de champ, autre `MK`, chiffré tronqué) ou `format` (préfixe inconnu).
+- `delegationEntry`, `delegationCases` : entrée `sre1` de `kind` `memory` (DK `0x88` × 32 et contexte de
+  `crates/synco-e2ee/tests/vectors/delegation.json`) → `ok` (avec `keyHex`) ou `entry_unusable` (même
+  chiffré présenté comme `thread`, autre `ref`, autre version).
+
+Rejoué par L17-mem-api (forme des contextes, dépôt de l'entrée `memory`), L17-mem-app (WebCrypto) et
+L17-mem-rt (`synco-e2ee`, `vault.rs`).

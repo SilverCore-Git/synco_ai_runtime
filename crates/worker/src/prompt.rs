@@ -235,8 +235,12 @@ pub fn assemble(i: &PromptInput) -> Result<String, PromptError> {
 ///
 /// Compatibilité avec l'appelant actuel de la boucle (`agent.rs`), qui ne transmet ni le mandat, ni les
 /// sous-agents permis, ni les outils à la demande : mode plan (le plus prudent), sous-agents refusés, outils à
-/// la demande annoncés (comme l'ancien prompt). L'appelant doit passer à [`assemble`] avec les vraies valeurs.
+/// la demande annoncés (comme l'ancien prompt). Panique plutôt que d'envoyer un prompt vide. L'appelant doit passer à [`assemble`] avec les vraies valeurs.
 #[must_use]
+#[allow(
+    clippy::expect_used,
+    reason = "blocs embarqués, rejeu de prompt-cases.json en test : un prompt vide ne doit jamais partir"
+)]
 pub fn system_prompt(effort: ReasoningEffort) -> String {
     assemble(&PromptInput {
         role: Role::Parent,
@@ -251,7 +255,7 @@ pub fn system_prompt(effort: ReasoningEffort) -> String {
         dm_excerpts: 0,
         memories_injected: 0,
     })
-    .unwrap_or_default()
+    .expect("prompt-blocks.json embarqué : entrée constante valide")
 }
 
 #[cfg(test)]

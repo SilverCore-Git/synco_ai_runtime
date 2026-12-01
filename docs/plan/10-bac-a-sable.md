@@ -183,7 +183,12 @@ et le contenu, que le fournisseur voit de toute façon (risque assumé, 03 §2).
   Ensemble autorisé : `{ modelId, lightModelId, strongModelId }` du fournisseur de la conversation, lus
   de `llm-policy` (absents = `modelId`) ; pour un enfant, le palier choisi par le routeur du superviseur et
   les paliers supérieurs. `GET /models` reste permis. Un fournisseur autre que celui de la conversation
-  n'est jamais joignable (pas d'en-tête de choix de fournisseur en v1 ; 15 §6.6, question Q1).
+  n'est jamais joignable **par le parent** (pas d'en-tête de choix de fournisseur). **PC140** : un enfant
+  autorisé par l'utilisateur sur un autre fournisseur (15 §6.6) reçoit un socket `llm.sock` lié à **ce**
+  fournisseur (URL et clé de la configuration du runtime, mêmes règles B1, I1–I3), avec l'ensemble
+  `{ modèle autorisé }` et le compteur partagé de la conversation ; le superviseur ne le monte qu'après
+  avoir lu l'autorisation dans l'API (`GET …/model-grants`, consommée si `once`), sinon
+  `model_grant_required` et repli sur le fournisseur de la conversation.
 - **Budget partagé** : les quotas « tokens par tour » et « tokens par conversation » deviennent un
   **compteur par conversation** partagé entre le socket du parent et ceux de ses enfants (un enfant
   n'ouvre pas de budget neuf, 15 §2.5) ; s'y ajoute le quota de l'enfant (100 000 tokens,

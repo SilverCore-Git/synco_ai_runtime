@@ -57,6 +57,29 @@ Source : `SYNCOAI_REFONTE_FEATURE.md` §13.5, §13.7.
 | Réponse du fournisseur (L07) | texte + raisonnement ≤ **4 Mio**, arguments d'outils ≤ **1 Mio** (`LlmError::TooLarge`, sans nouvel essai, `failed` `provider_error`) | runtime | worker | 06 §9 |
 | `create_thread` (L07) | 10 salons par appel, **300** destinataires de clé RSA par salon (`too_many_recipients`), clé RSA ≥ 2048 bits ; 32 clés signées par worker (`created_key_limit`) | runtime | worker, superviseur | 04 §4.3 (corps ≤ 256 Kio), 06 §3.3 |
 
+**Ajouté par L17-spec (2026-12-01 ; 15 §2.5, §6.8, §3.6, §4.3, §12)** :
+
+| Plafond | Valeur | Portée | Où appliqué |
+|---|---|---|---|
+| Profondeur des sous-agents | **1** | — | superviseur |
+| Enfants simultanés par conversation | **3** (au-delà : file) | runtime | superviseur |
+| Enfants par tour (`maxSubagentsPerTurn`) | **8** (0 = désactivé) ; au-delà `subagent_limit` | org (abaissable) | worker + superviseur |
+| Étapes par enfant | **15** appels au fournisseur | runtime | worker enfant + mandataire |
+| Tokens par enfant | **100 000**, imputés au tour et à la conversation du parent | runtime | mandataire (compteur partagé) |
+| Outils `auto` exécutés par enfant | **10** (`child_action_limit`) | runtime | superviseur |
+| Durée par enfant | **600 s** | runtime | superviseur |
+| Résultat d'un enfant | **16 Kio** de texte ; `proposals` ≤ 20 actions, 64 Kio | runtime | superviseur |
+| RAM / CPU / process par enfant | **256 Mio** `memory.max`, **1** CPU, **32** `pids.max` | runtime | cgroup (10 §5) |
+| Places des enfants | au plus **la moitié** des workers simultanés du runtime | runtime | superviseur |
+| Tokens du palier `strong` (`maxStrongTokensPerTurn`) | **100 000** par tour ; atteint → `main` | org (abaissable) | worker (routeur) + mandataire |
+| Étapes (`update_steps`) | 20 étapes, titre ≤ 120 caractères | — | worker, `clientAgent.ts` |
+| Ressources | 20 par conversation, 5 par message ; fiche ≤ 400 caractères ; ressource « petite » ≤ 8 Kio ; `read_resource` 64 Kio par appel ; `search_in_resource` lots de 500, 5 000 entrées par appel | — | worker, app |
+| Extrait de MP | **200** messages, **64 Kio** de texte, 1 par message | — | app (et worker à la lecture) |
+| Souvenirs | 100 par utilisateur et par org, 500 caractères ; injection ~2 000 tokens (20 au plus) ; expiration 365 j sans modification | — | API, app, worker |
+| Fournisseurs personnels | **5** par membre et par org ; clé ≤ 4 096 caractères ; effacement 30 j après le retrait de l'autorisation | — | API |
+
+Aucune de ces bornes ne dépend du nombre de membres de l'org.
+
 **Recommandation** : ces valeurs, à revoir après les mesures de L06 (coût d'un worker vide, temps de
 lancement) et les premiers essais de L07.
 

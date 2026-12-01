@@ -975,6 +975,15 @@ accepté par cet utilisateur pour cette action de ce plan ».
 Une fonctionnalité réservée n'a ni écran ni écriture : `PUT` → `409 feature_reserved`. Une valeur
 hors liste → `404 not_found`. `mode` ∈ `all`, `none`, `list`.
 
+**Amendé par L17-spec (2026-12-01 ; 15 §2.5, §4, §12 ; questions Q7 du 15 §11.1)** : `subagents` et
+`agent_memory` deviennent **actives** (défaut `all`, sans opt-in : la mémoire a son interrupteur
+personnel, les sous-agents leurs garde-fous) ; nouvelle fonctionnalité active **`personal_ai_providers`**
+(défaut `none`, sans opt-in : l'ajout d'un fournisseur porte son propre avertissement, 15 §12.4).
+Points d'appel : prise du bail et manifeste (`spawn_subagent` absent si `subagents` refusé), routes de
+la mémoire (07 §12), routes et usage des fournisseurs personnels (07 §13). Retrait (§11.4) de
+`personal_ai_providers` : lignes du membre marquées `withdrawnAt` (inutilisables tout de suite, effacées
+à + 30 j). `runtime_transcription` et `rich_push` restent réservées.
+
 ### 11.2 `isFeatureAllowed(orgId, userId, feature)`
 
 Fonction unique côté serveur ; rend `{ allowed, enabled }` ; « autorisé et activé » = les deux. `list` :

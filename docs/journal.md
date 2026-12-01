@@ -1745,3 +1745,7 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   scellé altéré, identifiant invalide, clés manquantes, analyse des arguments, verrou.
 
 - **R8b** (2026-12-01) : `forget-user` efface aussi, en entier, les `*.rejected` qui citent la personne (nombre et noms dans la sortie ; `--dry-run` les compte seulement). Les autres `*.rejected` sont gardés.
+
+## 2026-12-01 — L16 : conception du mode agentique (porte F)
+
+- `docs/plan/15-agentique.md` (numéro 12 déjà pris) : étapes `update_steps` ; sous-agents lecteurs en worker enfant (sans `CK`, clés ⊆ parent ∩ `refs`, jamais clés + web, profondeur 1, transcript non conservé, runtime seul en v1) ; ressources épinglées chargées à la demande (index chiffré pour la recherche lexicale) ; mémoire explicite sous `MK` (nouveau `kind` `memory`) ; prompt compilé depuis une source unique ; paliers `main`/`light` et contrôle du `model` au mandataire ; découpage de L17 ; questions D8-1 à D8-6. Docs seulement, aucun code.

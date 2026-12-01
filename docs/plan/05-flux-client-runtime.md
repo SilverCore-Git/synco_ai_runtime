@@ -119,6 +119,13 @@ pas**, le runtime envoie `ready { mode: "reload", rev: 0, epoch: 0 }` avec le de
 l'API répond que l'autorisation est révoquée, expirée, invalide ou hors périmètre : fermeture `4403`.
 Source : `client_ws.rs:handle`.
 
+**Amendé par L17-spec (2026-12-01)** : `ready` porte en plus **`caps`** (tableau de chaînes, facultatif)
+qui annonce ce que le runtime sait recevoir et émettre : `attachments` (champ `attachments` de
+`message`, §6.2), `steps` et `subagent` (trames du §5.3). Le client ignore un champ inconnu (§2) : un
+client ancien n'est pas gêné ; un client à jour **n'envoie `attachments` que si `caps` le contient** (un
+runtime ancien fermerait en `4400` sur ce champ inconnu) et, sinon, refuse la jointure d'un extrait de MP
+avec « Mettez à jour le serveur IA de votre organisation ».
+
 ### 5.2 `snapshot`
 
 ```json
@@ -147,6 +154,18 @@ Correspondance avec l'affichage existant (`WireEvent`, `synco_api/src/services/a
 `tool_call` `pending` + `category` `server` ≈ `tool_call_pending` ; `tool_call` `pending` + `client` ou
 `interactive` ≈ `tool_call_client_required` ; `tool_result` ≈ `tool_call_result` ; `status` `idle`
 ≈ `done`. L12 adapte la source d'évènements derrière une interface commune.
+
+**Amendé par L17-spec (2026-12-01 ; 15 §1, §2, §6.8)** : trames ajoutées, avec `epoch` et `seq` comme les
+autres ; émises par le worker **parent** (un enfant n'a pas `CK` et n'émet rien vers les clients).
+
+| `t` | Champs | Sens |
+|---|---|---|
+| `steps` | `messageId`, `toolCallId` (de `update_steps`), `done`, `total` (entiers, clair), `steps` (chiffré : la liste de 15 §1.3) | Liste d'étapes réécrite. `done`/`total` en clair ne quittent jamais le flux direct (l'API ne les voit pas, 15 §1.3) ; le dock affiche « étape 3/7 » sans déchiffrer |
+| `subagent` | `messageId`, `toolCallId` (du `spawn_subagent`), `childId`, `profile` (`synco` \| `web` \| `analyst`), `state` (`queued` \| `running` \| `done` \| `failed` \| `cancelled` \| `budget_exceeded` \| `timeout`), `model`, `tier` (`light` \| `main` \| `strong`), `title` (chiffré), `delta?` (chiffré), `actions?` (entier : outils `auto` exécutés), `tokens?` (entier) | État et flux direct d'un sous-agent (carte « Sous-tâche »). Le parent chiffre sous `CK` le texte reçu en clair de l'enfant par le superviseur (06 §3.4) ; rien n'est écrit dans l'historique avant le résultat (15 §2.6) |
+
+`usage` gagne `model?` (chaîne ≤ 512), `tier?` (`light` \| `main` \| `strong`) et `childId?` (appel fait
+pour un enfant ; ses tokens sont imputés à la conversation, 15 §6.8). Champs absents (runtime ancien) :
+modèle de la conversation, palier `main`, parent.
 
 ### 5.4 Accusés et maintien
 
@@ -189,6 +208,16 @@ runtime (`conversation.wake`). Ids idempotents :
 | `answer` | `toolCallId`, `value` (chiffré) | `answer:<toolCallId>` | Réponse à `ask_question` |
 | `upload` | `toolCallId`, `ref` | `upload:<toolCallId>` | Référence d'une image envoyée par la voie normale (`request_image_upload`) ; le format exact de `ref` est fixé par L12 |
 | `cancel` | `id` (UUID v4) | `cancel:<id>` | Annuler le tour en cours (08 §4) |
+
+**Amendé par L17-spec (2026-12-01 ; 15 §3.2, §3.6)** : `message` accepte un champ facultatif
+**`attachments`** (`gcm1:` sous `CK`, AAD `sessionId:id:attachments`, 03 §6.3) dont le clair est le JSON
+`{ "v": 1, "contextRefs"?: [{ "kind", "id", "range"? }], "dmExcerpt"?: { "dmId", "peerId", "range", "messages": [{ "at", "from": "me" | "peer", "text" }] } }`
+(au plus 5 `contextRefs`, 1 `dmExcerpt` de 200 messages et 64 Kio de texte ; la trame reste ≤ 256 Kio).
+Le worker le recopie dans le `StoredMessage` `user` (`attachments`, chiffré) ; l'extrait est injecté
+enveloppé `untrusted` (15 §3.6). Envoyé seulement si `ready.caps` contient `attachments` (§5.1). Le
+dépôt par l'API (ci-dessous) accepte le même champ (`gcm1:`, ≤ 256 Kio) ; un ancien `message` sans
+`attachments` reste valide. Les `contextRefs` déjà portés ailleurs par un client antérieur (L14 §7.3)
+restent lus (formats rétrocompatibles), le nouveau client écrit `attachments`.
 
 Un élément qui ne correspond pas à l'état (décision pour un outil qui n'attend rien, double réponse)
 est consommé et ignoré, avec un évènement `error { code: "stale_decision" }`.

@@ -290,6 +290,27 @@ l'API recopie l'enveloppe **complète** de la `ThreadKey` de l'utilisateur (`cre
 clé d'espace n'est créée qu'à la première ouverture dans l'app (catalogue §5), un `kind` `space.create`
 d'appareil sera ajouté par un amendement de ce paragraphe, comme `thread.create`.
 
+### 4.2 bis Types d'action de configuration (L17-spec, 2026-12-01 ; 15 §13, PC147 à PC150)
+
+La liste fermée gagne `org.settings.update`, `org.modules.update`, `org.ai.config.update`,
+`org.ai.policy.update`, `org.ai.key.set`, `org.ai.personal_provider.block`, `personal_provider.upsert`,
+`personal_provider.delete`, `personal_provider.key.set`, `ai.self.opt_in` (arguments, routes et
+permissions : 15 §13.2). Règles propres :
+
+- exécutant **toujours l'appareil** (phase d'appareil, §8.2), en mode plan **et** en mode autonome
+  (PC149) ; jamais `server.call`, jamais exécutés par le runtime ni par un enfant ;
+- **sensibles** (§4.1) : politique effective `ask` quelle que soit `toolPolicy`, jamais « toujours
+  accepter », jamais précochés, exclus de l'acceptation automatique (`planAutoAccept`) ;
+- l'API refuse au dépôt (`POST …/plans`) une action dont la permission manque au propriétaire :
+  `403 permission_required` (avec `n`) ; aucun champ de clé dans les arguments (`apiKey`, `key`, `secret`
+  → `plan_invalid`) ;
+- la carte (§17) affiche les **hausses de pouvoir** dans une section rouge distincte, calculée par
+  l'appareil depuis l'état courant (15 §13.3) ; `*.key.set` ouvre la carte de saisie sécurisée et rend
+  `{ "keySet": true }` comme résultat de phase (jamais la clé).
+- **PC151** : une action `org.ai.config.update` qui désactive un fournisseur ou retire un modèle de sa
+  liste efface, dans la même écriture, les accords `always` des membres pour ce fournisseur ou ce modèle
+  (07 §14) ; la carte le dit (« N autorisations personnelles seront retirées »), sans nommer de membre.
+
 ### 4.3 Messages écrits par l'agent : mention « avec Synco AI » (PC88, PC35)
 
 Tout message de salon ou de MP **écrit par l'agent** porte une mention visible « avec Synco AI », portée
@@ -974,6 +995,15 @@ accepté par cet utilisateur pour cette action de ce plan ».
 
 Une fonctionnalité réservée n'a ni écran ni écriture : `PUT` → `409 feature_reserved`. Une valeur
 hors liste → `404 not_found`. `mode` ∈ `all`, `none`, `list`.
+
+**Amendé par L17-spec (2026-12-01 ; 15 §2.5, §4, §12 ; PC146)** : `subagents` et `agent_memory`
+deviennent **actives**, **défaut `none`** (fermées tant que l'admin ne les ouvre pas ; sans opt-in : la
+mémoire a son interrupteur personnel, les sous-agents leurs garde-fous) ; nouvelle fonctionnalité active
+**`personal_ai_providers`**, **défaut `none`** (sans opt-in : l'ajout d'un fournisseur porte son propre
+avertissement, 15 §12.4). Points d'appel : prise du bail et manifeste (`spawn_subagent` absent si
+`subagents` refusé), routes de la mémoire (07 §12), routes et usage des fournisseurs personnels (07 §13).
+Retrait (§11.4) de `personal_ai_providers` : lignes du membre marquées `withdrawnAt` et **clés effacées
+tout de suite** (PC145). `runtime_transcription` et `rich_push` restent réservées.
 
 ### 11.2 `isFeatureAllowed(orgId, userId, feature)`
 

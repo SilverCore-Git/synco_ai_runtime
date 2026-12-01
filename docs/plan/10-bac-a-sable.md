@@ -174,6 +174,30 @@ un autre hôte ni appeler une autre route de l'API du fournisseur. Pour `gateway
 malveillant peut désigner un autre hôte public : il n'en reçoit que le ticket `sgt1` (émis par lui)
 et le contenu, que le fournisseur voit de toute façon (risque assumé, 03 §2).
 
+**Amendé par L17-spec (2026-12-01 ; 15 §6.7, §6.8, §2.5)** :
+
+- **Contrôle du modèle** : pour `POST /chat/completions` (`/v1/chat/completions` pour la passerelle), le
+  mandataire lit `model` dans le corps JSON (déjà lu en entier, ≤ 8 Mio). Valeur hors de l'ensemble
+  autorisé du worker → **`403 proxy_model_forbidden`** ; corps non JSON ou sans `model` chaîne →
+  **`400 proxy_model_missing`** ; aucun appel au fournisseur, journal `model_forbidden` (sans corps).
+  Ensemble autorisé : `{ modelId, lightModelId, strongModelId }` du fournisseur de la conversation, lus
+  de `llm-policy` (absents = `modelId`) ; pour un enfant, le palier choisi par le routeur du superviseur et
+  les paliers supérieurs. `GET /models` reste permis. Un fournisseur autre que celui de la conversation
+  n'est jamais joignable **par le parent** (pas d'en-tête de choix de fournisseur). **PC140** : un enfant
+  autorisé par l'utilisateur sur un autre fournisseur (15 §6.6) reçoit un socket `llm.sock` lié à **ce**
+  fournisseur (URL et clé de la configuration du runtime, mêmes règles B1, I1–I3), avec l'ensemble
+  `{ modèle autorisé }` et le compteur partagé de la conversation ; le superviseur ne le monte qu'après
+  avoir lu l'autorisation dans l'API (`GET …/model-grants`, consommée si `once`), sinon
+  `model_grant_required` et repli sur le fournisseur de la conversation.
+- **Budget partagé** : les quotas « tokens par tour » et « tokens par conversation » deviennent un
+  **compteur par conversation** partagé entre le socket du parent et ceux de ses enfants (un enfant
+  n'ouvre pas de budget neuf, 15 §2.5) ; s'y ajoute le quota de l'enfant (100 000 tokens,
+  `proxy_child_token_budget`) et le quota `strong` (`maxStrongTokensPerTurn`, `proxy_tier_budget`, sur
+  les seuls appels dont `model` = `strongModelId`). Le quota d'appels par tour reste par worker (enfant :
+  15 appels). Débits par worker inchangés ; les enfants comptent dans le débit du runtime.
+- La réservation estimée et la facturation après l'appel suivent les règles ci-dessus ; la trame `usage`
+  du worker porte `model` et `tier` (05 §5.3).
+
 ### 4.2 Proxy `web` du superviseur (L00i, 2026-11-24 ; catalogue L14 §8 ; PC90 à PC93)
 
 **Choix (PC90)** : la recherche passe par un **service de recherche** appelé par le superviseur, jamais
@@ -383,6 +407,18 @@ démarrage est **refusé** (`cgroup_swap_uncontrolled`) sauf si aucun espace d'�
 (`/proc/swaps` vide). Arrêt : `cgroup.kill`, puis suppression quand le
 cgroup est vide. Métriques (06 §5, L08) : `WorkerProcess::usage()` lit `memory.current`,
 `memory.peak`, `cpu.stat usage_usec`.
+
+**Amendé par L17-spec (2026-12-01 ; 15 §2.3, §2.5) — profil d'un worker enfant** : un enfant est un
+worker comme les autres (même `fork` + `exec`, mêmes seccomp et landlock, même espace de noms réseau
+sans interface), dans son **propre** cgroup frère `<base>/c-<n>-<pid>` (pas sous le cgroup du parent :
+règle « pas de processus dans un nœud interne ») avec `memory.max` = **256 Mio**, `memory.swap.max = 0`,
+`memory.oom.group = 1`, `pids.max` = **32**, `cpu.max` = 1 CPU. Sockets montés : `llm.sock` (mandataire,
+compteur partagé avec le parent) toujours ; `web` **seulement** pour le profil `web` ; `cdn` seulement
+pour `synco` si le parent l'a ; jamais les deux premiers à un enfant qui a des clés (règle des deux,
+vérifiée au lancement : le superviseur refuse de lancer un enfant dont le plan de montage la violerait,
+`child_two_rule`). Le superviseur garde, pour chaque parent, la liste de ses enfants et les tue
+(`cgroup.kill`) à la fin du parent ; un enfant compte dans le plafond global de workers, la moitié au plus
+des places (09 §2). Test sur l'hôte (L17-sub-rt) : l'OOM d'un enfant ne tue ni le parent ni un témoin.
 
 **D6 révisée le 2026-11-21 (porte C, Q22 tranchée) : `memory.high` est retiré, `memory.max` seul
 s'applique.** Sans espace d'échange, la mémoire anonyme n'est pas récupérable : sous `memory.high` =

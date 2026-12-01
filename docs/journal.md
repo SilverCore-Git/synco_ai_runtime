@@ -1749,3 +1749,45 @@ Un commit par point, chacun avec un test qui échoue sans lui.
 ## 2026-12-01 — L16 : conception du mode agentique (porte F)
 
 - `docs/plan/15-agentique.md` (numéro 12 déjà pris) : étapes `update_steps` ; sous-agents lecteurs en worker enfant (sans `CK`, clés ⊆ parent ∩ `refs`, jamais clés + web, profondeur 1, transcript non conservé, runtime seul en v1) ; ressources épinglées chargées à la demande (index chiffré pour la recherche lexicale) ; mémoire explicite sous `MK` (nouveau `kind` `memory`) ; prompt compilé depuis une source unique ; paliers `main`/`light` et contrôle du `model` au mandataire ; découpage de L17 ; questions D8-1 à D8-6. Docs seulement, aucun code.
+
+## 2026-12-01 — L17-spec : conception agentique figée après la porte F
+
+**Branche** : `syncoai/L17-spec`. Décisions : PC131 à PC139. Docs et vecteurs seulement, aucun code.
+
+- **15-agentique** : D8-1 = C (sous-agents aux droits du parent, garde-fous G1–G6 : plan validé ou règles du
+  mode autonome, règle des deux, profondeur 1, plafonds, budget du parent, aucune relance ; profils `synco`,
+  `web`, `analyst`, `proposals` remis au parent, 10 outils `auto` au plus) ; D8-5 = C (routeur déterministe,
+  paliers `light`/`main`/`strong` listés par l'admin, même fournisseur, contrôle au mandataire, plafond
+  `strong`, repli) ; D8-6 = B (extrait de MP copié par l'appareil, avertissement à chaque jointure, borné) ;
+  D8-2/3/4 tranchés ; §12 fournisseurs IA personnels (PC138) ; §8 invariants, §10 découpage en 6 vagues
+  (PC139), §11.1 questions Q1–Q7.
+- **Amendements** : 03 (`kind` `memory`, clés des enfants), 04 (lecture de la mémoire), 05 (`caps`, `steps`,
+  `subagent`, `usage.model/tier`, `attachments`), 06 (`init` d'enfant, `child_*`, liste fermée, codes), 07
+  (paliers, `AiMemoryKey`, `AiMemoryEntry`, `AiPersonalProvider`, routes), 08 (états des enfants, reprise sans
+  relance), 09 (plafonds), 10 (`proxy_model_forbidden`, budget partagé, cgroup enfant), 12 (politiques
+  `subagents`, `agent_memory`, `personal_ai_providers`).
+- **Vecteurs** : `prompt-cases.json` (21 blocs, 13 cas valides, 8 refusés ; `expectSha256` à remplir par
+  L17-prompt) ; `memory-envelope.json` (enveloppe FC4 de `MK`, souvenirs `gcm1`, entrée `sre1` `memory`).
+- **Vérifié** : JSON des vecteurs relus (`python3 -m json.tool`) ; vecteurs contrôlés à la génération par un
+  vérificateur de référence (WebCrypto) ; engagement et JCS recalculés en Python. Non rejoué par le code
+  réel (Rust, app) : à faire par L17-mem-app / L17-mem-rt.
+- **Écart** : `schema.prisma`, `catalog.ts` et trois fichiers de cycle de vie partagés en vague 2 entre
+  L17-model+byok et L17-mem-api, en ajouts disjoints (15 §10).
+
+### L17-spec (suite) — Q1 à Q7 tranchées, configuration par la conversation (PC140 à PC150), 2026-12-01
+
+- **PC140** : une sous-tâche peut partir vers tout fournisseur ou modèle autorisé par l'admin **si l'utilisateur
+  l'autorise** (`spawn_subagent.model`, carte `request_model_access` en `awaiting_user`, « une fois » ou « pour
+  cette conversation », refus = repli) ; autorisations `AiModelGrant` écrites par l'appareil, lues et consommées
+  par le superviseur ; socket de mandataire lié au fournisseur autorisé (15 §6.6, 04, 06, 07 §14, 08, 10).
+- **PC141-PC144** marquées tranchées ; **PC145** clés personnelles effacées tout de suite au blocage ou au
+  retrait ; **PC146** `subagents`, `agent_memory`, `personal_ai_providers` fermées par défaut (07, 09, 12).
+- **PC147-PC150** : 15 §13 (lecture `read_org_settings`, 10 `kind` de réglage exécutés par l'appareil, permission
+  au dépôt, validation toujours, hausses de pouvoir en rouge, carte de saisie sécurisée des clés, détection de clé
+  collée) ; 12 §4.2 bis ; EX-5 et EX-4 (politiques) levées ; bloc `org_config` (`prompt-cases.json`, 22 blocs) ;
+  sous-lot L17-conf en vague 3 (fichiers partagés : deux composeurs, ajouts disjoints).
+- Question restante : Q8 (« toujours autoriser » un autre fournisseur ; recommandé : non en v1).
+- **PC151** (Q8, 2026-12-01) : la carte propose aussi « Toujours autoriser » ; `AiModelGrant` gagne la portée
+  `always` (`sessionId` nul, `orgId`, lié au fournisseur et au modèle), liste et révocation dans les réglages IA,
+  effacée à la désactivation, au retrait du modèle ou au blocage par l'admin et au départ de l'org ; catalogue
+  `ai.modelGrants` (ref 79), « Mes données » (15 §6.6, 07 §14, 12 §4.2 bis). Plus aucune question ouverte.

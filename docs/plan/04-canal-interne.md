@@ -276,6 +276,13 @@ consommés la transition « au dépôt » de 08 §2 à partir du **nouvel** éta
 réveille le runtime si la conversation repasse `queued` (`afterWorkerWrite`,
 `conversationLease.ts:228-273` ; 08 §2.1).
 
+**Amendé par L17-spec (2026-12-01 ; 15 §4.4, 07 §12)** : `GET …/conversations/:sessionId/memory?cursor`
+(S+A) rend les souvenirs **chiffrés** du propriétaire de la conversation dans son org (forme de 07 §12,
+100 par page) ; politique `agent_memory` refusée → `403 feature_not_allowed`. Aucune route d'écriture de
+la mémoire n'existe côté runtime. `GET /llm-policy` (§4.1) porte les paliers et
+`runtime.limits.maxSubagentsPerTurn` / `maxStrongTokensPerTurn` (07 §6). Un worker enfant n'atteint que
+la liste fermée de 06 §4.4.
+
 ### 4.3 Données E2EE de l'org (dans le périmètre de la délégation) (révisé après L03c, 2026-11-20 ; après L03d, 2026-11-21)
 
 **Amendé par 14 (L21, 2026-11-30)** : route S+A ajoutée `GET /e2ee/key-chain/:kind/:ref?from=&limit=` (maillons

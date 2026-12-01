@@ -492,6 +492,33 @@ impl MemberPinStore {
         }
     }
 
+    /// Épingles (actives, archivées) d'un utilisateur, toutes orgs confondues.
+    #[must_use]
+    pub fn user_footprint(&self, user_id: &str) -> (usize, usize) {
+        let active = self.file.orgs.values().filter(|m| m.contains_key(user_id)).count();
+        let archived = self.file.archive.values().filter(|m| m.contains_key(user_id)).count();
+        (active, archived)
+    }
+
+    /// Efface toutes les épingles (actives et archivées) d'un utilisateur, orgs vides retirées ; renvoie
+    /// (actives, archivées). L'écriture se fait ensuite ([`Self::flush`]). Effet : la clé de cet utilisateur
+    /// sera de nouveau épinglée à la première vue (TOFU), sans comparaison avec l'ancienne empreinte.
+    pub fn forget_user(&mut self, user_id: &str) -> (usize, usize) {
+        let counts = self.user_footprint(user_id);
+        for m in self.file.orgs.values_mut() {
+            m.remove(user_id);
+        }
+        self.file.orgs.retain(|_, m| !m.is_empty());
+        for m in self.file.archive.values_mut() {
+            m.remove(user_id);
+        }
+        self.file.archive.retain(|_, m| !m.is_empty());
+        if counts != (0, 0) {
+            self.persist();
+        }
+        counts
+    }
+
     /// Épingle d'un membre.
     #[must_use]
     pub fn get(&self, org_id: &str, user_id: &str) -> Option<&MemberPin> {

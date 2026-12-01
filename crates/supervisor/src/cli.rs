@@ -7,6 +7,7 @@
 //! synco-ai-runtime [--config <fichier>] pair    URL, identifiant, empreinte, code d'appairage
 //! synco-ai-runtime [--config <fichier>] dashboard-password   définit le mot de passe du dashboard
 //! synco-ai-runtime [--config <fichier>] unpair  désappairage demandé par l'opérateur (01 §9)
+//! synco-ai-runtime [--config <fichier>] privacy forget-user <userId> [--dry-run]   efface les données d'une personne (RGPD)
 //! synco-ai-runtime [--config <fichier>] reset-keys --yes   nouvelles clés (nouvel appairage)
 //! synco-ai-runtime [--config <fichier>] --check-config     valide la configuration
 //! ```
@@ -45,6 +46,13 @@ pub enum Command {
         /// Confirmation explicite.
         confirmed: bool,
     },
+    /// Efface les données d'une personne (RGPD ; `privacy forget-user`).
+    ForgetUser {
+        /// Identifiant de la personne.
+        user_id: String,
+        /// Simulation : rien n'est écrit.
+        dry_run: bool,
+    },
     /// Validation de la configuration.
     CheckConfig,
     /// Autotest du bac à sable.
@@ -70,6 +78,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
         std::env::var_os("SYNCO_AI_RUNTIME_CONFIG").map_or_else(|| PathBuf::from(DEFAULT_CONFIG), PathBuf::from);
     let mut command = None;
     let mut yes = false;
+    let mut dry_run = false;
     let mut insecure_no_sandbox = false;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -82,6 +91,18 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
             "--yes" => {
                 yes = true;
                 continue;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                continue;
+            }
+            "privacy" => {
+                if it.next().as_deref() != Some("forget-user") {
+                    return Err(Error::Config("usage : privacy forget-user <userId> [--dry-run]".into()));
+                }
+                let user_id = it.next().ok_or_else(|| Error::Config("forget-user sans identifiant".into()))?;
+                crate::privacy::validate_user_id(&user_id)?;
+                Command::ForgetUser { user_id, dry_run: false }
             }
             "--insecure-no-sandbox" => {
                 insecure_no_sandbox = true;
@@ -102,8 +123,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args> {
     }
     let command = match command.unwrap_or(Command::Run) {
         Command::ResetKeys { .. } => Command::ResetKeys { confirmed: yes },
+        Command::ForgetUser { user_id, .. } => Command::ForgetUser { user_id, dry_run },
         c => c,
     };
+    if dry_run && !matches!(command, Command::ForgetUser { .. }) {
+        return Err(Error::Config("--dry-run ne s'emploie qu'avec privacy forget-user".into()));
+    }
     if insecure_no_sandbox && command != Command::Run {
         return Err(Error::Config("--insecure-no-sandbox ne s'emploie qu'avec run".into()));
     }
@@ -116,7 +141,7 @@ fn out(text: &str) {
     let _ = writeln!(stdout, "{text}");
 }
 
-const HELP: &str = "synco-ai-runtime [--config <fichier>] [run [--insecure-no-sandbox] | pair | unpair | dashboard-password | reset-keys --yes | --check-config | sandbox-check]";
+const HELP: &str = "synco-ai-runtime [--config <fichier>] [run [--insecure-no-sandbox] | pair | unpair | privacy forget-user <userId> [--dry-run] | dashboard-password | reset-keys --yes | --check-config | sandbox-check]";
 
 /// Avertissement du mode sans isolement.
 pub const INSECURE_WARNING: &str = "ATTENTION : --insecure-no-sandbox. Les workers tournent SANS bac à sable (ni espaces de noms, ni seccomp, ni landlock, ni plafonds cgroup) : un worker compromis peut lire le disque, joindre n'importe quel hôte et lire la mémoire des autres workers. Réservé au développement, JAMAIS en production.";
@@ -206,6 +231,29 @@ pub async fn execute(args: Args) -> Result<()> {
             out("Mot de passe du dashboard enregistré ; les sessions ouvertes sont fermées.");
             Ok(())
         }
+        Command::ForgetUser { user_id, dry_run } => {
+            // Les clés ne sont descellées que si un fichier scellé est à réécrire.
+            let keys = if crate::privacy::needs_keys(&config.state_dir) {
+                Some(seal::load(&config.state_dir, &backend)?.ok_or_else(|| Error::KeyStore("aucune clé".into()))?)
+            } else {
+                None
+            };
+            let report = crate::privacy::forget_user(&config.state_dir, keys.as_ref(), &user_id, dry_run)?;
+            // Journal : l'identifiant demandé et des nombres, rien d'autre.
+            tracing::info!(
+                code = "privacy_forget_user",
+                user_id = %user_id,
+                dry_run,
+                erased = report.total(),
+                history_files = report.history_files,
+                "données d'une personne {}",
+                if dry_run { "simulées" } else { "effacées" }
+            );
+            for l in report.lines(&user_id) {
+                out(&l);
+            }
+            Ok(())
+        }
         Command::Unpair => {
             let keys = seal::load(&config.state_dir, &backend)?.ok_or_else(|| Error::KeyStore("aucune clé".into()))?;
             let api = crate::api::ApiClient::new(&config.api_url, keys.runtime_id(), Arc::new(keys.sig().clone()))?;
@@ -266,6 +314,10 @@ pub async fn execute(args: Args) -> Result<()> {
             if created {
                 tracing::info!(code = "keys_generated", "clés du runtime générées et scellées");
             }
+            // Un seul superviseur par répertoire d'état ; `privacy forget-user` attend qu'il s'arrête.
+            let _state_lock = crate::state_lock::try_acquire(&config.state_dir)?.ok_or_else(|| {
+                Error::Config("un superviseur tourne déjà sur ce répertoire d'état (state.lock)".into())
+            })?;
             // Les clés LLM sont dans le mandataire du lanceur (D1), jamais dans `init`.
             let running = crate::app::start(config, keys, Arc::new(launcher), Default::default()).await?;
             tokio::select! {
@@ -306,5 +358,17 @@ mod tests {
         assert!(p(&["pair", "--insecure-no-sandbox"]).is_err());
         assert_eq!(p(&["sandbox-check"]).unwrap().command, Command::SandboxCheck);
         assert_eq!(p(&["dashboard-password"]).unwrap().command, Command::DashboardPassword);
+        assert_eq!(
+            p(&["privacy", "forget-user", "u1"]).unwrap().command,
+            Command::ForgetUser { user_id: "u1".into(), dry_run: false }
+        );
+        assert_eq!(
+            p(&["privacy", "forget-user", "u1", "--dry-run"]).unwrap().command,
+            Command::ForgetUser { user_id: "u1".into(), dry_run: true }
+        );
+        assert!(p(&["privacy", "forget-user"]).is_err());
+        assert!(p(&["privacy", "autre", "u1"]).is_err());
+        assert!(p(&["privacy", "forget-user", "../x"]).is_err());
+        assert!(p(&["pair", "--dry-run"]).is_err());
     }
 }

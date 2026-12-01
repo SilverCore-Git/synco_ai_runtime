@@ -1,5 +1,5 @@
 {
-  "description": "Assemblage du prompt système (15 §5.2) : liste, ordre et conditions des blocs, figés par L17-spec. Implémentation de référence en Python (script jetable hors dépôt). L17-prompt écrit le texte des blocs dans synco_api/src/ai/prompt/blocks.ts, régénère prompt-blocks.json et REMPLIT expectSha256 (SHA-256 hex du texte assemblé, blocs joints par \"\\n\\n\") pour chaque cas ok, sans changer input, expect ni expectBlocks (un changement exige d'amender 15 §5.2). Rejoué par l'API (générateur), l'app (clientAgentPrompt) et le runtime (worker, parent et enfant).",
+  "description": "Assemblage du prompt système (15 §5.2) : liste, ordre et conditions des blocs, figés par L17-spec (bloc org_config ajouté par PC147, 15 §13). Implémentation de référence en Python (script jetable hors dépôt). L17-prompt écrit le texte des blocs dans synco_api/src/ai/prompt/blocks.ts, régénère prompt-blocks.json et REMPLIT expectSha256 (SHA-256 hex du texte assemblé, blocs joints par \"\\n\\n\") pour chaque cas ok, sans changer input, expect ni expectBlocks (un changement exige d'amender 15 §5.2). Rejoué par l'API (générateur), l'app (clientAgentPrompt) et le runtime (worker, parent et enfant).",
   "blockOrder": [
     "identity",
     "tools_native",
@@ -13,6 +13,7 @@
     "autonomous_mode",
     "background",
     "subagents",
+    "org_config",
     "references",
     "resources",
     "dm_excerpt",
@@ -64,6 +65,7 @@
         "steps",
         "plan_mode",
         "background",
+        "org_config",
         "references"
       ],
       "expectSha256": null
@@ -95,6 +97,7 @@
         "autonomous_mode",
         "background",
         "subagents",
+        "org_config",
         "references"
       ],
       "expectSha256": null
@@ -126,6 +129,7 @@
         "plan_mode",
         "background",
         "subagents",
+        "org_config",
         "references",
         "resources",
         "dm_excerpt",
@@ -159,6 +163,7 @@
         "steps",
         "plan_mode",
         "background",
+        "org_config",
         "references",
         "resources"
       ],
@@ -187,6 +192,7 @@
         "confidentiality",
         "ask_question",
         "steps",
+        "org_config",
         "references",
         "memory",
         "effort_low"
@@ -216,6 +222,7 @@
         "confidentiality",
         "ask_question",
         "steps",
+        "org_config",
         "references",
         "resources",
         "dm_excerpt"
@@ -246,6 +253,7 @@
         "ask_question",
         "find_tools",
         "steps",
+        "org_config",
         "references"
       ],
       "expectSha256": null
@@ -273,6 +281,7 @@
         "confidentiality",
         "ask_question",
         "steps",
+        "org_config",
         "references",
         "effort_low"
       ],
@@ -301,6 +310,7 @@
         "confidentiality",
         "ask_question",
         "steps",
+        "org_config",
         "references",
         "resources",
         "memory"

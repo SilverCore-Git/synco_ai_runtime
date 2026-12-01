@@ -1773,3 +1773,17 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   réel (Rust, app) : à faire par L17-mem-app / L17-mem-rt.
 - **Écart** : `schema.prisma`, `catalog.ts` et trois fichiers de cycle de vie partagés en vague 2 entre
   L17-model+byok et L17-mem-api, en ajouts disjoints (15 §10).
+
+### L17-spec (suite) — Q1 à Q7 tranchées, configuration par la conversation (PC140 à PC150), 2026-12-01
+
+- **PC140** : une sous-tâche peut partir vers tout fournisseur ou modèle autorisé par l'admin **si l'utilisateur
+  l'autorise** (`spawn_subagent.model`, carte `request_model_access` en `awaiting_user`, « une fois » ou « pour
+  cette conversation », refus = repli) ; autorisations `AiModelGrant` écrites par l'appareil, lues et consommées
+  par le superviseur ; socket de mandataire lié au fournisseur autorisé (15 §6.6, 04, 06, 07 §14, 08, 10).
+- **PC141-PC144** marquées tranchées ; **PC145** clés personnelles effacées tout de suite au blocage ou au
+  retrait ; **PC146** `subagents`, `agent_memory`, `personal_ai_providers` fermées par défaut (07, 09, 12).
+- **PC147-PC150** : 15 §13 (lecture `read_org_settings`, 10 `kind` de réglage exécutés par l'appareil, permission
+  au dépôt, validation toujours, hausses de pouvoir en rouge, carte de saisie sécurisée des clés, détection de clé
+  collée) ; 12 §4.2 bis ; EX-5 et EX-4 (politiques) levées ; bloc `org_config` (`prompt-cases.json`, 22 blocs) ;
+  sous-lot L17-conf en vague 3 (fichiers partagés : deux composeurs, ajouts disjoints).
+- Question restante : Q8 (« toujours autoriser » un autre fournisseur ; recommandé : non en v1).

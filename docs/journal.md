@@ -1743,3 +1743,5 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   sont pas effacés (signalés). Une ligne d'historique illisible qui cite l'identifiant est retirée par prudence.
 - **Tests** : effacement complet, autres utilisateurs intacts, dry-run sans effet, idempotence, superviseur en marche, fichier
   scellé altéré, identifiant invalide, clés manquantes, analyse des arguments, verrou.
+
+- **R8b** (2026-12-01) : `forget-user` efface aussi, en entier, les `*.rejected` qui citent la personne (nombre et noms dans la sortie ; `--dry-run` les compte seulement). Les autres `*.rejected` sont gardés.

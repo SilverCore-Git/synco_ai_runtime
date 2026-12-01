@@ -19,7 +19,7 @@ fichier, aucune clé de salon, aucune clé privée d'utilisateur n'y figure : se
 | `member-rsa-pins.json` | empreintes (SHA-256) de la clé RSA publique de la personne, par org : épingles actives, **archivées** (inactives depuis 180 j), clé refusée en attente | indéfinie ; plafond par org | oui, actives et archivées, toutes orgs |
 | `created_threads.json` (scellé HMAC) | salon créé → (`userId`, délégation) | jusqu'au désappairage ; plafond 10 000 | oui |
 | `envelope_repairs.json` (scellé HMAC) | réparation en attente : salon, `userId`, délégation | 30 j au plus ; vidé au désappairage | oui |
-| `*.rejected` | copie d'un fichier scellé refusé (altéré, autre org) | jusqu'à suppression à la main | **non**, signalé : à examiner puis supprimer |
+| `*.rejected` | copie d'un fichier scellé refusé (altéré, autre org) | jusqu'à suppression à la main | oui, fichier entier s'il cite la personne (altéré, non réécrivable) ; les autres sont gardés |
 
 **En mémoire seulement** (jamais sur disque, perdu à l'arrêt) : délégations et clés de salon ouvertes, tickets, alertes du
 dashboard. À la révocation d'une délégation, le runtime efface déjà les clés de sa mémoire.
@@ -57,6 +57,6 @@ elle efface des épingles. À faire seulement quand la personne a quitté l'org 
 
 ### Ce que la commande ne fait pas
 
-- Elle n'efface pas les sauvegardes, les journaux système ni les fichiers `*.rejected` (listés si présents).
+- Elle n'efface pas les sauvegardes ni les journaux système.
 - Elle ne supprime pas le compte côté Synco : c'est le rôle de l'API (suppression de compte).
 - Elle ne touche pas aux conversations : leur contenu est chez Synco (chiffré de bout en bout), pas dans le runtime.

@@ -63,7 +63,7 @@ pub struct Report {
     pub repairs: usize,
     /// Fichiers scellés altérés, laissés tels quels.
     pub tampered: Vec<&'static str>,
-    /// Fichiers `*.rejected` mis de côté par le runtime, à examiner à la main.
+    /// Fichiers `*.rejected` (mis de côté, altérés) qui citent la personne : effacés en entier.
     pub rejected_files: Vec<String>,
 }
 
@@ -80,6 +80,7 @@ impl Report {
             self.rsa_pins_archived,
             self.created_threads,
             self.repairs,
+            self.rejected_files.len(),
         ]
         .iter()
         .fold(0usize, |a, b| a.saturating_add(*b))
@@ -108,9 +109,7 @@ impl Report {
             v.push(format!("  ATTENTION : {f} est altéré (MAC invalide) : laissé tel quel."));
         }
         for f in &self.rejected_files {
-            v.push(format!(
-                "  ATTENTION : {f} (fichier refusé mis de côté) peut citer cette personne : à examiner puis supprimer à la main."
-            ));
+            v.push(format!("  {f} (fichier refusé, altéré, citant cette personne) : fichier entier {verb}."));
         }
         if self.sign_pins.saturating_add(self.rsa_pins_active).saturating_add(self.rsa_pins_archived) > 0 {
             v.push("  Conséquence : sans épingle, la vérification TOFU repart de zéro pour cette personne. La clé servie par l'API sera de nouveau épinglée au prochain contact, sans comparaison avec l'ancienne : un changement de clé survenu entre-temps ne sera pas détecté.".into());
@@ -200,13 +199,20 @@ pub fn forget_user(state_dir: &Path, keys: Option<&RuntimeKeys>, user_id: &str, 
         }
     }
 
+    // Fichiers mis de côté (altérés, non réécriture propre possible) : effacés en entier s'ils citent la personne.
     if let Ok(rd) = std::fs::read_dir(state_dir) {
         let mut names: Vec<String> = rd
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
             .filter(|n| n.ends_with(".rejected"))
+            .filter(|n| std::fs::read(state_dir.join(n)).is_ok_and(|b| contains(&b, user_id.as_bytes())))
             .collect();
         names.sort();
+        if !dry_run {
+            for n in &names {
+                std::fs::remove_file(state_dir.join(n)).map_err(|e| Error::Io(format!("{n} : {}", e.kind())))?;
+            }
+        }
         r.rejected_files = names;
     }
     Ok(r)
@@ -446,5 +452,24 @@ mod tests {
         let dir = setup(&keys);
         assert!(needs_keys(dir.path()));
         assert!(forget_user(dir.path(), None, "u1", false).is_err());
+    }
+
+    #[test]
+    fn rejected_citant_la_personne_efface_les_autres_gardes() {
+        let keys = crate::keys::generate().unwrap();
+        let dir = setup(&keys);
+        let mine = dir.path().join("created_threads.rejected");
+        let other = dir.path().join("envelope_repairs.rejected");
+        std::fs::write(&mine, r#"{"t1":{"userId":"u1"}}"#).unwrap();
+        std::fs::write(&other, r#"{"t2":{"userId":"u2"}}"#).unwrap();
+        let before = snapshot(dir.path());
+        let r = forget_user(dir.path(), Some(&keys), "u1", true).unwrap();
+        assert_eq!(r.rejected_files, vec!["created_threads.rejected".to_owned()]);
+        assert_eq!(snapshot(dir.path()), before, "dry-run : rien d'effacé");
+        let r = forget_user(dir.path(), Some(&keys), "u1", false).unwrap();
+        assert_eq!(r.rejected_files.len(), 1);
+        assert!(!mine.exists() && other.exists());
+        assert!(r.lines("u1").join("\n").contains("created_threads.rejected"));
+        assert!(forget_user(dir.path(), Some(&keys), "u1", false).unwrap().rejected_files.is_empty());
     }
 }

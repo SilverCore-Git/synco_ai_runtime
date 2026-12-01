@@ -225,6 +225,40 @@ de `PUT …/transcript` et `POST …/status` (04 §4.2, 07 §5), dans la transac
 porte. Un worker qui a perdu le bail ne peut pas écrire son propre `lease_lost` : le worker suivant le
 constate et l'écrit.
 
+### 5.1 Sous-agents (ajouté par L17-spec, 2026-12-01 ; 15 §2)
+
+Un enfant **n'a pas d'état de conversation** : il vit dans le tour du parent, qui reste `running`. Ses
+états ne sont connus que du superviseur et du parent (trame `subagent`, 05 §5.3), jamais de l'API.
+
+| État de l'enfant | Entrée | Sortie |
+|---|---|---|
+| `queued` | `child_spawn` accepté, plafond de simultanés (3) ou réserve de places atteints | `running` quand une place se libère |
+| `running` | worker enfant lancé (`started`) | une des fins ci-dessous |
+| `done` | `child_output final` | résultat au parent (15 §2.6) |
+| `failed` | plantage, OOM, erreur du fournisseur après repli (15 §6.9) | idem, avec la liste des outils `auto` déjà exécutés |
+| `cancelled` | « Arrêter » (PC70), `child_cancel`, fin du parent | idem |
+| `budget_exceeded` | tokens de l'enfant (100 000) ou budget du parent épuisé | idem |
+| `timeout` | 10 min | idem |
+
+Règles :
+
+1. **Écriture anticipée** : `spawn_subagent` est marqué `mayMutate` ; le parent l'enregistre `executing`
+   avant `child_spawn`, puis `done` / `error` avec le résultat.
+2. **Reprise (§5)** : un `spawn_subagent` resté `executing` est traité comme un outil **mutant** (point 2) :
+   `unknown_outcome`, évènement `tool_unknown_outcome` (`code` = `spawn_subagent`), **jamais relancé**.
+   L'exception de relance envisagée par L16 tombe (PC131, PC132). Le point 3 (non mutant relancé) ne
+   s'applique pas à `spawn_subagent`.
+3. **Attentes** : le parent ne passe en `awaiting_*` (et ne quitte) qu'une fois **tous** ses enfants
+   finis ; un `propose_actions` du parent attend donc la fin des enfants du tour. Les enfants ne
+   provoquent jamais eux-mêmes un `awaiting_*`.
+4. **Fin du parent** : annulation, perte du bail, plantage, `shutdown` → le superviseur tue les enfants
+   (`cgroup.kill`) ; aucun enfant ne survit à son parent.
+5. **Plafonds du parent** : les tokens des enfants comptent dans `maxTokensPerTurn` et
+   `maxTokensPerConversation` ; leur dépassement donne au parent `step_limit` / `budget_exceeded` comme
+   aujourd'hui (§6).
+6. Le garde-fou `worker_crash_loop` (§5.5) compte les plantages du **parent** seulement ; un enfant qui
+   plante est un `failed` d'outil (`tool_failed`), sans effet sur l'état de la conversation.
+
 ## 6. Codes d'erreur (`lastErrorCode`, évènement `error`)
 
 | Code | État atteint | Sens |

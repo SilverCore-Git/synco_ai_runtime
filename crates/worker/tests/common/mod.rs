@@ -131,6 +131,9 @@ pub struct ApiState {
     pub relay_fail: Option<(String, String)>,
     /// Réponse d'erreur imposée à `tools/:name/execute` (statut, corps), après enregistrement.
     pub tool_error: Option<(u16, Value)>,
+    /// Réponse d'erreur imposée aux écritures ciblées (`POST …/messages`, `PATCH`, `POST …/members`) :
+    /// `409 key_rotation_required`, `409 key_rotated` (14 §4.2). La requête est enregistrée avant.
+    pub write_error: Option<(u16, String)>,
     /// Plans d'action (12) : l'API simulée tient le graphe, les états, les sorties et les verrous.
     pub plans: BTreeMap<String, FakePlan>,
     /// Corps de `POST …/plans` reçus.
@@ -795,6 +798,9 @@ impl FakeApi {
                 return err(409, "lease_conflict");
             }
             st.message_posts.push(b.clone());
+            if let Some((status, code)) = st.write_error.clone() {
+                return err(status, &code);
+            }
             let pid = b["plan"]["planId"].as_str().unwrap_or_default().to_owned();
             let n = b["plan"]["n"].as_u64().unwrap_or(0);
             let Some(p) = st.plans.get_mut(&pid) else { return err(403, "action_not_accepted") };

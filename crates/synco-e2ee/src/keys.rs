@@ -5,7 +5,9 @@
 use crate::ec::{EcPublicKey, EcSigningKey};
 use crate::encoding::{b64, check_id, check_uint, from_b64};
 use crate::error::{Error, Result};
-use crate::primitives::sha256;
+use crate::primitives::{self, sha256};
+use crate::rng::RandomSource;
+use crate::secret::SymmetricKey;
 use crate::secret::subtle_ct::ct_eq;
 
 /// Préfixe du `creatorId` d'une clé créée par le runtime.
@@ -27,6 +29,14 @@ pub fn space_context(workspace_id: &str) -> String {
 #[must_use]
 pub fn conversation_context(session_id: &str) -> String {
     format!("aiconv:{session_id}")
+}
+
+/// Contexte v2 `aiconv:<orgId>:<sessionId>` de la `CK` liée à l'org (14 §8.2). Les deux
+/// identifiants sont contrôlés (00 §3.2 : pas de `:`, donc aucune ambiguïté).
+pub fn conversation_context_v2(org_id: &str, session_id: &str) -> Result<String> {
+    check_id(org_id)?;
+    check_id(session_id)?;
+    Ok(format!("aiconv:{org_id}:{session_id}"))
 }
 
 /// `keyCommitment` : `b64(SHA-256(utf8("synco-key-commit-v1|" ctx "|" version "|") ‖ clé))`.
@@ -140,4 +150,58 @@ pub fn verify_rt1_envelope(
     check_commitment(raw_key, ctx, version, &envelope.commitment)?;
     let sig = from_b64(&envelope.signature).map_err(|_| Error::KeyBadSignature)?;
     if csk_public.verify(bytes.as_bytes(), &sig) { Ok(()) } else { Err(Error::KeyBadSignature) }
+}
+
+// ---------------------------------------------------------------------------
+// Maillon de chaîne de clés `skc1` (14 §3.2)
+// ---------------------------------------------------------------------------
+
+/// Préfixe d'un maillon de chaîne.
+pub const CHAIN_PREFIX: &str = "skc1.";
+/// Longueur exacte d'un maillon encodé : préfixe (5) + b64u(iv 12 ‖ clair 32 ‖ tag 16) = 80.
+pub const CHAIN_LENGTH: usize = 85;
+/// Longueur du clair d'un maillon : une clé de 32 octets.
+const CHAIN_PLAIN_LENGTH: usize = 32;
+
+/// AAD d'un maillon : `synco-key-chain-v1|ctx|n`. Lie le maillon à son contexte et à sa version.
+fn chain_aad(ctx: &str, version: u64) -> Result<String> {
+    if version < 2 {
+        return Err(Error::ChainInvalid);
+    }
+    check_uint(version).map_err(|_| Error::ChainInvalid)?;
+    let id = ctx.strip_prefix("thread:").or_else(|| ctx.strip_prefix("space:")).ok_or(Error::ChainInvalid)?;
+    check_id(id).map_err(|_| Error::ChainInvalid)?;
+    Ok(format!("synco-key-chain-v1|{ctx}|{version}"))
+}
+
+/// Scelle `K_{n-1}` sous `K_n` : `skc1.` + b64u(iv ‖ AES-256-GCM). `version` = `n` ≥ 2.
+pub fn seal_key_chain_link(
+    key_n: &SymmetricKey,
+    previous_key: &SymmetricKey,
+    ctx: &str,
+    version: u64,
+    rng: &mut impl RandomSource,
+) -> Result<String> {
+    let aad = chain_aad(ctx, version)?;
+    let blob = primitives::seal(key_n.as_bytes(), aad.as_bytes(), previous_key.as_bytes(), rng)?;
+    Ok(format!("{CHAIN_PREFIX}{}", crate::encoding::b64u(&blob)))
+}
+
+/// Ouvre le maillon de la version `n` avec `K_n` et rend `K_{n-1}`. Tout refus est
+/// [`Error::ChainInvalid`] : préfixe, longueur exacte, `b64u` strict, `n ≥ 2`, GCM (clé, contexte,
+/// version), clair de 32 octets exactement.
+pub fn open_key_chain_link(key_n: &SymmetricKey, ctx: &str, version: u64, chain: &str) -> Result<SymmetricKey> {
+    let aad = chain_aad(ctx, version)?;
+    // Longueur exacte (85) contrôlée explicitement (revue L21c) ; le clair de 32 octets l'est aussi après GCM (défense
+    // en profondeur : chacun des deux contrôles refuse seul tout maillon d'une autre longueur).
+    if chain.len() != CHAIN_LENGTH {
+        return Err(Error::ChainInvalid);
+    }
+    let body = chain.strip_prefix(CHAIN_PREFIX).ok_or(Error::ChainInvalid)?;
+    let blob = crate::encoding::from_b64u(body).map_err(|_| Error::ChainInvalid)?;
+    let plain = primitives::open(key_n.as_bytes(), aad.as_bytes(), &blob).ok_or(Error::ChainInvalid)?;
+    if plain.len() != CHAIN_PLAIN_LENGTH {
+        return Err(Error::ChainInvalid);
+    }
+    SymmetricKey::from_slice(&plain).map_err(|_| Error::ChainInvalid)
 }

@@ -1619,17 +1619,21 @@ impl Agent {
         {
             self.close_web();
         }
-        if let Outcome::NeedKey { kind, reference } = &outcome {
+        if let Outcome::NeedKey { kind, reference, min_version } = &outcome {
             self.link
-                .send(WorkerMsg::NeedKey(NeedKeyMsg { kind: (*kind).to_owned(), reference: reference.clone() }))
+                .send(WorkerMsg::NeedKey(NeedKeyMsg {
+                    kind: (*kind).to_owned(),
+                    reference: reference.clone(),
+                    version: None,
+                }))
                 .await?;
-            if self.wait_key(kind, reference).await {
+            if self.wait_key(kind, reference, *min_version).await {
                 outcome = self.run_tool(&spec, &tc.arguments).await;
             }
         }
         match outcome {
             Outcome::LeaseLost => Err(Stop::LeaseLost),
-            Outcome::NeedKey { kind, reference } => {
+            Outcome::NeedKey { kind, reference, min_version } => {
                 // Clé indispensable à une ressource désignée explicitement (03 §11) : `awaiting_key`,
                 // reprise automatique quand la synchro P11 l'apporte (l'appel reste `accepted`).
                 if let Some(t) = self.find_call_mut(&tc.id) {
@@ -1645,7 +1649,7 @@ impl Agent {
                     plan_id: None,
                     guard: None,
                 });
-                self.awaiting_key = Some(format!("{kind}:{reference}"));
+                self.awaiting_key = Some(awaiting_key_value(kind, &reference, min_version));
                 let accepted = ToolCall { status: ToolStatus::Accepted, ..tc };
                 self.em.tool_call(&mid, &accepted, spec.interactive).await?;
                 self.em.error("key_unavailable", None).await?;
@@ -1686,12 +1690,12 @@ impl Agent {
         tools::execute(&ctx, spec, args).await
     }
 
-    async fn wait_key(&self, kind: &str, reference: &str) -> bool {
+    async fn wait_key(&self, kind: &str, reference: &str, min_version: Option<u32>) -> bool {
         let deadline = after(Instant::now(), self.opts.need_key_wait);
         loop {
             let present = self.link.with_keys(|k| match kind {
-                "space" => k.space(reference).is_some(),
-                _ => k.thread(reference).is_some(),
+                "space" => k.space(reference).is_some_and(|(v, _)| v >= min_version.unwrap_or(0)),
+                _ => k.thread_latest(reference).is_some_and(|(v, _)| v >= min_version.unwrap_or(0)),
             });
             if present {
                 return true;
@@ -1701,6 +1705,16 @@ impl Agent {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+    }
+}
+
+/// Valeur de `awaitingKey` : `<kind>:<ref>`, plus `@<minVersion>` quand la clé détenue est plus ancienne
+/// que celle de la ressource (14 §7) ; l'API réveille la conversation quand une entrée de version ≥
+/// `minVersion` arrive dans la délégation.
+fn awaiting_key_value(kind: &str, reference: &str, min_version: Option<u32>) -> String {
+    match min_version {
+        Some(v) => format!("{kind}:{reference}@{v}"),
+        None => format!("{kind}:{reference}"),
     }
 }
 

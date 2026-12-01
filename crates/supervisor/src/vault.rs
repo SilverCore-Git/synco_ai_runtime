@@ -19,6 +19,12 @@ use synco_e2ee::delegation::{
 use synco_e2ee::ec::EcPublicKey;
 use zeroize::Zeroizing;
 
+/// Nombre de maillons remontés au plus pour une demande (une page de l'API, 14 §5.1).
+pub const MAX_CHAIN_STEPS: u64 = 100;
+
+/// Pages de maillons lues au plus pour une demande de version ancienne.
+pub const CHAIN_PAGES: usize = 5;
+
 /// Identité d'une clé de l'org dans une délégation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct KeyId {
@@ -326,6 +332,61 @@ impl Vault {
             .collect()
     }
 
+    /// Version la plus récente de la clé `(kind, ref)` détenue par la délégation du propriétaire.
+    #[must_use]
+    pub fn highest_version(&self, owner_id: &str, kind: KeyKind, reference: &str, now: u64) -> Option<u64> {
+        let d = self.by_user.get(owner_id).filter(|d| d.ctx.exp > now)?;
+        d.keys.keys().filter(|id| id.kind == kind && id.reference == reference).map(|id| id.version).max()
+    }
+
+    /// Versions anciennes de `(kind, ref)` dérivées par la chaîne `skc1` (14 §3.3, §7), de la plus
+    /// récente à `target`. Le point de départ est la clé **la plus récente de la délégation du
+    /// propriétaire** : une clé d'une autre délégation ne sert jamais (cloisonnement, 03 §9). `links` :
+    /// maillons servis `(version, chain)`. Vide au moindre échec : maillon manquant ou invalide, ou clé
+    /// dérivée qui contredit une version déjà détenue (chaîne contraire à la délégation).
+    #[must_use]
+    pub fn derive_chain(
+        &self,
+        owner_id: &str,
+        kind: KeyKind,
+        reference: &str,
+        links: &[(u64, String)],
+        target: u64,
+        now: u64,
+    ) -> Vec<KeyEntry> {
+        let Some(d) = self.by_user.get(owner_id).filter(|d| d.ctx.exp > now) else { return vec![] };
+        let ctx = match kind {
+            KeyKind::Thread => synco_e2ee::keys::thread_context(reference),
+            KeyKind::Space => synco_e2ee::keys::space_context(reference),
+            _ => return vec![],
+        };
+        let Some(top) = self.highest_version(owner_id, kind, reference, now) else { return vec![] };
+        let Some(mut current) = d.keys.get(&KeyId { kind, reference: reference.to_owned(), version: top }).cloned()
+        else {
+            return vec![];
+        };
+        if target < 1 || target >= top || top.saturating_sub(target) > MAX_CHAIN_STEPS {
+            return vec![];
+        }
+        let mut out = Vec::new();
+        let mut version = top;
+        while version > target {
+            let Some((_, chain)) = links.iter().find(|(v, _)| *v == version) else { return vec![] };
+            let Ok(previous) = synco_e2ee::keys::open_key_chain_link(&current, &ctx, version, chain) else {
+                return vec![];
+            };
+            version = version.saturating_sub(1);
+            let id = KeyId { kind, reference: reference.to_owned(), version };
+            if d.keys.get(&id).is_some_and(|held| held != &previous) {
+                return vec![];
+            }
+            let Some(entry) = to_entry(&id, &previous) else { return vec![] };
+            out.push(entry);
+            current = previous;
+        }
+        out
+    }
+
     /// La délégation du propriétaire contient-elle la `conv` de cette conversation ?
     #[must_use]
     pub fn has_conversation_key(&self, owner_id: &str, session_id: &str, now: u64) -> bool {
@@ -428,6 +489,78 @@ mod tests {
         assert!(vault.keys_for_conversation("a", "convA", 1_000 + 86_400).is_none());
         assert!(!vault.has_conversation_key("a", "convA", 1_000 + 86_400));
         assert!(vault.org_keys("a", &vault.get("a").unwrap().key_ids(), 1_000 + 86_400).is_empty());
+    }
+
+    struct Fixed(u8);
+    impl synco_e2ee::RandomSource for Fixed {
+        fn fill(&mut self, dest: &mut [u8]) -> synco_e2ee::Result<()> {
+            dest.fill(self.0);
+            Ok(())
+        }
+    }
+
+    /// Délégation de `user` portant `t1` en version 3 (clé `top`).
+    fn with_thread_v3(f: &Fixture, user: &str, top: [u8; 32]) -> OpenDelegation {
+        let key = EcSigningKey::generate(&mut OsRandom).unwrap();
+        let c = ctx(user, &format!("d{user}"), 1_000, 1_000 + 86_400);
+        let (wrap, sig, _) = delegate(f, &key, &c, &[]);
+        let mut d = OpenDelegation::accept(&me(f), 1_100, c, &key.public_key().unwrap(), &wrap, &sig).unwrap();
+        d.keys
+            .insert(KeyId { kind: KeyKind::Thread, reference: "t1".into(), version: 3 }, SymmetricKey::from_bytes(top));
+        d
+    }
+
+    fn link(top: [u8; 32], below: [u8; 32], version: u64, thread: &str) -> (u64, String) {
+        let chain = synco_e2ee::keys::seal_key_chain_link(
+            &SymmetricKey::from_bytes(top),
+            &SymmetricKey::from_bytes(below),
+            &format!("thread:{thread}"),
+            version,
+            &mut Fixed(9),
+        )
+        .unwrap();
+        (version, chain)
+    }
+
+    #[test]
+    fn chaine_derivee_de_la_seule_delegation_du_proprietaire() {
+        let f = fixture();
+        let (k1, k2, k3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let mut vault = Vault::default();
+        vault.install(with_thread_v3(&f, "a", k3));
+        // Autre utilisateur, même salon, AUTRE clé v3 : sa délégation ne sert jamais à A, ni A à lui.
+        vault.install(with_thread_v3(&f, "b", [7; 32]));
+        let links = vec![link(k3, k2, 3, "t1"), link(k2, k1, 2, "t1")];
+        let derived = vault.derive_chain("a", KeyKind::Thread, "t1", &links, 1, 1_100);
+        let got: Vec<(u32, [u8; 32])> =
+            derived.iter().map(|e| (e.version, e.key.as_slice().try_into().unwrap())).collect();
+        assert_eq!(got, vec![(2, k2), (1, k1)]);
+        // Les maillons de A ne s'ouvrent pas depuis la clé de B : rien n'est dérivé.
+        assert!(vault.derive_chain("b", KeyKind::Thread, "t1", &links, 1, 1_100).is_empty());
+        // Propriétaire inconnu, délégation expirée, version déjà courante ou hors chaîne : rien.
+        assert!(vault.derive_chain("inconnu", KeyKind::Thread, "t1", &links, 1, 1_100).is_empty());
+        assert!(vault.derive_chain("a", KeyKind::Thread, "t1", &links, 1, 1_000 + 86_400).is_empty());
+        assert!(vault.derive_chain("a", KeyKind::Thread, "t1", &links, 3, 1_100).is_empty());
+        assert!(vault.derive_chain("a", KeyKind::Thread, "t1", &links, 0, 1_100).is_empty());
+        // Un maillon manquant ou d'un autre salon interrompt tout.
+        assert!(vault.derive_chain("a", KeyKind::Thread, "t1", &links[..1], 1, 1_100).is_empty());
+        let foreign = vec![link(k3, k2, 3, "t9"), link(k2, k1, 2, "t1")];
+        assert!(vault.derive_chain("a", KeyKind::Thread, "t1", &foreign, 1, 1_100).is_empty());
+        assert_eq!(vault.highest_version("a", KeyKind::Thread, "t1", 1_100), Some(3));
+    }
+
+    #[test]
+    fn chaine_qui_contredit_une_version_detenue_est_refusee() {
+        let f = fixture();
+        let mut d = with_thread_v3(&f, "a", [3; 32]);
+        d.keys.insert(
+            KeyId { kind: KeyKind::Thread, reference: "t1".into(), version: 2 },
+            SymmetricKey::from_bytes([0xee; 32]),
+        );
+        let mut vault = Vault::default();
+        vault.install(d);
+        let links = vec![link([3; 32], [2; 32], 3, "t1"), link([2; 32], [1; 32], 2, "t1")];
+        assert!(vault.derive_chain("a", KeyKind::Thread, "t1", &links, 1, 1_100).is_empty());
     }
 
     #[test]

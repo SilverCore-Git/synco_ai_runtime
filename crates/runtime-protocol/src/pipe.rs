@@ -922,6 +922,10 @@ pub struct NeedKeyMsg {
     /// Référence.
     #[serde(rename = "ref")]
     pub reference: String,
+    /// Version précise demandée (14 §7) : le superviseur la dérive par la chaîne `skc1` à partir de la
+    /// clé la plus récente de la délégation du propriétaire. Absente : la clé courante.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
 }
 
 /// `signed_request`.

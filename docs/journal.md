@@ -1699,3 +1699,32 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   accepté par `synco_cdn`) ; `[cdn] base_url` d'un déploiement réel ; carte « Accès à un salon privé » côté app
   (`add_thread_members` n'a pas encore de `threadsSummaries.ts`).
 
+
+## L21c — rotation des clés de salon et d'espace, `CK` liée à l'org (code, 2026-11-30)
+
+- **Crate `synco-e2ee`** : `keys.rs` — `seal_key_chain_link` / `open_key_chain_link` (maillon `skc1`, AAD `synco-key-chain-v1|ctx|n`,
+  `chain_invalid` pour tout refus), `conversation_context_v2` ; `Error::ChainInvalid`. Vecteurs `key-rotation.json`
+  (`chainCases`, `walk`, `rotationEnvelope`, `envelopeCases`, `conversationKey`) rejoués par `tests/key_rotation.rs`, sans
+  modifier le fichier. Les signatures ECDSA du TS ne sont pas déterministes : la crate vérifie celles des vecteurs et les siennes.
+- **Superviseur** : `need_key` porte une `version` facultative (`runtime-protocol`) ; `Vault::derive_chain` remonte la chaîne depuis
+  la clé la PLUS RÉCENTE de la délégation du propriétaire (jamais celle d'un autre), refuse une clé dérivée qui contredit une
+  version détenue, au plus 100 maillons ; `spawn_chain_derivation` lit `GET …/e2ee/key-chain/:kind/:ref` (5 pages au plus).
+- **Worker** : lecture par `keyVersion` (null = 1), version plus récente que la délégation → `NeedKey` avec version minimale
+  (`awaitingKey = "<kind>:<ref>@<n>"`), version plus ancienne manquante → `need_key { version }` puis message illisible après 5 s ;
+  écritures sous la plus haute version détenue (`keyVersion`), `key_rotation_required` / `key_rotated` rendus en `key_unavailable`
+  sans renouveler (D2 = A).
+- **Écarts** : `awaitingKey` reste une chaîne (suffixe `@<minVersion>`), pas l'objet de 04 §4.2 ; la recherche (`search_messages`) lit
+  toujours la dernière version de la clé d'un salon (index chiffrés sous la clé courante).
+- **Vérifié** : `cargo fmt --all --check`, `clippy --workspace --all-targets -D warnings`, `cargo test --workspace`, bac à sable hôte
+  (13/13 et `aller_retour_avec_bac_a_sable`), test croisé `read-from-worker.ts` : OK. Mutations : AAD sans version, contrôle de longueur du clair
+  (crate), dérivation depuis une autre délégation (superviseur), version retirée écrite (worker) : chacune fait échouer un test.
+
+### L21c — corrections après revue crypto, 2026-12-01
+
+- **Crate** : `open_key_chain_link` contrôle explicitement la longueur 85 avant décodage (le contrôle du clair de 32 octets
+  reste, défense en profondeur). Conséquence pour 14 §12.5 : retirer UN seul des deux contrôles ne fait plus échouer
+  `chainCases` « clair de 31 octets » (chacun refuse seul) ; la mutation est désormais « les deux contrôles retirés ».
+- **API / app** (dépôts frères) : verrou de ligne retrait / commit / écriture (PC118), destinataires = détenteurs ∩ accès
+  actuel (PC119), LiveKit sous la version servie et sortie du retiré, avertissement « ancienne clé » (PC120).
+- **Vérifié** : `cargo fmt --all --check`, `clippy --workspace --all-targets -D warnings`, `cargo test --workspace`, bac à
+  sable hôte (`aller_retour_avec_bac_a_sable`), test croisé `read-from-worker.ts` avec l'app du lot : OK.

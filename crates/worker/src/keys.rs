@@ -83,6 +83,18 @@ impl KeyStore {
         latest(&self.threads, thread_id).map(|(_, k)| k)
     }
 
+    /// Dernière version de la clé d'un salon, avec son numéro.
+    #[must_use]
+    pub fn thread_latest(&self, thread_id: &str) -> Option<(u32, SymmetricKey)> {
+        latest(&self.threads, thread_id)
+    }
+
+    /// Toutes les versions détenues de la clé d'un salon (14 §7 : lecture de l'historique par version).
+    #[must_use]
+    pub fn thread_versions(&self, thread_id: &str) -> BTreeMap<u32, SymmetricKey> {
+        self.threads.get(thread_id).cloned().unwrap_or_default()
+    }
+
     /// Dernière version de la clé d'un espace.
     #[must_use]
     pub fn space(&self, space_id: &str) -> Option<(u32, SymmetricKey)> {

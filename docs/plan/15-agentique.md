@@ -232,7 +232,7 @@ Règles appliquées par le superviseur (et testées, §8) :
 | Résultat | **16 Kio** de texte, tronqué avec mention ; `proposals` ≤ 20 actions et ≤ 64 Kio | superviseur |
 | RAM / CPU / process par enfant | **256 Mio** `memory.max`, 1 CPU, **32** `pids.max` | cgroup (10 §5) |
 | Workers enfants par runtime | partagent le plafond global (8 par défaut, 09 §2) avec une **réserve** : au plus la moitié des places pour des enfants | superviseur |
-| Politique d'org | `maxSubagentsPerTurn` (0 = désactivé), défaut 8 ; politique `subagents` (12 §11.1, activée par L17, défaut `all`) | `llm-policy`, API |
+| Politique d'org | `maxSubagentsPerTurn` (0 = désactivé), défaut 8 ; politique `subagents` (12 §11.1, activée par L17, **défaut `none`**, PC146) | `llm-policy`, API |
 
 Aucune de ces bornes ne dépend de la taille de l'org. À 1 000 membres et plus, la contrainte est la
 capacité du runtime : la file des enfants est **équitable par utilisateur** (tourniquet), et le
@@ -412,7 +412,7 @@ conversations Synco AI » (quoi, pourquoi, jusqu'à quand : « tant que la conve
 effacer : supprimer la conversation), et note dans `ai.sessions` du catalogue (`catalog.ts`) : « peut
 contenir des extraits de MP copiés par l'utilisateur, mots d'une autre personne ». Consentement : celui
 de l'utilisateur qui joint (avertissement journalisé côté appareil seulement par la version acceptée ;
-aucune ligne serveur). L'autre personne n'est pas prévenue en v1 (question Q3, §11).
+aucune ligne serveur). L'autre personne n'est pas prévenue en v1 (PC142), ce que la page « Mes données » décrit.
 
 ---
 
@@ -833,7 +833,7 @@ conversation.
     de toute délégation de clé de MP.
 11. **Fournisseurs personnels et D1** : un fournisseur personnel ne sert pas en arrière-plan, parce que
     `Organization.aiProviderKeys` n'est jamais lu pour le mode runtime et qu'aucune clé ne passe de
-    l'API au runtime (D1 = A). L'étendre au runtime rouvrirait D1 (question Q4).
+    l'API au runtime (D1 = A). L'étendre au runtime rouvrirait D1 (tranché : non en v1, PC143).
 
 ---
 
@@ -862,12 +862,13 @@ toujours laissé à l'utilisateur (PC108). Le skill design-taste-frontend sert p
 
 | Vague | Fichier | Bloc de L17-model+byok | Bloc de L17-mem-api |
 |---|---|---|---|
-| 2 | `synco_api/prisma/schema.prisma` | `model AiPersonalProvider` **en fin de fichier** | `model AiMemoryKey`, `model AiMemoryEntry` **juste après `model AiChatArtifact`** |
+| 2 | `synco_api/prisma/schema.prisma` | `model AiPersonalProvider`, `model AiModelGrant` **en fin de fichier** (+ ligne `modelGrants` dans `AiChatSession`) | `model AiMemoryKey`, `model AiMemoryEntry` **juste après `model AiChatArtifact`** |
 | 2 | `synco_api/src/privacy/catalog.ts` | entrée `ai.personalProviders` (**`ref: 78`**) juste après `org.aiKeys` | entrées `ai.memory` (**`ref: 76`**), `ai.memoryKeys` (**`ref: 77`**) juste après `ai.delegations` |
-| 2 | `synco_api/src/services/membershipRevocation.ts`, `src/privacy/accountDeletion.ts` (ou `accountDeletionScope.ts`, selon l'endroit où les suppressions IA vivent), `src/privacy/purgeTasks.ts` | **un seul appel** à `deletePersonalProvidersOf(orgId, userId)` / tâche `ai.personalProviders` (retirés + 30 j), placé **avant** les appels IA existants | **un seul appel** à `deleteMemoryOf(orgId, userId)` / tâche `ai.memory` (1 an), placé **après** les appels IA existants |
+| 2 | `synco_api/src/services/membershipRevocation.ts`, `src/privacy/accountDeletion.ts` (ou `accountDeletionScope.ts`, selon l'endroit où les suppressions IA vivent), `src/privacy/purgeTasks.ts` | **un seul appel** à `deletePersonalProvidersOf(orgId, userId)`, placé **avant** les appels IA existants (pas de tâche de purge : PC145 efface la clé au retrait) | **un seul appel** à `deleteMemoryOf(orgId, userId)` / tâche `ai.memory` (1 an), placé **après** les appels IA existants |
 
-Aucun `@relation` vers `User` ni `Organization` dans ces blocs (même choix que 07 §10) : rien ne touche
-aux modèles existants. L'orchestrateur fusionne `L17-model+byok` puis `L17-mem-api` ; un conflit textuel
+Aucun `@relation` vers `User` ni `Organization` dans ces blocs (même choix que 07 §10). Seule exception,
+à L17-model+byok : la relation `AiModelGrant` ↔ `AiChatSession` (une ligne `modelGrants` dans
+`model AiChatSession`, que L17-mem-api ne touche pas ; 07 §14). L'orchestrateur fusionne `L17-model+byok` puis `L17-mem-api` ; un conflit textuel
 sur ces fichiers (au plus deux lignes adjacentes) se résout à la main, en gardant les deux ajouts. `featurePolicyContract.ts` appartient au seul L17-model+byok
 (il active `subagents`, `agent_memory`, `personal_ai_providers`) ; L17-mem-api appelle
 `isFeatureAllowed(…, 'agent_memory')`, déjà typé (`PolicyFeature` inclut les réservées).
@@ -947,11 +948,11 @@ et par org (borne par personne, indépendante de la taille de l'org).
 | `apiKey` | clé du fournisseur, ≤ 4 096 caractères (`MAX_KEY`) | `/// @encrypted`, **comme `Organization.aiProviderKeys`** ; jamais renvoyée sauf §12.5 (`custom`, au membre) ; `hasApiKey` calculé |
 | `warningVersion` | version de l'avertissement accepté (§12.4) | clair |
 | `blockedAt`, `blockedBy` | blocage par un admin | clair |
-| `withdrawnAt` | autorisation retirée (purge à + 30 j, Q6) | clair |
+| `withdrawnAt` | autorisation retirée ; `apiKey` effacée **tout de suite** (PC145) | clair |
 | `createdAt`, `updatedAt` | dates | clair |
 
 C'est le **même stockage** au sens de PC138 (chiffrement de champ côté serveur, même format d'entrée et
-de clé, mêmes fonctions de normalisation) ; une table plutôt qu'un champ par org : voir Q5. Lecture
+de clé, mêmes fonctions de normalisation) ; une table plutôt qu'un champ par org (PC144). Lecture
 tolérante de `config` (`v` absent = 1, champs inconnus ignorés), écriture du format courant.
 
 ### 12.4 Avertissement à l'ajout
@@ -972,7 +973,7 @@ redemande l'acceptation avant le prochain usage.
 |---|---|---|
 | `server` | `openai`, `mistral`, `gemini` | La requête de l'app porte `provider: "personal:<id>"` ; l'API résout la ligne (§12.2), appelle l'URL **fixe** du fournisseur (jamais une URL du membre : pas de SSRF) avec `apiKey` ; mêmes plafonds que les fournisseurs de l'org. Paliers : ceux de `config` (§6.10). |
 | `client` (local) | `custom`, `gateway` | Le navigateur appelle lui-même `endpointUrl` / `gatewayUrl` (la passerelle avec son ticket, comme aujourd'hui) ; **l'API n'appelle jamais** l'adresse d'un membre. Clé facultative de `custom` : `GET /api/orgs/:orgId/ai/personal-providers/:id/secret` (propriétaire seulement, `Cache-Control: no-store`, refus si bloqué ou retiré), gardée en mémoire seulement. `gateway` : `canonicalGatewayUrl` et `AI_GATEWAY_ALLOWED_ORIGINS` s'appliquent comme à l'org. |
-| `runtime` | aucun | **Pas en v1** (D1 : `aiProviderKeys` n'est jamais lu pour le runtime, aucune clé ne passe de l'API au runtime ; Q4). Une conversation de fond utilise les fournisseurs de l'org configurés dans le runtime ; à la bascule, l'app l'écrit (« En arrière-plan, Synco AI utilise <fournisseur de l'org> »). `llm-policy` ne cite jamais un fournisseur personnel. |
+| `runtime` | aucun | **Pas en v1** (D1 : `aiProviderKeys` n'est jamais lu pour le runtime, aucune clé ne passe de l'API au runtime ; PC143). Une conversation de fond utilise les fournisseurs de l'org configurés dans le runtime ; à la bascule, l'app l'écrit (« En arrière-plan, Synco AI utilise <fournisseur de l'org> »). `llm-policy` ne cite jamais un fournisseur personnel. |
 
 Choix côté app : `AiUserPrefs.provider` accepte `personal:<id>` ; `resolveEffectiveProvider` le garde
 s'il figure dans la liste servie au membre (`GET …/personal-providers`, sans clé), sinon retombe sur le
@@ -991,8 +992,10 @@ Section « Fournisseurs personnels » de `AISettings.vue` (propriétaire ou `ORG
   serveur PC121) et par type — jamais une liste complète (≥ 1 000 membres) ;
 - **Bloquer / Débloquer** une ligne (confirmation dans l'app, jamais `confirm()`) : effet immédiat
   (l'API refuse `403 personal_provider_blocked` ; un tour `server` en cours s'arrête à l'appel suivant
-  au fournisseur) ; le membre voit « Bloqué par un administrateur » et peut supprimer la ligne, pas la
-  débloquer ; notification dans l'app au membre (sans e-mail) ; journal `AiFeaturePolicyEvent`
+  au fournisseur) ; **la clé est effacée tout de suite** (`apiKey = null`, PC145) ; le membre voit une
+  simple information, « Fournisseur interdit par l'administrateur de votre organisation », et peut
+  supprimer la ligne, pas la débloquer ; un déblocage rend la ligne utilisable **après ressaisie de la
+  clé** par le membre ; notification dans l'app au membre (sans e-mail) ; journal `AiFeaturePolicyEvent`
   (`feature: personal_ai_providers`, types nouveaux `provider_blocked`, `provider_unblocked`, `userId`
   = le membre ; purge 1 an, PC48).
 
@@ -1004,7 +1007,8 @@ admin `GET /personal-providers/admin?cursor&memberId&kind`, `POST /personal-prov
 ### 12.7 Côté membre
 
 Réglages IA (PC51) → onglet « Mes fournisseurs » : ajouter (type permis, libellé, modèle, paliers
-facultatifs, adresse, clé), modifier, supprimer ; état (bloqué, retiré) ; le sélecteur de fournisseur
+facultatifs, adresse, clé), modifier, supprimer ; état (bloqué ou retiré : même information « Fournisseur
+interdit par l'administrateur de votre organisation », sans détail) ; le sélecteur de fournisseur
 les montre sous « Mes fournisseurs », séparés de ceux de l'org.
 
 ### 12.8 RGPD et catalogue
@@ -1012,8 +1016,9 @@ les montre sous « Mes fournisseurs », séparés de ceux de l'org.
 - Entrée **`ai.personalProviders`** (`catalog.ts`, thème `ai`, `ref: 78`) : modèle `AiPersonalProvider` ;
   `personal: 'pseudonymous'` ; `protection: ['server_encrypted']` ; base légale `contract` (à valider) ;
   durée « jusqu'à la suppression par le membre » ; effacement anticipé : suppression par le membre,
-  **départ de l'org** (`revokeOrgMembership`), suppression du compte, suppression de l'org, **retrait de
-  l'autorisation** (+ 30 jours, purge bornée quotidienne) ; `export: 'metadata'` (type, libellé, modèle,
+  **départ de l'org** (`revokeOrgMembership`), suppression du compte, suppression de l'org ; **retrait de
+  l'autorisation ou blocage : clé effacée tout de suite** (PC145), le reste de la ligne (sans secret)
+  gardé pour informer le membre jusqu'à ce qu'il la supprime ; `export: 'metadata'` (type, libellé, modèle,
   hôte, dates ; jamais la clé) ; sous-traitants : « fournisseur choisi par le membre, hors liste de
   l'org » (note).
 - `ai.sessions` : note « avec un fournisseur personnel, le fournisseur choisi par le membre reçoit la

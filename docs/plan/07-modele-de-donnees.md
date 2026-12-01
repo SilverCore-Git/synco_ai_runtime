@@ -693,7 +693,7 @@ Routes utilisateur (montées sous `/api/orgs/:orgId/ai/memory`, membre de l'org,
 | `POST /entries/:id/keep` | `expiresAt` = now + 365 j | `404` |
 | `DELETE /entries/:id`, `DELETE /` (« Tout effacer » : lignes **et** clés) | `204` | — |
 
-Politique `agent_memory` (12 §11.1, défaut `all`) contrôlée sur `POST /key` et `PUT /entries/:id`.
+Politique `agent_memory` (12 §11.1, défaut `none`, PC146) contrôlée sur `POST /key` et `PUT /entries/:id`.
 **Aucune écriture par le runtime** : il n'existe aucune route d'écriture côté `/api/runtime/v1`.
 Lecture par le worker parent : `GET /api/runtime/v1/conversations/:sessionId/memory` (S+A, 04 §4.2),
 souvenirs du **propriétaire** de la conversation dans son org, même forme que `GET /entries` ; refusée
@@ -716,7 +716,7 @@ model AiPersonalProvider {
   warningVersion Int
   blockedAt      DateTime?
   blockedBy      String?
-  /// autorisation retirée : inutilisable, effacé à + 30 j (15 Q6)
+  /// autorisation retirée : inutilisable, apiKey effacée tout de suite (PC145)
   withdrawnAt    DateTime?
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
@@ -742,7 +742,7 @@ Au plus 5 lignes par `(orgId, userId)` (`409 personal_provider_limit`). Routes (
 Usage : `POST /ai/chat` (régime `server`) accepte `provider: "personal:<id>"` (types cloud seulement,
 sinon `400 personal_provider_client_only`) ; résolution et refus de 15 §12.2. `AiFeaturePolicyEvent.type`
 gagne `provider_blocked` et `provider_unblocked`. Effacement : départ de l'org, suppression du compte et
-de l'org (explicites, pas de `@relation`), purge des lignes `withdrawnAt` + 30 j.
+de l'org (explicites, pas de `@relation`), blocage et retrait de l'autorisation : `apiKey = null` **dans la même transaction** (PC145) ; le membre lit `state` = `blocked` / `withdrawn`, affiché « Fournisseur interdit par l'administrateur de votre organisation ».
 
 ## 14. Autorisations d'un autre fournisseur ou modèle (ajouté par L17-spec, 2026-12-01 ; 15 §6.6, PC140)
 

@@ -201,15 +201,17 @@ Un worker `role: "child"` est tué (`SIGKILL`, incident journalisé `child_forbi
 au parent) s'il envoie : `sign_message`, une trame `0x02`, `need_key`, `snapshot`, `inbox_ack`,
 `status`, `child_spawn`. Ses `signed_request` ne passent que vers :
 
-| Méthode et chemin (préfixe `/api/runtime/v1/conversations/<sessionId du parent>`) | Condition |
+| Méthode et chemin (préfixe `/api/runtime/v1`) | Condition |
 |---|---|
-| `GET` des routes de lecture du manifeste (`…/tools/<name>/read`, `…/resources/*`, `…/search-index/*`) | outil de lecture du profil `synco` |
-| `POST …/tools/<name>/execute` | outil du profil, politique effective `auto` lue de la politique d'outils remise à l'enfant ; au plus `maxActions` (10) par enfant ; l'API recontrôle (12 §2) |
-| `POST /api/runtime/v1/tickets/llm` | fournisseur `gateway` seulement |
+| `GET /conversations/<sessionId du parent>/tools` | manifeste (filtré par le superviseur au sous-ensemble de l'enfant) |
+| `POST /conversations/<sessionId du parent>/tools/<name>/execute` | `<name>` dans les outils remis à l'enfant ; outil **non mutant** du manifeste, ou mutant de politique effective `auto` (au plus `maxActions` = 10 par enfant) ; l'API recontrôle (12 §2) ; jamais avec un champ `plan` |
+| `GET /e2ee/threads/<id>/messages`, `GET /e2ee/messages/<id>`, `GET /e2ee/files/<id>/download`, `GET /e2ee/search-index/workspace/<id>` | **lectures** seulement, profil `synco`, `<id>` couvert par les `refs` de l'enfant (le superviseur compare l'identifiant du chemin aux `refs` ; un salon d'un espace en `refs` est couvert) |
+| `POST /tickets/llm` | fournisseur `gateway` seulement |
 
-Tout le reste (`transcript`, `status`, `lease`, `inbox`, `plans*`, `delegations/*`, `e2ee/*`, `memory`)
-→ `child_route_forbidden`. Le chemin exact des lectures suit le manifeste (L14 §6.3) : L17-sub-rt le fige
-dans le code à partir des routes réelles, sans en ajouter d'écriture.
+Tout le reste (`transcript`, `status`, `lease`, `inbox`, `plans*`, `artifacts`, `delegations/*`, toute
+écriture `e2ee/*`, `e2ee/members/keys`, `memory`) → `child_route_forbidden`. Relevé fait sur les chemins
+réels du worker (`crates/worker/src`, `conv_path`) au 2026-12-01 ; L17-sub-rt le recontrôle et n'y ajoute
+aucune écriture sans amender ce paragraphe.
 
 ### 4.1 Relais `signed_request` en parties (révisé après L05, 2026-11-20)
 

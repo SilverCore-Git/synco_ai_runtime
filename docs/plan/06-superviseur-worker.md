@@ -141,7 +141,7 @@ gardée). Source : `crates/runtime-protocol/src/pipe.rs` (`CreatedKeyMsg`),
 | `role` | `"child"` |
 | `child` | `{ childId, parentToolCallId, profile, task, input?, refs, maxSteps, maxActions, maxResultBytes }` |
 | `sessionId`, `userId`, `orgId`, `authId`, `leaseEpoch` | ceux du **parent** (`leaseEpoch` du parent, ajouté par le superviseur à chaque `signed_request`) |
-| `llm` | fournisseur de la conversation, `model` choisi par le routeur **du superviseur** (15 §6.4), `tier`, `allowedModels` (15 §6.7), `reasoningEffort` du palier (15 §6.5) |
+| `llm` | fournisseur de la conversation, `model` choisi par le routeur **du superviseur** (15 §6.4), `tier`, `allowedModels` (15 §6.7), `reasoningEffort` du palier (15 §6.5) ; **ou**, avec une autorisation de l'utilisateur lue dans l'API (15 §6.6, PC140), le fournisseur et le modèle autorisés |
 | `toolPolicy` | celle du parent, restreinte au profil (15 §2.4 règle 1) |
 | `web`, `cdnRelay` | `web.available` vrai **seulement** pour le profil `web` ; `cdnRelay` seulement pour `synco` si le parent l'a |
 | `limits` | ceux du parent, `maxStepsPerTurn` ramené à 15, `maxTurnDurationSecs` à 600 |
@@ -191,7 +191,7 @@ worker tué).
 
 | `type` | Émetteur | Champs | Usage |
 |---|---|---|---|
-| `child_spawn` | parent | `childId` (≤ 16, `[a-z0-9]`), `parentToolCallId`, `profile`, `title`, `task`, `refs`, `difficulty`, `input?` | Lancer un enfant ; refus par `child_event failed { code: "subagent_limit" }` au-delà des plafonds (15 §2.5). Un enfant qui envoie `child_spawn` est **tué** (profondeur 1) |
+| `child_spawn` | parent | `childId` (≤ 16, `[a-z0-9]`), `parentToolCallId`, `profile`, `title`, `task`, `refs`, `difficulty`, `input?`, `model?` (`{ provider, modelId }`, 15 §6.6 : le superviseur exige une autorisation de l'utilisateur dans l'API, sinon `child_event failed { code: "model_grant_required" }` et le parent ouvre `request_model_access`) | Lancer un enfant ; refus par `child_event failed { code: "subagent_limit" }` au-delà des plafonds (15 §2.5). Un enfant qui envoie `child_spawn` est **tué** (profondeur 1) |
 | `child_cancel` | parent | `childId` | Arrêter un enfant (`cgroup.kill`) |
 | `child_output` | enfant | `kind` (`delta` \| `final`), `text`, `proposals?` | Sortie de l'enfant ; `final` une fois, borné (16 Kio, 64 Kio) |
 
@@ -403,6 +403,8 @@ Résultats d'outil `{"error": code}` donnés au modèle (le code n'est pas un `l
 | `child_action_limit` | Enfant : plus de 10 outils `auto` exécutés |
 | `child_route_forbidden` | Enfant : route hors de la liste du §4.4 (l'enfant est tué) |
 | `proxy_model_forbidden` | Modèle hors liste refusé par le mandataire (15 §6.7, 10 §4.1) |
+| `model_not_allowed` | `spawn_subagent.model` hors des fournisseurs activés et configurés ou hors de la liste de l'admin (15 §6.6) |
+| `model_grant_required` | Autre fournisseur ou modèle demandé sans autorisation valide de l'utilisateur (15 §6.6) |
 | `tool_call_unverified` | Reprise : un appel **mutant** `accepted` qui ne correspond pas au `pendingToolCall` déchiffré est clos sans exécution (historique forgé ou illisible) |
 | `invalid_tool_arguments` | Arguments de l'appel illisibles (dont `finish_reason: length`) : aucune exécution |
 | `invalid_upload_ref` | Réponse `upload` dont `ref` n'est pas un identifiant (00 §3.2) |

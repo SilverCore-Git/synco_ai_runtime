@@ -1749,3 +1749,27 @@ Un commit par point, chacun avec un test qui échoue sans lui.
 ## 2026-12-01 — L16 : conception du mode agentique (porte F)
 
 - `docs/plan/15-agentique.md` (numéro 12 déjà pris) : étapes `update_steps` ; sous-agents lecteurs en worker enfant (sans `CK`, clés ⊆ parent ∩ `refs`, jamais clés + web, profondeur 1, transcript non conservé, runtime seul en v1) ; ressources épinglées chargées à la demande (index chiffré pour la recherche lexicale) ; mémoire explicite sous `MK` (nouveau `kind` `memory`) ; prompt compilé depuis une source unique ; paliers `main`/`light` et contrôle du `model` au mandataire ; découpage de L17 ; questions D8-1 à D8-6. Docs seulement, aucun code.
+
+## 2026-12-01 — L17-spec : conception agentique figée après la porte F
+
+**Branche** : `syncoai/L17-spec`. Décisions : PC131 à PC139. Docs et vecteurs seulement, aucun code.
+
+- **15-agentique** : D8-1 = C (sous-agents aux droits du parent, garde-fous G1–G6 : plan validé ou règles du
+  mode autonome, règle des deux, profondeur 1, plafonds, budget du parent, aucune relance ; profils `synco`,
+  `web`, `analyst`, `proposals` remis au parent, 10 outils `auto` au plus) ; D8-5 = C (routeur déterministe,
+  paliers `light`/`main`/`strong` listés par l'admin, même fournisseur, contrôle au mandataire, plafond
+  `strong`, repli) ; D8-6 = B (extrait de MP copié par l'appareil, avertissement à chaque jointure, borné) ;
+  D8-2/3/4 tranchés ; §12 fournisseurs IA personnels (PC138) ; §8 invariants, §10 découpage en 6 vagues
+  (PC139), §11.1 questions Q1–Q7.
+- **Amendements** : 03 (`kind` `memory`, clés des enfants), 04 (lecture de la mémoire), 05 (`caps`, `steps`,
+  `subagent`, `usage.model/tier`, `attachments`), 06 (`init` d'enfant, `child_*`, liste fermée, codes), 07
+  (paliers, `AiMemoryKey`, `AiMemoryEntry`, `AiPersonalProvider`, routes), 08 (états des enfants, reprise sans
+  relance), 09 (plafonds), 10 (`proxy_model_forbidden`, budget partagé, cgroup enfant), 12 (politiques
+  `subagents`, `agent_memory`, `personal_ai_providers`).
+- **Vecteurs** : `prompt-cases.json` (21 blocs, 13 cas valides, 8 refusés ; `expectSha256` à remplir par
+  L17-prompt) ; `memory-envelope.json` (enveloppe FC4 de `MK`, souvenirs `gcm1`, entrée `sre1` `memory`).
+- **Vérifié** : JSON des vecteurs relus (`python3 -m json.tool`) ; vecteurs contrôlés à la génération par un
+  vérificateur de référence (WebCrypto) ; engagement et JCS recalculés en Python. Non rejoué par le code
+  réel (Rust, app) : à faire par L17-mem-app / L17-mem-rt.
+- **Écart** : `schema.prisma`, `catalog.ts` et trois fichiers de cycle de vie partagés en vague 2 entre
+  L17-model+byok et L17-mem-api, en ajouts disjoints (15 §10).

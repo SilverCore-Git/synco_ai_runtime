@@ -744,3 +744,38 @@ sinon `400 personal_provider_client_only`) ; résolution et refus de 15 §12.2. 
 gagne `provider_blocked` et `provider_unblocked`. Effacement : départ de l'org, suppression du compte et
 de l'org (explicites, pas de `@relation`), purge des lignes `withdrawnAt` + 30 j.
 
+## 14. Autorisations d'un autre fournisseur ou modèle (ajouté par L17-spec, 2026-12-01 ; 15 §6.6, PC140)
+
+```prisma
+model AiModelGrant {
+  id         String    @id @default(uuid())
+  sessionId  String
+  session    AiChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  userId     String
+  provider   String
+  modelId    String
+  /// 'once' | 'conversation'
+  scope      String
+  /// toolCallId de la carte request_model_access
+  toolCallId String
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([sessionId])
+  @@map("ai_model_grants")
+}
+```
+
+`AiChatSession` gagne la relation inverse `modelGrants AiModelGrant[]` (ajout d'une ligne au modèle
+existant ; seule modification d'un modèle existant par L17-model+byok).
+
+| Route | Qui | Corps / réponse | Refus |
+|---|---|---|---|
+| `POST /api/orgs/:orgId/ai/sessions/:sessionId/model-grants` | **propriétaire** de la conversation (appareil) | `{ provider, modelId, scope, toolCallId }` → `201 { id }` ; fournisseur activé pour l'org, modèle dans la liste de l'admin pour ce fournisseur | `400 invalid_body`, `403 model_not_allowed`, `404` |
+| `DELETE …/model-grants/:id` | propriétaire | retrait (réglage « Autorisations de cette conversation ») | `404` |
+| `GET /api/runtime/v1/conversations/:sessionId/model-grants` | runtime (S+A) | autorisations non consommées : `{ grants: [{ id, provider, modelId, scope }] }` | `403` (autorisation de session) |
+| `POST /api/runtime/v1/conversations/:sessionId/model-grants/:id/consume` | runtime (S+A) | `scope = once` : `consumedAt` posé dans un `updateMany` conditionné à `consumedAt = null` → `200` ; déjà consommée → `409 grant_consumed` | `404` |
+
+Aucune route du runtime ne **crée** une autorisation. Métadonnées seulement (aucun contenu) ;
+effacement avec la conversation (cascade) ; catalogue : note dans `ai.sessions`.
+

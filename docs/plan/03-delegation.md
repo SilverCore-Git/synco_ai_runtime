@@ -29,10 +29,26 @@ fait par le runtime (mandat, AAD) et, en amont, par le client (certificat, épin
 | `thread` | `threadId` | `1` | Clé AES-256 du salon (`ThreadKey`, `schema.prisma:659`, non versionnée) | `decryptThreadKeyWithRsa` (`crypto.ts:305`) |
 | `space` | `workspaceId` | version de la `WorkspaceKey` (`schema.prisma:696`) | Clé AES-256 de l'espace, **toutes** les versions détenues (les fichiers anciens restent chiffrés sous les anciennes) | `workspaceCrypto.ts` |
 | `conv` | `sessionId` | `1` | Clé de conversation `CK` (§6) | §6.2 |
+| `memory` | `userId` (le délégant lui-même) | `mkVersion` ≥ 1 | Clé de mémoire `MK` de l'utilisateur dans l'org (15 §4.4) — **ajoutée par L17-spec** | 15 §4.4 (`AiMemoryKey`, 07 §12) |
 
 **Amendé par 14 (L21, 2026-11-30)** : les clés de salon deviennent versionnées (`ThreadKey.version`,
 `Thread.keyVersion`) ; une entrée `thread` accepte `version ≥ 1` et l'API n'accepte au dépôt que la version
 **courante** ; l'historique se relit par la chaîne `skc1` (14 §3, §7).
+
+**Amendé par L17-spec (2026-12-01 ; 15 §2.4, §3.6, §4.4)** :
+
+- `kind` **`memory`** : `ref` = `userId` **du délégant** (l'API refuse `400 invalid_body` pour un autre
+  `userId`) ; l'API vérifie au dépôt que la ligne `AiMemoryKey (userId, orgId, mkVersion)` existe et
+  appartient au délégant ; une seule version courante (la plus haute). AAD inchangée (§5 : `kind` et
+  `ref` y figurent déjà). **Rétrocompatibilité** : un runtime ancien compte l'entrée comme
+  `entry_unusable` sans échouer (`vault.rs`, `add_entry`) et ignore la mémoire ; un client ancien n'en
+  dépose jamais. `MK` va au worker **parent** seulement, jamais à un enfant (06 §3.4).
+- **Sous-agents** : un worker enfant reçoit `clés(parent) ∩ clés(refs)`, jamais `conv`, jamais `memory`,
+  jamais une clé créée ; un enfant `web` n'en reçoit aucune (règle des deux). Le tri est fait par le
+  superviseur (06 §3.4), à partir des seules entrées de la délégation du propriétaire.
+- **MP (D8-6 = B)** : les clés de DM restent **jamais déléguées** ; un extrait de MP arrive dans la
+  conversation copié par l'appareil, sous `CK` (15 §3.6). Aucun `kind` `dm` n'existe.
+- **Fournisseurs personnels (15 §12)** : aucune clé de fournisseur n'entre dans une délégation (D1).
 
 Valeurs **réservées, refusées en v1** par l'API et par le runtime : `org` (`OrgKey`, `schema.prisma:682`,
 aucun usage dans `synco_app/src`), `ai` (`AiSessionKey` partagée par l'org, cf. 00 §6 Q1).

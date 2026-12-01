@@ -192,9 +192,12 @@ pub fn seal_key_chain_link(
 /// version), clair de 32 octets exactement.
 pub fn open_key_chain_link(key_n: &SymmetricKey, ctx: &str, version: u64, chain: &str) -> Result<SymmetricKey> {
     let aad = chain_aad(ctx, version)?;
+    // Longueur exacte (85) contrôlée explicitement (revue L21c) ; le clair de 32 octets l'est aussi après GCM (défense
+    // en profondeur : chacun des deux contrôles refuse seul tout maillon d'une autre longueur).
+    if chain.len() != CHAIN_LENGTH {
+        return Err(Error::ChainInvalid);
+    }
     let body = chain.strip_prefix(CHAIN_PREFIX).ok_or(Error::ChainInvalid)?;
-    // Longueur exacte (85) : tout maillon valide l'a, puisque le clair fait 32 octets (contrôlé ci-dessous, seule garde de
-    // longueur : le décodage strict et le tag GCM refusent le reste).
     let blob = crate::encoding::from_b64u(body).map_err(|_| Error::ChainInvalid)?;
     let plain = primitives::open(key_n.as_bytes(), aad.as_bytes(), &blob).ok_or(Error::ChainInvalid)?;
     if plain.len() != CHAIN_PLAIN_LENGTH {

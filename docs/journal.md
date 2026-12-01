@@ -1718,3 +1718,13 @@ Un commit par point, chacun avec un test qui échoue sans lui.
 - **Vérifié** : `cargo fmt --all --check`, `clippy --workspace --all-targets -D warnings`, `cargo test --workspace`, bac à sable hôte
   (13/13 et `aller_retour_avec_bac_a_sable`), test croisé `read-from-worker.ts` : OK. Mutations : AAD sans version, contrôle de longueur du clair
   (crate), dérivation depuis une autre délégation (superviseur), version retirée écrite (worker) : chacune fait échouer un test.
+
+### L21c — corrections après revue crypto, 2026-12-01
+
+- **Crate** : `open_key_chain_link` contrôle explicitement la longueur 85 avant décodage (le contrôle du clair de 32 octets
+  reste, défense en profondeur). Conséquence pour 14 §12.5 : retirer UN seul des deux contrôles ne fait plus échouer
+  `chainCases` « clair de 31 octets » (chacun refuse seul) ; la mutation est désormais « les deux contrôles retirés ».
+- **API / app** (dépôts frères) : verrou de ligne retrait / commit / écriture (PC118), destinataires = détenteurs ∩ accès
+  actuel (PC119), LiveKit sous la version servie et sortie du retiré, avertissement « ancienne clé » (PC120).
+- **Vérifié** : `cargo fmt --all --check`, `clippy --workspace --all-targets -D warnings`, `cargo test --workspace`, bac à
+  sable hôte (`aller_retour_avec_bac_a_sable`), test croisé `read-from-worker.ts` avec l'app du lot : OK.

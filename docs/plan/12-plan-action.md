@@ -290,6 +290,24 @@ l'API recopie l'enveloppe **complète** de la `ThreadKey` de l'utilisateur (`cre
 clé d'espace n'est créée qu'à la première ouverture dans l'app (catalogue §5), un `kind` `space.create`
 d'appareil sera ajouté par un amendement de ce paragraphe, comme `thread.create`.
 
+### 4.2 bis Types d'action de configuration (L17-spec, 2026-12-01 ; 15 §13, PC147 à PC150)
+
+La liste fermée gagne `org.settings.update`, `org.modules.update`, `org.ai.config.update`,
+`org.ai.policy.update`, `org.ai.key.set`, `org.ai.personal_provider.block`, `personal_provider.upsert`,
+`personal_provider.delete`, `personal_provider.key.set`, `ai.self.opt_in` (arguments, routes et
+permissions : 15 §13.2). Règles propres :
+
+- exécutant **toujours l'appareil** (phase d'appareil, §8.2), en mode plan **et** en mode autonome
+  (PC149) ; jamais `server.call`, jamais exécutés par le runtime ni par un enfant ;
+- **sensibles** (§4.1) : politique effective `ask` quelle que soit `toolPolicy`, jamais « toujours
+  accepter », jamais précochés, exclus de l'acceptation automatique (`planAutoAccept`) ;
+- l'API refuse au dépôt (`POST …/plans`) une action dont la permission manque au propriétaire :
+  `403 permission_required` (avec `n`) ; aucun champ de clé dans les arguments (`apiKey`, `key`, `secret`
+  → `plan_invalid`) ;
+- la carte (§17) affiche les **hausses de pouvoir** dans une section rouge distincte, calculée par
+  l'appareil depuis l'état courant (15 §13.3) ; `*.key.set` ouvre la carte de saisie sécurisée et rend
+  `{ "keySet": true }` comme résultat de phase (jamais la clé).
+
 ### 4.3 Messages écrits par l'agent : mention « avec Synco AI » (PC88, PC35)
 
 Tout message de salon ou de MP **écrit par l'agent** porte une mention visible « avec Synco AI », portée

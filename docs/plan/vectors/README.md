@@ -442,7 +442,7 @@ Figés par la spécification comme ceux des §4 à §7, produits par des scripts
 Sans cryptographie : liste, **ordre** et **conditions** des blocs du prompt système. Implémentation de
 référence en Python ; JSON produit par `json.dumps(ensure_ascii=False, indent=2)`.
 
-- `blockOrder` : les 21 blocs dans l'ordre d'assemblage ; `joiner` : séparateur des blocs ;
+- `blockOrder` : les 22 blocs (dont `org_config`, PC147) dans l'ordre d'assemblage ; `joiner` : séparateur des blocs ;
   `inputFields` : sens des champs d'entrée.
 - `cases` : `input` (rôle, régime, format d'outils, mandat, effort, profil d'enfant, outils à la demande,
   sous-agents permis, nombre de ressources, d'extraits de MP, de souvenirs) → `expect` = `ok` avec

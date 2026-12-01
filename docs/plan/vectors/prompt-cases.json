@@ -68,7 +68,7 @@
         "org_config",
         "references"
       ],
-      "expectSha256": null
+      "expectSha256": "65157ff121948bde94cd6690a7c2bfa407ae289b419ca05e13b000dbe8d19e3c"
     },
     {
       "name": "runtime, mode autonome, sous-agents permis, outils à la demande",
@@ -100,7 +100,7 @@
         "org_config",
         "references"
       ],
-      "expectSha256": null
+      "expectSha256": "6f2872039df1b0a3ee8d1c4af4135364c79ff61bccb805f92bf38e6c01aa2204"
     },
     {
       "name": "runtime, plan, tout présent, effort élevé",
@@ -136,7 +136,7 @@
         "memory",
         "effort_high"
       ],
-      "expectSha256": null
+      "expectSha256": "71caf38b74394e6e7dfa8be76390d6507ed3d9a99a5de1c3a0706a30b44bb85d"
     },
     {
       "name": "runtime, politique subagents refusée",
@@ -167,7 +167,7 @@
         "references",
         "resources"
       ],
-      "expectSha256": null
+      "expectSha256": "bed6ab10a4214e56c61412585c9d6aaee5ff33d61f419d8d8737554f2da19e97"
     },
     {
       "name": "server (OpenAI), effort bas, mémoire",
@@ -197,7 +197,7 @@
         "memory",
         "effort_low"
       ],
-      "expectSha256": null
+      "expectSha256": "7d9afac20a96ce7408c4ea17934b4897a188645f0a47196225b0d0b5ba1826e3"
     },
     {
       "name": "server, extrait de MP et ressource",
@@ -227,7 +227,7 @@
         "resources",
         "dm_excerpt"
       ],
-      "expectSha256": null
+      "expectSha256": "c5b22139b3ce4a154e9d971ec9d4717b720b7ee2e3155d648374152d398387a8"
     },
     {
       "name": "client natif (passerelle), outils à la demande",
@@ -256,7 +256,7 @@
         "org_config",
         "references"
       ],
-      "expectSha256": null
+      "expectSha256": "06bc50b6f139dd95a09a5b3fef97c1aa4d9f88b3653f8dade415dd680b36a6f9"
     },
     {
       "name": "client texte (WebGPU), effort bas",
@@ -285,7 +285,7 @@
         "references",
         "effort_low"
       ],
-      "expectSha256": null
+      "expectSha256": "76bfc1746e7629fbced2a386478d12685dd64395ff37daa5faea76a2fa5f16cb"
     },
     {
       "name": "client texte avec mémoire et ressources",
@@ -315,7 +315,7 @@
         "resources",
         "memory"
       ],
-      "expectSha256": null
+      "expectSha256": "b8d5743df05cc96e79c730ae6a4c8c81da527f8f5b04d4456542706b8eab6da7"
     },
     {
       "name": "enfant synco, palier light (effort bas)",
@@ -341,7 +341,7 @@
         "subagent_synco",
         "effort_low"
       ],
-      "expectSha256": null
+      "expectSha256": "a27087ef91d979cc69f21bb56c34c8e6fda7ed2c8760fa3ade80f96726ceac9c"
     },
     {
       "name": "enfant web, palier main",
@@ -365,7 +365,7 @@
         "untrusted",
         "subagent_web"
       ],
-      "expectSha256": null
+      "expectSha256": "d8dcd5d816a42eefa4a43dc275f83e0a15d204ffecc8dcb9c0fa0e947e2d202c"
     },
     {
       "name": "enfant analyst, palier strong (effort élevé)",
@@ -390,7 +390,7 @@
         "subagent_analyst",
         "effort_high"
       ],
-      "expectSha256": null
+      "expectSha256": "28de482818be114a175c19370d70ae6252b27d82670c48e607a5e7a14176be8d"
     },
     {
       "name": "enfant : ressources et mémoire jamais injectées",
@@ -414,7 +414,7 @@
         "untrusted",
         "subagent_synco"
       ],
-      "expectSha256": null
+      "expectSha256": "935f08f8e2464c5e1f11babce79327487a73b73ed0c9e6955d6379e28cbc1eb6"
     },
     {
       "name": "format texte hors régime client",
@@ -552,5 +552,6 @@
       },
       "expect": "prompt_case_invalid"
     }
-  ]
+  ],
+  "blocksSha256": "ae5d207eb026d6237fddf12607480516d71aa3a8ead43c2e26e80958ea06eb59"
 }

@@ -307,6 +307,9 @@ permissions : 15 §13.2). Règles propres :
 - la carte (§17) affiche les **hausses de pouvoir** dans une section rouge distincte, calculée par
   l'appareil depuis l'état courant (15 §13.3) ; `*.key.set` ouvre la carte de saisie sécurisée et rend
   `{ "keySet": true }` comme résultat de phase (jamais la clé).
+- **PC151** : une action `org.ai.config.update` qui désactive un fournisseur ou retire un modèle de sa
+  liste efface, dans la même écriture, les accords `always` des membres pour ce fournisseur ou ce modèle
+  (07 §14) ; la carte le dit (« N autorisations personnelles seront retirées »), sans nommer de membre.
 
 ### 4.3 Messages écrits par l'agent : mention « avec Synco AI » (PC88, PC35)
 

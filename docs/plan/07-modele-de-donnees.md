@@ -419,6 +419,19 @@ Dans `Organization.activeModules.aiConfig` (JSON lisible par les membres, édit�
 Lecture tolérante (règle des formats rétrocompatibles) : `runtime` absent = mode runtime désactivé ;
 champs absents = valeurs par défaut de 09. Normalisé par `normalizeAiConfig` (`orgAiConfig.ts:81`), qui conserve ces deux champs de `limits` ; la maintenance lit les délais de chaque org (politique illisible → défaut) et `GET /llm-policy` les renvoie dans `runtime.limits` (04 §4.1). Le minimum est de 1 h (Q19 tranchée, L03d, PC21).
 
+**Amendé par L17-spec (2026-12-01 ; 15 §2.5, §6, §12)** — `aiConfig`, lecture tolérante, écriture du
+format courant :
+
+| Champ | Où | Défaut (absent) |
+|---|---|---|
+| `providers.<id>.lightModelId?`, `providers.<id>.strongModelId?` | `AiProviderEntry` (`orgAiConfig.ts`, `aiProviders.ts`) | = `modelId` (palier `main`) |
+| `runtime.limits.maxSubagentsPerTurn` | politique runtime | 8 (0 = désactivé) ; abaissable, borné par le runtime |
+| `runtime.limits.maxStrongTokensPerTurn` | politique runtime | 100 000 ; abaissable |
+| `personalProviders` = `{ allowedKinds: [...] }` | racine d'`aiConfig` | les cinq types (15 §12.2) ; conservé par `normalizeAiConfig` comme `runtime` ; `null` explicite le retire |
+
+`GET /llm-policy` renvoie les paliers dans `providers[]` et les deux plafonds dans `runtime.limits` ;
+jamais `personalProviders` ni un fournisseur personnel.
+
 ## 7. Notifications
 
 Ajouts à `enum NotificationType` (`schema.prisma:1189`) : `AI_TURN_DONE`, `AI_AWAITING_CONFIRMATION`,
@@ -623,4 +636,111 @@ l'utilisateur. Aucun contenu en clair n'est stocké par l'API.
 | Politiques, membres autorisés, opt-in | `AiFeaturePolicy*`, `AiFeatureOptIn` | membres de l'org | appliquer la politique d'org | tant que la politique ou l'appartenance existe |
 | Fichier remis par l'agent (artefact, PC72) : métadonnées et contenu chiffrés sous `CK` ; en clair, identifiant, longueur du chiffré, date (13 §4) | `AiChatArtifact` | propriétaire de la conversation | remettre à l'utilisateur le fichier produit à sa demande | **vie de la conversation** (`onDelete: Cascade`) ; visible dans « Mes données » avec les conversations |
 | Journal des politiques | `AiFeaturePolicyEvent` | administrateurs, membres concernés | exception visible et journalisée (PC39) | **1 an**, purge bornée (passe 9) (PC48) |
+
+## 12. Mémoire de l'agent (ajouté par L17-spec, 2026-12-01 ; 15 §4)
+
+```prisma
+model AiMemoryKey {
+  userId       String
+  orgId        String
+  /// version de MK ; « Tout effacer » supprime la ligne, la suivante prend mkVersion + 1
+  mkVersion    Int
+  /// MK scellée RSA-OAEP-SHA256 pour l'utilisateur (comme AiConversationKey.encryptedKey)
+  encryptedKey String   @db.Text
+  /// FC4, contexte aimem:<orgId>:<userId> (memory-envelope.json) ; obligatoires
+  commitment   String
+  signature    String
+  createdAt    DateTime @default(now())
+
+  @@id([userId, orgId, mkVersion])
+  @@index([orgId])
+  @@map("ai_memory_keys")
+}
+
+model AiMemoryEntry {
+  id        String   @id @default(uuid())
+  userId    String
+  orgId     String
+  mkVersion Int
+  /// gcm1 sous MK, AAD aimem:<orgId>:<userId>:<id>:memory ; ≤ 2 Kio
+  content   String   @db.Text
+  /// longueur du clair (octets), pour l'affichage sans déchiffrer
+  length    Int
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  /// updatedAt + 365 j, repoussé par « Garder » (PC135)
+  expiresAt DateTime
+
+  @@index([userId, orgId])
+  @@index([expiresAt])
+  @@map("ai_memory_entries")
+}
+```
+
+Pas de `@relation` vers `User` ni `Organization` (même choix que §10) : effacement explicite au départ
+de l'org (`revokeOrgMembership`), à la suppression du compte et de l'org ; purge quotidienne bornée des
+lignes `expiresAt < now` (catalogue `ai.memory`). L'`id` de l'entrée est tiré **par l'appareil** (UUID
+v4) avant le chiffrement, puisqu'il entre dans l'AAD.
+
+Routes utilisateur (montées sous `/api/orgs/:orgId/ai/memory`, membre de l'org, **le sien seulement**) :
+
+| Route | Corps / réponse | Refus |
+|---|---|---|
+| `GET /key` | `{ mkVersion, encryptedKey, commitment, signature }` ou `404` | — |
+| `POST /key` | `{ mkVersion, encryptedKey, commitment, signature }` → `201` ; `mkVersion` = dernière + 1 | `409 memory_key_exists` |
+| `GET /entries?cursor` | `{ entries: [{ id, mkVersion, content, length, createdAt, updatedAt, expiresAt }], next }` (100 au plus) | — |
+| `PUT /entries/:id` | `{ mkVersion, content, length }` → crée ou remplace, `expiresAt` recalculé | `400 invalid_body`, `409 memory_full` (100), `409 memory_key_stale` |
+| `POST /entries/:id/keep` | `expiresAt` = now + 365 j | `404` |
+| `DELETE /entries/:id`, `DELETE /` (« Tout effacer » : lignes **et** clés) | `204` | — |
+
+Politique `agent_memory` (12 §11.1, défaut `all`) contrôlée sur `POST /key` et `PUT /entries/:id`.
+**Aucune écriture par le runtime** : il n'existe aucune route d'écriture côté `/api/runtime/v1`.
+Lecture par le worker parent : `GET /api/runtime/v1/conversations/:sessionId/memory` (S+A, 04 §4.2),
+souvenirs du **propriétaire** de la conversation dans son org, même forme que `GET /entries` ; refusée
+aux enfants (06 §4.4). Entrée de délégation `memory` : 03 §2.
+
+## 13. Fournisseurs IA personnels (ajouté par L17-spec, 2026-12-01 ; 15 §12)
+
+```prisma
+model AiPersonalProvider {
+  id             String    @id @default(cuid())
+  orgId          String
+  userId         String
+  /// 'openai' | 'mistral' | 'gemini' | 'custom' | 'gateway'
+  kind           String
+  label          String    /// @encrypted
+  /// JSON { v: 1, modelId, lightModelId?, strongModelId?, endpointUrl?, gatewayUrl? } (cleanEntry)
+  config         String    @db.Text /// @encrypted
+  /// même chiffrement de champ que Organization.aiProviderKeys
+  apiKey         String?   @db.Text /// @encrypted
+  warningVersion Int
+  blockedAt      DateTime?
+  blockedBy      String?
+  /// autorisation retirée : inutilisable, effacé à + 30 j (15 Q6)
+  withdrawnAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([orgId, userId])
+  @@index([orgId, kind, id])
+  @@index([withdrawnAt])
+  @@map("ai_personal_providers")
+}
+```
+
+Au plus 5 lignes par `(orgId, userId)` (`409 personal_provider_limit`). Routes (sous `/api/orgs/:orgId/ai`) :
+
+| Route | Qui | Corps / réponse | Refus |
+|---|---|---|---|
+| `GET /personal-providers` | membre | ses lignes, sans clé : `{ id, kind, label, config, hasApiKey, state }` (`state` ∈ `active`, `blocked`, `withdrawn`) | — |
+| `POST /personal-providers` | membre autorisé | `{ kind, label, config, apiKey?, warningVersion }` → `201` | `403 feature_not_allowed`, `403 personal_provider_kind`, `409 personal_provider_limit`, `400 warning_outdated`, `400 invalid_body` |
+| `PATCH /personal-providers/:id`, `DELETE …/:id` | propriétaire de la ligne | `apiKey: null` retire la clé | `404`, `403 personal_provider_blocked` (PATCH) |
+| `GET /personal-providers/:id/secret` | propriétaire, `kind` = `custom` | `{ apiKey }`, `Cache-Control: no-store` | `404`, `403 personal_provider_blocked`, `403 feature_not_allowed` |
+| `GET /personal-providers/admin?cursor&memberId&kind` | propriétaire de l'org ou `ORG_AI` | 50 par page : `{ id, userId, kind, label, host?, models, createdAt, state }` ; jamais la clé | `403 forbidden` |
+| `POST /personal-providers/:id/block`, `…/unblock` | propriétaire de l'org ou `ORG_AI` | `204` ; journal `AiFeaturePolicyEvent` (`provider_blocked`, `provider_unblocked`) | `403 forbidden`, `404` |
+
+Usage : `POST /ai/chat` (régime `server`) accepte `provider: "personal:<id>"` (types cloud seulement,
+sinon `400 personal_provider_client_only`) ; résolution et refus de 15 §12.2. `AiFeaturePolicyEvent.type`
+gagne `provider_blocked` et `provider_unblocked`. Effacement : départ de l'org, suppression du compte et
+de l'org (explicites, pas de `@relation`), purge des lignes `withdrawnAt` + 30 j.
 

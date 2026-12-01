@@ -20,7 +20,7 @@
 | 3 | Ressources | Références épinglées à la conversation (`@`, « Demander à Synco AI », bouton « Joindre »), 20 au plus, chargées **à la demande** (fiche + lecture par plage + recherche lexicale dans la ressource), jamais copiées d'office ; périmètre = celui de la délégation (P5), qu'une ressource n'élargit jamais. Exception : un **MP** peut être joint à une conversation de fond après avertissement, **l'appareil en copie le contenu** (D8-6 = B, PC137, §3.6). |
 | 4 | Mémoire | Mémoire **explicite** par utilisateur et par org (D8-3 = B, PC134) : un souvenir n'est écrit qu'après un clic de l'utilisateur ; chiffrée sous une clé `MK` propre (E2EE, déléguée au runtime comme une clé de salon) ; vue, modifiée, effacée dans les réglages ; effacée **1 an après sa dernière modification** (bouton « Garder ») et au départ de l'org (D8-4 = B, PC135). |
 | 5 | Prompt système | **Une source** (blocs nommés) dans `synco_api`, compilée en JSON versionné et **copiée** dans l'app et le runtime (comme les vecteurs de test) ; le runtime ne reçoit jamais son prompt du serveur à l'exécution. Retrait du prompt hérité `getSystemPrompt`. |
-| 6 | Choix du modèle | **Choix automatique par Synco selon la difficulté** (D8-5 = C, PC136) : routeur **déterministe** (aucun appel de modèle pour décider) parmi une **liste bornée par l'admin** (paliers `light`, `main`, `strong` par fournisseur) ; même fournisseur que la conversation ; le mandataire refuse tout modèle hors liste ; tokens imputés à la conversation ; repli sur `main` (§6). |
+| 6 | Choix du modèle | **Choix automatique par Synco selon la difficulté** (D8-5 = C, PC136) pour les **sous-tâches seulement** (PC141) : routeur **déterministe** (aucun appel de modèle pour décider) parmi une **liste bornée par l'admin** (paliers `light`, `main`, `strong` par fournisseur), sur le fournisseur de la conversation ; un **autre fournisseur ou modèle** demandé par l'agent exige l'**autorisation de l'utilisateur** (carte de demande, PC140) ; le mandataire refuse tout modèle non autorisé ; tokens imputés à la conversation ; repli défini (§6). |
 | 7 | Fournisseurs personnels | Si l'admin l'autorise (politique `personal_ai_providers`), un membre ajoute ses propres fournisseurs ; clé chiffrée côté serveur comme les clés de l'org ; avertissement si cloud ; liste et blocage dans les réglages Synco AI de l'org (PC138, §12). Pas en régime `runtime` en v1 (D1). |
 
 Contraintes respectées partout : E2EE (l'API ne voit que du chiffré ou des métadonnées), sous-agent ⊆
@@ -136,7 +136,8 @@ pas `spawn_subagent` (profondeur 1).
     "task": "Résume les décisions et les blocages…", // ≤ 4 000 car.
     "refs": ["thread:cm3…", "space:cm3…"],      // ressources (§3) ; seules sources de clés de l'enfant
     "difficulty": "low",                       // low | medium | high : indice pour le routeur (§6), défaut medium
-    "input": "…"                                // analyst seulement : texte fourni, ≤ 32 Kio
+    "input": "…",                               // analyst seulement : texte fourni, ≤ 32 Kio
+    "model": { "provider": "mistral", "modelId": "…" } // facultatif : autre fournisseur ou modèle, exige l'accord de l'utilisateur (§6.6, PC140)
   } }
 ```
 
@@ -607,7 +608,8 @@ inexplicable) par cinq principes :
 2. **Routeur déterministe** : une fonction pure (même entrée → même modèle), sans appel de modèle pour
    classer, identique dans le worker, `clientAgent.ts` et le régime `server` (vecteurs : à écrire par
    L17-model+byok, `model-routing.json`, sur la table du §6.4).
-3. **Même fournisseur** que la conversation (sauf l'exception du §6.6, à confirmer : question Q1).
+3. **Fournisseur de la conversation par défaut** ; tout autre fournisseur ou modèle autorisé par l'admin
+   n'est utilisé qu'avec l'**autorisation de l'utilisateur**, demandée par une carte (§6.6, PC140).
 4. **Contrôle au mandataire** : le superviseur refuse tout modèle hors de la liste (§6.7).
 5. **Coût imputé et borné** : tout token compte dans les budgets du tour et de la conversation du
    parent ; le palier le plus cher a son propre plafond (§6.8). Repli défini pour chaque échec (§6.9).
@@ -643,7 +645,7 @@ parent (`low | medium | high`, défaut `medium`), taille estimée du contexte (o
 
 | Usage | Palier choisi |
 |---|---|
-| Tour de l'agent principal | **`main`**, toujours : le modèle choisi par l'utilisateur n'est jamais changé dans son dos (question Q2) |
+| Tour de l'agent principal | **`main`**, toujours : le modèle choisi par l'utilisateur n'est jamais changé dans son dos (PC141) |
 | Compactage (§4.1), titre de conversation | `light` |
 | Enfant `analyst` ou `synco`, `difficulty: low` | `light` |
 | Enfant `analyst` ou `synco`, `difficulty: medium` | `main` |
@@ -654,27 +656,55 @@ parent (`low | medium | high`, défaut `medium`), taille estimée du contexte (o
 - La fenêtre de contexte d'un modèle vient de la configuration du runtime (`[llm.providers.<id>.models]`,
   `context_tokens`) ; inconnue = 32 000 tokens (prudent).
 - Le palier `strong` ne s'applique que s'il reste du plafond `strong` (§6.8) ; sinon `main`.
-- Le parent ne peut **que** donner `difficulty` : il ne nomme jamais un palier ni un modèle (`tier` de L16
-  retiré, §2.2).
+- Sans demande explicite, le parent ne donne que `difficulty` : il ne nomme jamais un palier (`tier` de L16
+  retiré, §2.2). Il peut **demander** un autre fournisseur ou modèle par `spawn_subagent.model` (§6.6) :
+  c'est alors l'utilisateur qui décide, jamais le routeur seul.
 
 ### 6.5 Effort de raisonnement
 
 `light` → `low` ; `main` → `reasoningEffort` de l'org (ou de l'utilisateur, comme aujourd'hui) ;
 `strong` → `high`. Bloc `effort_*` du prompt selon cet effort (§5.2).
 
-### 6.6 Même fournisseur, et l'exception
+### 6.6 Autre fournisseur ou modèle : autorisation de l'utilisateur (PC140)
 
-Tous les paliers appartiennent au **fournisseur de la conversation** : l'utilisateur a choisi à qui il
-envoie ses données (RGPD, sous-traitant attendu). Exception proposée, **non activée sans décision de
-l'utilisateur (Q1)** : un palier peut désigner un fournisseur **auto-hébergé** de l'org (`gateway`, ou
-`custom` marqué `self_hosted = true` dans la configuration du runtime), parce qu'il n'ajoute aucun
-sous-traitant ; jamais un autre fournisseur cloud. Forme réservée : `lightModelId: "gateway:<modèle>"`
-refusé par l'API en v1 (`400 invalid_body`) tant que Q1 n'est pas tranchée.
+Par défaut, tous les paliers appartiennent au **fournisseur de la conversation** (l'utilisateur a choisi
+à qui il envoie ses données). Une sous-tâche **peut** partir vers un autre fournisseur, ou vers un
+modèle autre que celui que donne le routeur, **si l'utilisateur l'autorise** :
+
+1. **Demande** : le parent ajoute à `spawn_subagent` le champ facultatif `model: { provider, modelId }`.
+   Candidats permis : fournisseurs activés pour l'org **et** configurés dans le runtime (`llm-policy`,
+   `[llm.providers.<id>]`), modèle dans la liste de l'admin pour ce fournisseur (`modelId`,
+   `lightModelId`, `strongModelId`) ; jamais un fournisseur personnel (PC143), jamais un nom libre hors
+   liste (refus immédiat `model_not_allowed`, sans carte).
+2. **Autorisation existante ?** Le superviseur cherche une autorisation valide pour
+   `(conversation, utilisateur, fournisseur, modèle)` : `GET /api/runtime/v1/conversations/:sessionId/model-grants`
+   (S+A, 07 §14). Trouvée → l'enfant est lancé sur ce fournisseur (une autorisation `once` est consommée
+   par l'API à la lecture qui la sert, `POST …/model-grants/:id/consume`).
+3. **Sinon, carte de demande** : le parent ouvre l'outil interactif interne `request_model_access`
+   (`awaiting_user`, comme `ask_question`, 08 §1), après la fin de ses autres enfants (08 §5.1 règle 3).
+   La carte dit : « Synco AI voudrait utiliser <fournisseur> / <modèle> pour la sous-tâche « <titre> ».
+   Vos données de cette sous-tâche partiraient chez <fournisseur>. » Choix : **Autoriser une fois**,
+   **Autoriser pour cette conversation**, **Refuser**. Pas de « toujours » en v1 (question Q8). L'appareil
+   écrit l'autorisation par la route **utilisateur** `POST /api/orgs/:orgId/ai/sessions/:sessionId/model-grants`
+   (jamais par le runtime), puis dépose la réponse (`answer`) qui réveille le worker.
+4. **Refus** (ou délai `confirmationTimeoutSecs` dépassé, ou autorisation absente au moment du
+   lancement) → **repli défini** : la sous-tâche part sur le fournisseur de la conversation, palier donné
+   par le routeur (§6.4) ; le résultat de `spawn_subagent` le dit (`modelFallback: "refused"`).
+5. Le mode autonome **ne dispense pas** de la carte : changer de fournisseur est une décision sur les
+   données de l'utilisateur, pas une action sur l'org.
+
+Le parent ne change **jamais** son propre fournisseur ; seule une sous-tâche peut partir ailleurs. En
+régime `server` et `client`, sans sous-agents, le §6.6 est sans objet. Effort et plafonds : ceux du
+palier du modèle autorisé ; tous les tokens restent imputés à la conversation (§6.8).
 
 ### 6.7 Contrôle au mandataire
 
 - Le superviseur tient, pour chaque worker (parent ou enfant), l'ensemble autorisé
   `{ main, light, strong }` du fournisseur de la conversation (issu de `llm-policy`, dédoublonné).
+- Un enfant autorisé sur un **autre fournisseur** (§6.6) reçoit un socket de mandataire **lié à ce seul
+  fournisseur** (URL et clé de la configuration du runtime, comme le parent) et l'ensemble
+  `{ modèle autorisé }` ; le superviseur ne le lance qu'après avoir lu l'autorisation dans l'API
+  (`model_grant_required` sinon). Aucun en-tête ne permet à un worker de choisir son fournisseur.
 - Le mandataire lit `model` dans le corps JSON de `POST /chat/completions` (corps déjà lu en entier,
   ≤ 8 Mio, 10 §4.1) : hors de l'ensemble → **`403 proxy_model_forbidden`** sans appel au fournisseur ;
   corps non JSON ou sans `model` → `400 proxy_model_missing`. `GET /models` reste permis (liste du
@@ -704,9 +734,12 @@ refusé par l'API en v1 (`400 invalid_body`) tant que Q1 n'est pas tranchée.
 | Fournisseur : contexte trop long | **même appel** au palier supérieur dont la fenêtre suffit, sinon compactage |
 | `proxy_model_forbidden` (bug ou worker hostile) | aucun : erreur `tool_failed` pour un enfant, `provider_error` pour le parent ; journal `model_forbidden` |
 | Plafond `strong` atteint | `main` |
+| Autre fournisseur ou modèle refusé, expiré ou sans autorisation (§6.6) | fournisseur de la conversation, palier du routeur (§6.4) |
 
 Le repli rejoue **un appel au fournisseur**, jamais une sous-tâche ni un outil (G6 : aucune relance
-automatique d'un enfant). Jamais de repli vers un autre fournisseur.
+automatique d'un enfant). Jamais de repli **vers** un autre fournisseur sans autorisation (§6.6) ; un
+enfant autorisé ailleurs se replie, en cas d'échec de ce fournisseur, sur le fournisseur de la
+conversation.
 
 ### 6.10 Par régime
 
@@ -731,6 +764,7 @@ automatique d'un enfant). Jamais de repli vers un autre fournisseur.
 | Transcript d'un sous-agent | **nulle part** (mémoire du worker enfant) | — | durée de l'enfant | — |
 | Résumé de compactage | transcript | `CK` | conversation | `ai.sessions` |
 | Souvenirs | `AiMemoryEntry` | `MK` (E2EE) | 1 an sans modification, départ de l'org (D8-4 = B) | **`ai.memory` (nouveau)** |
+| Autorisation d'un autre fournisseur ou modèle (§6.6) | `AiModelGrant` | clair (métadonnées : fournisseur, modèle, portée ; aucun contenu) | une fois, ou vie de la conversation | `ai.sessions` (note) ; cascade avec la conversation |
 | Clé de mémoire | `AiMemoryKey` + entrée de délégation `memory` | FC4 / délégation | vie de la mémoire | **`ai.memoryKeys` (nouveau)** ; `ai.delegations` (existant) |
 | Proposition de souvenir | transcript (appel `propose_memory`) | `CK` | conversation | `ai.sessions` (existant) |
 | Paliers `lightModelId`, `strongModelId` | `aiConfig` de l'org (`AiProviderEntry`) | comme aujourd'hui | vie de l'org | entrée de config existante |

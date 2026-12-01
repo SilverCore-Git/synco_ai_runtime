@@ -132,6 +132,38 @@ Le coffre ne remplace jamais une clé différente déjà ouverte pour le même s
 gardée). Source : `crates/runtime-protocol/src/pipe.rs` (`CreatedKeyMsg`),
 `crates/supervisor/src/workers.rs` (`created_key`, `note_created_thread`), `docs/journal.md` (L07).
 
+### 3.4 Sous-agents : `init` d'enfant, `child_event` (L17-spec, 2026-12-01 ; 15 §2)
+
+**`init`** gagne `role` : `"parent"` (absent = parent, comportement actuel) ou `"child"`. Pour un enfant :
+
+| Champ | Contenu |
+|---|---|
+| `role` | `"child"` |
+| `child` | `{ childId, parentToolCallId, profile, task, input?, refs, maxSteps, maxActions, maxResultBytes }` |
+| `sessionId`, `userId`, `orgId`, `authId`, `leaseEpoch` | ceux du **parent** (`leaseEpoch` du parent, ajouté par le superviseur à chaque `signed_request`) |
+| `llm` | fournisseur de la conversation, `model` choisi par le routeur **du superviseur** (15 §6.4), `tier`, `allowedModels` (15 §6.7), `reasoningEffort` du palier (15 §6.5) |
+| `toolPolicy` | celle du parent, restreinte au profil (15 §2.4 règle 1) |
+| `web`, `cdnRelay` | `web.available` vrai **seulement** pour le profil `web` ; `cdnRelay` seulement pour `synco` si le parent l'a |
+| `limits` | ceux du parent, `maxStepsPerTurn` ramené à 15, `maxTurnDurationSecs` à 600 |
+
+Puis les trames de clés `0x02` : `clés(parent) ∩ clés(refs)` pour `synco` (jamais `conv`, jamais
+`memory`), aucune pour `web` et `analyst`. Le superviseur fait ce tri sur sa propre copie des entrées de la
+délégation ; le worker parent n'envoie jamais de clé.
+
+**`child_event`** (superviseur → worker parent) : `{ childId, kind, … }` avec `kind` ∈
+
+| `kind` | Champs | Sens |
+|---|---|---|
+| `queued` | — | Enfant en file (plafond de simultanés, réserve de places) |
+| `started` | `model`, `tier` | Worker enfant lancé |
+| `delta` | `text` (clair dans le pipe) | Texte produit ; le parent le chiffre sous `CK` dans la trame `subagent` (05 §5.3) |
+| `tool` | `name`, `toolCallId`, `state` (`executing` \| `done` \| `error`), `auto` (bool) | Appel d'outil de l'enfant (noms seulement) |
+| `usage` | `promptTokens`, `completionTokens`, `model`, `tier` | Pour la trame `usage` du parent (`childId`) |
+| `done` | `result` (≤ 16 Kio), `proposals?` (JSON du brouillon validé, ≤ 64 Kio), `header` | Fin normale ; `header` = en-tête neutre écrit par le superviseur (15 §2.6) |
+| `failed` | `code` (`failed` \| `cancelled` \| `budget_exceeded` \| `timeout` \| `subagent_limit`), `header` | Fin anormale ; `header` liste les outils `auto` déjà exécutés |
+
+Le texte des `delta` ne passe que dans le pipe (mémoire) : jamais journalisé (§7), jamais sur disque.
+
 ## 4. Worker → superviseur
 
 | `type` | Champs | Usage |
@@ -154,6 +186,30 @@ Le superviseur limite le débit des `signed_request` (09 §2) et refuse un chemi
 
 **Trame `0x02` du worker** : voir §2.1 (seulement l'annonce d'une clé de salon créée ; autre trame =
 worker tué).
+
+**Amendé par L17-spec (2026-12-01 ; 15 §2)** : nouveaux messages.
+
+| `type` | Émetteur | Champs | Usage |
+|---|---|---|---|
+| `child_spawn` | parent | `childId` (≤ 16, `[a-z0-9]`), `parentToolCallId`, `profile`, `title`, `task`, `refs`, `difficulty`, `input?` | Lancer un enfant ; refus par `child_event failed { code: "subagent_limit" }` au-delà des plafonds (15 §2.5). Un enfant qui envoie `child_spawn` est **tué** (profondeur 1) |
+| `child_cancel` | parent | `childId` | Arrêter un enfant (`cgroup.kill`) |
+| `child_output` | enfant | `kind` (`delta` \| `final`), `text`, `proposals?` | Sortie de l'enfant ; `final` une fois, borné (16 Kio, 64 Kio) |
+
+### 4.4 Liste fermée de l'enfant (L17-spec ; 15 §2.3)
+
+Un worker `role: "child"` est tué (`SIGKILL`, incident journalisé `child_forbidden`, `child_event failed`
+au parent) s'il envoie : `sign_message`, une trame `0x02`, `need_key`, `snapshot`, `inbox_ack`,
+`status`, `child_spawn`. Ses `signed_request` ne passent que vers :
+
+| Méthode et chemin (préfixe `/api/runtime/v1/conversations/<sessionId du parent>`) | Condition |
+|---|---|
+| `GET` des routes de lecture du manifeste (`…/tools/<name>/read`, `…/resources/*`, `…/search-index/*`) | outil de lecture du profil `synco` |
+| `POST …/tools/<name>/execute` | outil du profil, politique effective `auto` lue de la politique d'outils remise à l'enfant ; au plus `maxActions` (10) par enfant ; l'API recontrôle (12 §2) |
+| `POST /api/runtime/v1/tickets/llm` | fournisseur `gateway` seulement |
+
+Tout le reste (`transcript`, `status`, `lease`, `inbox`, `plans*`, `delegations/*`, `e2ee/*`, `memory`)
+→ `child_route_forbidden`. Le chemin exact des lectures suit le manifeste (L14 §6.3) : L17-sub-rt le fige
+dans le code à partir des routes réelles, sans en ajouter d'écriture.
 
 ### 4.1 Relais `signed_request` en parties (révisé après L05, 2026-11-20)
 
@@ -301,6 +357,9 @@ CPU et RAM ne viennent pas du worker : le superviseur les lit dans le cgroup du 
 contient de texte de la conversation, de nom de fichier, d'argument d'outil ni de nom de salon ; seul
 le **nom de l'outil** est autorisé dans un compteur par outil. Le dashboard (L08) n'a accès qu'à ces
 métriques.
+**Amendé par L17-spec (2026-12-01)** : `metrics` porte en plus `byModel: [{ model, tier, promptTokens,
+completionTokens }]` (tokens seulement, PC79) et, pour un enfant, le superviseur rattache ses métriques
+cgroup à la sous-session `childId` du parent (dashboard, 15 §2.7). Aucun contenu.
 **Écart L08** : le worker n'émet **aucun** compteur par outil (seulement les compteurs globaux ci-dessus) ;
 la chronologie du dashboard ne nomme donc pas l'outil (11 §5, question ouverte : 00 §6, Q29 b).
 
@@ -337,6 +396,11 @@ Résultats d'outil `{"error": code}` donnés au modèle (le code n'est pas un `l
 | Code | Cas |
 |---|---|
 | `tool_unavailable_in_runtime` | Outil que le worker ne peut pas exécuter dans son bac à sable : **`create_file`, `create_folder`, `list_documentation`, `read_documentation`, `search_documentation`**. Retirés de la liste d'outils donnée au modèle (`UNAVAILABLE_IN_RUNTIME`), refusés explicitement s'ils sont appelés quand même. `create_file` : le CDN est injoignable du worker ; `create_folder` : aucune route du canal ; documentation : embarquée dans `synco_app` |
+| `invalid_steps` | `update_steps` refusé (15 §1.3) ; rien n'est changé |
+| `subagent_limit` | `spawn_subagent` au-delà des plafonds (15 §2.5) ou politique `subagents` refusée |
+| `child_action_limit` | Enfant : plus de 10 outils `auto` exécutés |
+| `child_route_forbidden` | Enfant : route hors de la liste du §4.4 (l'enfant est tué) |
+| `proxy_model_forbidden` | Modèle hors liste refusé par le mandataire (15 §6.7, 10 §4.1) |
 | `tool_call_unverified` | Reprise : un appel **mutant** `accepted` qui ne correspond pas au `pendingToolCall` déchiffré est clos sans exécution (historique forgé ou illisible) |
 | `invalid_tool_arguments` | Arguments de l'appel illisibles (dont `finish_reason: length`) : aucune exécution |
 | `invalid_upload_ref` | Réponse `upload` dont `ref` n'est pas un identifiant (00 §3.2) |

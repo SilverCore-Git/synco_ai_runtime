@@ -2,7 +2,7 @@
 
 > Statut : **figé par L17-spec (2026-12-01)** après la porte F : D8-1 = C, D8-2 = A, D8-3 = B, D8-4 = B,
 > D8-5 = C, D8-6 = B (PC131 à PC137), fournisseurs IA personnels (PC138, §12), découpage de L17 (PC139,
-> §10), Q1 à Q7 tranchées (PC140 à PC146), configuration de l'org par la conversation (PC147 à PC150,
+> §10), Q1 à Q8 tranchées (PC140 à PC146, PC151), configuration de l'org par la conversation (PC147 à PC150,
 > §13). Aucun code. Les amendements des documents 03, 05, 06, 07, 08, 09 et 10 portent la mention
 > « Amendé par L17-spec » ; vecteurs `prompt-cases.json` et `memory-envelope.json` (vectors/README §8).
 > Le lot de cadrage prévoyait le numéro 12, déjà pris par le plan d'action : ce document est le 15.
@@ -681,15 +681,22 @@ modèle autre que celui que donne le routeur, **si l'utilisateur l'autorise** :
    liste (refus immédiat `model_not_allowed`, sans carte).
 2. **Autorisation existante ?** Le superviseur cherche une autorisation valide pour
    `(conversation, utilisateur, fournisseur, modèle)` : `GET /api/runtime/v1/conversations/:sessionId/model-grants`
-   (S+A, 07 §14). Trouvée → l'enfant est lancé sur ce fournisseur (une autorisation `once` est consommée
+   (S+A, 07 §14), qui rend les accords de **cette conversation** et les accords `always` du propriétaire
+   **dans cette org** pour exactement ce fournisseur et ce modèle. Trouvée → l'enfant est lancé sur ce fournisseur (une autorisation `once` est consommée
    par l'API à la lecture qui la sert, `POST …/model-grants/:id/consume`).
 3. **Sinon, carte de demande** : le parent ouvre l'outil interactif interne `request_model_access`
    (`awaiting_user`, comme `ask_question`, 08 §1), après la fin de ses autres enfants (08 §5.1 règle 3).
    La carte dit : « Synco AI voudrait utiliser <fournisseur> / <modèle> pour la sous-tâche « <titre> ».
    Vos données de cette sous-tâche partiraient chez <fournisseur>. » Choix : **Autoriser une fois**,
-   **Autoriser pour cette conversation**, **Refuser**. Pas de « toujours » en v1 (question Q8). L'appareil
+   **Autoriser pour cette conversation**, **Toujours autoriser** (PC151), **Refuser**. L'appareil
    écrit l'autorisation par la route **utilisateur** `POST /api/orgs/:orgId/ai/sessions/:sessionId/model-grants`
    (jamais par le runtime), puis dépose la réponse (`answer`) qui réveille le worker.
+   **« Toujours autoriser » (PC151)** : accord de portée `always`, par utilisateur et par org, lié à **un**
+   fournisseur et **un** modèle (jamais un autre fournisseur ni un autre modèle du même fournisseur) ;
+   révocable à tout moment dans les réglages IA de l'utilisateur (onglet « Fournisseurs autorisés pour
+   les sous-tâches » : liste, retrait) ; **effacé** si l'admin désactive le fournisseur, retire ce modèle
+   de sa liste ou le bloque (cohérent avec PC145), et au départ de l'org ou à la suppression du compte.
+   Un accord retiré ou effacé n'est plus servi par l'API, donc plus lu par le superviseur.
 4. **Refus** (ou délai `confirmationTimeoutSecs` dépassé, ou autorisation absente au moment du
    lancement) → **repli défini** : la sous-tâche part sur le fournisseur de la conversation, palier donné
    par le routeur (§6.4) ; le résultat de `spawn_subagent` le dit (`modelFallback: "refused"`).
@@ -767,7 +774,7 @@ conversation.
 | Transcript d'un sous-agent | **nulle part** (mémoire du worker enfant) | — | durée de l'enfant | — |
 | Résumé de compactage | transcript | `CK` | conversation | `ai.sessions` |
 | Souvenirs | `AiMemoryEntry` | `MK` (E2EE) | 1 an sans modification, départ de l'org (D8-4 = B) | **`ai.memory` (nouveau)** |
-| Autorisation d'un autre fournisseur ou modèle (§6.6) | `AiModelGrant` | clair (métadonnées : fournisseur, modèle, portée ; aucun contenu) | une fois, ou vie de la conversation | `ai.sessions` (note) ; cascade avec la conversation |
+| Autorisation d'un autre fournisseur ou modèle (§6.6) | `AiModelGrant` | clair (métadonnées : fournisseur, modèle, portée ; aucun contenu) | une fois, vie de la conversation, ou `always` jusqu'à révocation, désactivation du fournisseur ou du modèle par l'admin, départ de l'org (PC151) | **`ai.modelGrants` (nouveau, ref 79)** ; cascade avec la conversation pour `once`/`conversation` |
 | Clé de mémoire | `AiMemoryKey` + entrée de délégation `memory` | FC4 / délégation | vie de la mémoire | **`ai.memoryKeys` (nouveau)** ; `ai.delegations` (existant) |
 | Proposition de souvenir | transcript (appel `propose_memory`) | `CK` | conversation | `ai.sessions` (existant) |
 | Paliers `lightModelId`, `strongModelId` | `aiConfig` de l'org (`AiProviderEntry`) | comme aujourd'hui | vie de l'org | entrée de config existante |
@@ -802,6 +809,7 @@ conversation.
 | L'empreinte du prompt copié dans l'app et le runtime égale celle de la source ; l'assemblage suit `prompt-cases.json` | L17-prompt |
 | Un runtime sans support du `kind` `memory` reste fonctionnel ; `forget-user` efface les entrées `memory` | L17-mem-rt |
 | Un enfant n'est lancé sur un autre fournisseur ou modèle qu'avec une autorisation de l'utilisateur lue dans l'API (`model_grant_required` sinon) ; une autorisation `once` ne sert qu'une fois ; celle d'une autre conversation ou d'un autre utilisateur ne sert pas ; aucune route du runtime ne crée d'autorisation ; refus → repli sur le fournisseur de la conversation | L17-model+byok (API, carte), L17-sub-rt (superviseur, mandataire) |
+| Accord `always` (PC151) : ne couvre que son fournisseur **et** son modèle, dans son org, pour son utilisateur ; révoqué, ou effacé par la désactivation, le retrait du modèle ou le blocage par l'admin, ou par le départ de l'org, il n'est plus servi ni lu par le superviseur | L17-model+byok (API), L17-sub-rt (superviseur) |
 | Blocage ou retrait de l'autorisation d'un fournisseur personnel : `apiKey` effacée dans la même transaction | L17-model+byok |
 | Configuration : un plan dont une action exige une permission que l'utilisateur n'a pas est refusé (`permission_required`) ; la route exécutée refuse aussi | L17-conf |
 | Configuration : aucune action de réglage n'est exécutée sans le clic de l'utilisateur, même en mode autonome et avec « toujours accepter » ; exécutant toujours l'appareil ; aucune route d'écriture des réglages pour le runtime ni un enfant | L17-conf |
@@ -848,7 +856,7 @@ conversation.
     toujours (PC149), section rouge calculée par l'appareil, permission préalable de l'utilisateur. Un
     utilisateur qui coche sans lire reste le risque résiduel.
 13. **Autre fournisseur pour une sous-tâche (PC140)** : la carte de demande interrompt un travail de fond
-    (`awaiting_user`) ; à mesurer en recette, sans « toujours » en v1 (Q8).
+    (`awaiting_user`) ; atténué par « Toujours autoriser » (PC151), révocable.
 
 ---
 
@@ -879,8 +887,8 @@ toujours laissé à l'utilisateur (PC108). Le skill design-taste-frontend sert p
 | Vague | Fichier | Bloc de L17-model+byok | Bloc de L17-mem-api |
 |---|---|---|---|
 | 2 | `synco_api/prisma/schema.prisma` | `model AiPersonalProvider`, `model AiModelGrant` **en fin de fichier** (+ ligne `modelGrants` dans `AiChatSession`) | `model AiMemoryKey`, `model AiMemoryEntry` **juste après `model AiChatArtifact`** |
-| 2 | `synco_api/src/privacy/catalog.ts` | entrée `ai.personalProviders` (**`ref: 78`**) juste après `org.aiKeys` | entrées `ai.memory` (**`ref: 76`**), `ai.memoryKeys` (**`ref: 77`**) juste après `ai.delegations` |
-| 2 | `synco_api/src/services/membershipRevocation.ts`, `src/privacy/accountDeletion.ts` (ou `accountDeletionScope.ts`, selon l'endroit où les suppressions IA vivent), `src/privacy/purgeTasks.ts` | **un seul appel** à `deletePersonalProvidersOf(orgId, userId)`, placé **avant** les appels IA existants (pas de tâche de purge : PC145 efface la clé au retrait) | **un seul appel** à `deleteMemoryOf(orgId, userId)` / tâche `ai.memory` (1 an), placé **après** les appels IA existants |
+| 2 | `synco_api/src/privacy/catalog.ts` | entrées `ai.personalProviders` (**`ref: 78`**) et `ai.modelGrants` (**`ref: 79`**) juste après `org.aiKeys` | entrées `ai.memory` (**`ref: 76`**), `ai.memoryKeys` (**`ref: 77`**) juste après `ai.delegations` |
+| 2 | `synco_api/src/services/membershipRevocation.ts`, `src/privacy/accountDeletion.ts` (ou `accountDeletionScope.ts`, selon l'endroit où les suppressions IA vivent), `src/privacy/purgeTasks.ts` | **un seul appel** à `deletePersonalProvidersOf(orgId, userId)` (qui efface aussi les accords `always`), placé **avant** les appels IA existants (pas de tâche de purge : PC145 efface la clé au retrait) | **un seul appel** à `deleteMemoryOf(orgId, userId)` / tâche `ai.memory` (1 an), placé **après** les appels IA existants |
 
 Aucun `@relation` vers `User` ni `Organization` dans ces blocs (même choix que 07 §10). Seule exception,
 à L17-model+byok : la relation `AiModelGrant` ↔ `AiChatSession` (une ligne `modelGrants` dans
@@ -926,17 +934,14 @@ Vague 5 : `conversation/**` de l'app est à L17-sub-app pour le seul fichier nou
 | Q6 Retrait de l'autorisation | effacement à 30 j | **Clés effacées tout de suite** (retrait ou blocage), simple information au membre (§12.6) | PC145 |
 | Q7 Défaut des nouvelles politiques | `all` / `none` | **`none`** pour `subagents`, `agent_memory`, `personal_ai_providers` | PC146 |
 | — Configuration de l'org par la conversation | — | §13 ; sous-lot L17-conf en vague 3 | PC147 à PC150 |
+| Q8 « Toujours autoriser » un autre fournisseur | non en v1 | **Oui**, révocable, lié au fournisseur et au modèle (§6.6) | PC151 |
 
 Le texte des questions posées au fondateur (L16) est conservé dans l'historique git de ce document
 (`c21a342`).
 
 ### 11.1 Questions restantes pour l'utilisateur (L17-spec)
 
-Q1 à Q7 sont tranchées (tableau ci-dessus). Reste :
-
-| # | Question | Recommandation |
-|---|---|---|
-| Q8 | La carte « autre fournisseur ou modèle » (§6.6) doit-elle proposer « **Toujours autoriser** ce fournisseur » (autorisation durable dans les réglages de l'utilisateur, hors conversation) ? | **Non en v1** : « une fois » ou « pour cette conversation » seulement ; une autorisation durable enverrait des données chez un autre fournisseur sans que l'utilisateur le revoie. À rouvrir si la carte gêne le travail de fond (recette) |
+Aucune : Q1 à Q8 sont tranchées (tableau ci-dessus).
 
 ---
 

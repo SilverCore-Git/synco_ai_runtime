@@ -119,6 +119,16 @@ impl PinStore {
         Ok(())
     }
 
+    /// Efface l'épingle d'un utilisateur et écrit ; `true` s'il y en avait une. La clé sera de nouveau
+    /// épinglée à la prochaine vue (TOFU).
+    pub fn forget_user(&mut self, user_id: &str) -> Result<bool> {
+        if self.file.users.remove(user_id).is_none() {
+            return Ok(false);
+        }
+        self.save()?;
+        Ok(true)
+    }
+
     /// Épingle d'un utilisateur.
     #[must_use]
     pub fn get(&self, user_id: &str) -> Option<&UserPin> {

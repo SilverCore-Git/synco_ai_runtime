@@ -40,11 +40,11 @@ pub struct Repair {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Stored {
-    thread_id: String,
-    user_id: String,
-    delegation_id: String,
-    at: u64,
+pub(crate) struct Stored {
+    pub(crate) thread_id: String,
+    pub(crate) user_id: String,
+    pub(crate) delegation_id: String,
+    pub(crate) at: u64,
 }
 
 /// Résultat d'un ajout.

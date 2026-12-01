@@ -262,6 +262,27 @@ impl AuthStore {
         sessions
     }
 
+    /// Autorisations d'un utilisateur.
+    #[must_use]
+    pub fn count_user(&self, user_id: &str) -> usize {
+        self.map.values().filter(|a| a.user_id == user_id).count()
+    }
+
+    /// Retire celles d'un utilisateur et écrit, en **propageant** l'échec d'écriture (outil
+    /// `privacy forget-user`) ; renvoie leur nombre.
+    pub fn forget_user(&mut self, user_id: &str) -> Result<usize> {
+        let n = self.count_user(user_id);
+        if n == 0 {
+            return Ok(0);
+        }
+        self.map.retain(|_, a| a.user_id != user_id);
+        if let Some(path) = &self.path {
+            let bytes = serde_json::to_vec_pretty(&self.map).map_err(|_| Error::Io("sérialisation".into()))?;
+            crate::seal::write_atomic(path, &bytes)?;
+        }
+        Ok(n)
+    }
+
     /// Tout oublier (désappairage).
     pub fn clear(&mut self) {
         if !self.map.is_empty() {

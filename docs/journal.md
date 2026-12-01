@@ -1728,3 +1728,18 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   actuel (PC119), LiveKit sous la version servie et sortie du retiré, avertissement « ancienne clé » (PC120).
 - **Vérifié** : `cargo fmt --all --check`, `clippy --workspace --all-targets -D warnings`, `cargo test --workspace`, bac à
   sable hôte (`aller_retour_avec_bac_a_sable`), test croisé `read-from-worker.ts` avec l'app du lot : OK.
+
+## 2026-12-01 — R8 : `privacy forget-user` et doc « données du runtime »
+
+**Branche** : `syncoai/R8-forget-user`. Spécification : C2 §2.7 (ligne 72), §12, §13 (R8).
+
+- **Commande** `synco-ai-runtime privacy forget-user <userId> [--dry-run]` (`privacy.rs`) : efface les lignes de
+  `dashboard/history-*.jsonl`, `authorizations.json`, `user-pins.json`, `member-rsa-pins.json` (actives et archivées),
+  `created_threads.json` et `envelope_repairs.json` (scellés, MAC refait). Rapport en nombres, jamais de contenu.
+- **Superviseur en marche** : nouveau verrou `state.lock` (`flock`, `state_lock.rs`) tenu par `run` ; l'effacement le prend et
+  refuse tant que le superviseur tourne (pas d'interface d'admin locale). `--dry-run` reste possible (lecture seule).
+- **Doc** : `docs/donnees-du-runtime.md` (inventaire, durées, procédure, conséquence TOFU).
+- **Écarts** : `run` refuse désormais de démarrer si un autre superviseur tient déjà le répertoire d'état. Les `*.rejected` ne
+  sont pas effacés (signalés). Une ligne d'historique illisible qui cite l'identifiant est retirée par prudence.
+- **Tests** : effacement complet, autres utilisateurs intacts, dry-run sans effet, idempotence, superviseur en marche, fichier
+  scellé altéré, identifiant invalide, clés manquantes, analyse des arguments, verrou.

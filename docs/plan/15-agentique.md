@@ -2,7 +2,8 @@
 
 > Statut : **figé par L17-spec (2026-12-01)** après la porte F : D8-1 = C, D8-2 = A, D8-3 = B, D8-4 = B,
 > D8-5 = C, D8-6 = B (PC131 à PC137), fournisseurs IA personnels (PC138, §12), découpage de L17 (PC139,
-> §10). Aucun code. Les amendements des documents 03, 05, 06, 07, 08, 09 et 10 portent la mention
+> §10), Q1 à Q7 tranchées (PC140 à PC146), configuration de l'org par la conversation (PC147 à PC150,
+> §13). Aucun code. Les amendements des documents 03, 05, 06, 07, 08, 09 et 10 portent la mention
 > « Amendé par L17-spec » ; vecteurs `prompt-cases.json` et `memory-envelope.json` (vectors/README §8).
 > Le lot de cadrage prévoyait le numéro 12, déjà pris par le plan d'action : ce document est le 15.
 >
@@ -22,6 +23,7 @@
 | 5 | Prompt système | **Une source** (blocs nommés) dans `synco_api`, compilée en JSON versionné et **copiée** dans l'app et le runtime (comme les vecteurs de test) ; le runtime ne reçoit jamais son prompt du serveur à l'exécution. Retrait du prompt hérité `getSystemPrompt`. |
 | 6 | Choix du modèle | **Choix automatique par Synco selon la difficulté** (D8-5 = C, PC136) pour les **sous-tâches seulement** (PC141) : routeur **déterministe** (aucun appel de modèle pour décider) parmi une **liste bornée par l'admin** (paliers `light`, `main`, `strong` par fournisseur), sur le fournisseur de la conversation ; un **autre fournisseur ou modèle** demandé par l'agent exige l'**autorisation de l'utilisateur** (carte de demande, PC140) ; le mandataire refuse tout modèle non autorisé ; tokens imputés à la conversation ; repli défini (§6). |
 | 7 | Fournisseurs personnels | Si l'admin l'autorise (politique `personal_ai_providers`), un membre ajoute ses propres fournisseurs ; clé chiffrée côté serveur comme les clés de l'org ; avertissement si cloud ; liste et blocage dans les réglages Synco AI de l'org (PC138, §12). Pas en régime `runtime` en v1 (D1). |
+| 8 | Configuration par la conversation | L'agent lit les réglages et **propose** tout changement (modules, réglages, fournisseurs, politiques IA, mode autonome) dans un plan exécuté par l'appareil, **toujours validé**, même en mode autonome ; seulement avec la permission de l'utilisateur ; hausse des pouvoirs en rouge ; clés par carte sécurisée, jamais au modèle (PC147-PC150, §13). |
 
 Contraintes respectées partout : E2EE (l'API ne voit que du chiffré ou des métadonnées), sous-agent ⊆
 parent, rien d'exécuté sans accord hors mode autonome (un sous-agent ne modifie l'org que par les mêmes
@@ -557,6 +559,7 @@ Les trois textes divergent déjà (ordre des blocs, phrase `create_file`, bloc c
   | 8 | `plan_mode` / `autonomous_mode` | parent, régime `runtime`, mandat `plan` / `auto` |
   | 9 | `background` | parent, régime `runtime` |
   | 10 | `subagents` | parent, régime `runtime`, sous-agents permis (politique `subagents` et `maxSubagentsPerTurn` > 0) |
+| 10 b | `org_config` | parent (configuration par la conversation, §13 : jamais demander une clé, proposer `*.key.set`) |
   | 11 | `references` | parent (références cliquables) |
   | 12 | `resources` | parent, au moins une ressource épinglée |
   | 13 | `dm_excerpt` | parent, au moins un extrait de MP dans la conversation (§3.6) |
@@ -798,6 +801,12 @@ conversation.
 | Souvenirs effacés à 1 an sans modification, au départ de l'org, à la suppression du compte | L17-mem-api |
 | L'empreinte du prompt copié dans l'app et le runtime égale celle de la source ; l'assemblage suit `prompt-cases.json` | L17-prompt |
 | Un runtime sans support du `kind` `memory` reste fonctionnel ; `forget-user` efface les entrées `memory` | L17-mem-rt |
+| Un enfant n'est lancé sur un autre fournisseur ou modèle qu'avec une autorisation de l'utilisateur lue dans l'API (`model_grant_required` sinon) ; une autorisation `once` ne sert qu'une fois ; celle d'une autre conversation ou d'un autre utilisateur ne sert pas ; aucune route du runtime ne crée d'autorisation ; refus → repli sur le fournisseur de la conversation | L17-model+byok (API, carte), L17-sub-rt (superviseur, mandataire) |
+| Blocage ou retrait de l'autorisation d'un fournisseur personnel : `apiKey` effacée dans la même transaction | L17-model+byok |
+| Configuration : un plan dont une action exige une permission que l'utilisateur n'a pas est refusé (`permission_required`) ; la route exécutée refuse aussi | L17-conf |
+| Configuration : aucune action de réglage n'est exécutée sans le clic de l'utilisateur, même en mode autonome et avec « toujours accepter » ; exécutant toujours l'appareil ; aucune route d'écriture des réglages pour le runtime ni un enfant | L17-conf |
+| Configuration : une clé n'apparaît jamais dans le transcript, la boîte, le plan, un résultat, le runtime, ni un journal ; un `apiKey` dans les arguments d'une action → `plan_invalid` ; une clé collée dans le chat n'est pas envoyée | L17-conf |
+| Configuration : toute hausse de pouvoir (liste du §13.3) est affichée dans la section rouge, calculée depuis l'état courant relu par l'appareil | L17-conf |
 
 ---
 
@@ -834,6 +843,12 @@ conversation.
 11. **Fournisseurs personnels et D1** : un fournisseur personnel ne sert pas en arrière-plan, parce que
     `Organization.aiProviderKeys` n'est jamais lu pour le mode runtime et qu'aucune clé ne passe de
     l'API au runtime (D1 = A). L'étendre au runtime rouvrirait D1 (tranché : non en v1, PC143).
+12. **Configuration par la conversation (PC147)** : l'agent peut proposer d'élargir ses propres pouvoirs
+    (accès web, mode autonome, sous-agents). Bornes : exécution par l'appareil seulement, validation
+    toujours (PC149), section rouge calculée par l'appareil, permission préalable de l'utilisateur. Un
+    utilisateur qui coche sans lire reste le risque résiduel.
+13. **Autre fournisseur pour une sous-tâche (PC140)** : la carte de demande interrompt un travail de fond
+    (`awaiting_user`) ; à mesurer en recette, sans « toujours » en v1 (Q8).
 
 ---
 
@@ -848,10 +863,11 @@ toujours laissé à l'utilisateur (PC108). Le skill design-taste-frontend sert p
 |---|---|---|---|---|---|---|
 | 1 | **L17-spec** | Ce document, amendements 03–10, vecteurs `prompt-cases.json`, `memory-envelope.json`, résumé API | runtime `docs/plan/*`, `docs/journal.md` ; api `vibe/features/SYNCOAI_AGENTIQUE_FEATURE.md`, `vibe/session_log.md` | Opus | orchestrateur | non |
 | 2 | **L17-prompt** | Source unique des blocs (§5.2), générateur, copies app/runtime, tests d'empreinte et de `prompt-cases.json` ; suppression du prompt hérité ; bloc confidentialité réécrit | api `src/ai/prompt/**` (nouveau), `src/utils/aiPrompt.ts`, `src/services/ai/aiTurnRunner.ts` (appel du prompt seulement), `package.json` (script `ai:prompt`) ; app `src/services/agent/clientAgentPrompt.ts`, `src/services/agent/prompt/**` (nouveau) ; runtime `crates/worker/src/prompt.rs`, `crates/worker/assets/prompt-blocks.json` | Sonnet | **Opus** (texte du prompt) | non |
-| 2 | **L17-model+byok** (un seul agent) | Paliers et routeur (§6), `llm-policy` avec paliers, contrôle `model` au mandataire, `model`/`tier` dans `usage` et les métriques ; fournisseurs personnels (§12) : modèle, routes, politique `personal_ai_providers`, activation des politiques `subagents` et `agent_memory`, écrans membre et admin | api `src/services/ai/orgAiConfig.ts`, `src/routes/aiChat.ts`, `src/routes/aiProxy.ts`, `src/routes/runtimeInternal/runtime.ts` (`llm-policy`), `src/services/aiRuntime/featurePolicyContract.ts`, `src/services/ai/personalProviders.ts` + `src/routes/aiPersonalProviders.ts` (nouveaux), `src/services/orgService.ts` ; **bloc `AiPersonalProvider`** de `schema.prisma`, **entrée `ai.personalProviders`** de `catalog.ts` ; app `src/services/aiProviders.ts`, `src/services/aiFeaturePolicies.ts`, `src/views/OrgSpace/views/settings/views/AISettings.vue` et `components/AiProviderCard.vue`, `components/PersonalProvidersAdmin.vue` (nouveau), `src/components/windows/aiSettings/PersonalProvidersTab.vue` (nouveau) ; runtime `crates/runtime-protocol/src/api.rs` (`PolicyProvider`), `crates/supervisor/src/sandbox/proxy.rs`, `crates/worker/src/llm.rs`, `crates/worker/src/metrics.rs`, `crates/worker/src/model_router.rs` (nouveau) | Opus (ou Sonnet + revue) | **Opus** (mandataire, clés, droits admin) | **oui** (`AiPersonalProvider`) |
+| 2 | **L17-model+byok** (un seul agent) | Paliers et routeur (§6), `llm-policy` avec paliers, contrôle `model` au mandataire, `model`/`tier` dans `usage` et les métriques ; fournisseurs personnels (§12) : modèle, routes, politique `personal_ai_providers`, activation des politiques `subagents` et `agent_memory`, écrans membre et admin | api `src/services/ai/orgAiConfig.ts`, `src/routes/aiChat.ts`, `src/routes/aiProxy.ts`, `src/routes/runtimeInternal/runtime.ts` (`llm-policy`), `src/services/aiRuntime/featurePolicyContract.ts`, `src/services/ai/personalProviders.ts` + `src/routes/aiPersonalProviders.ts` + `src/routes/aiModelGrants.ts` + `src/routes/runtimeInternal/modelGrants.ts` (nouveaux, 07 §14), `src/services/orgService.ts` ; **bloc `AiPersonalProvider`** de `schema.prisma`, **entrée `ai.personalProviders`** de `catalog.ts` ; app `src/services/aiProviders.ts`, `src/services/aiFeaturePolicies.ts`, `src/views/OrgSpace/views/settings/views/AISettings.vue` et `components/AiProviderCard.vue`, `components/PersonalProvidersAdmin.vue` (nouveau), `src/components/windows/aiSettings/PersonalProvidersTab.vue`, `src/components/ai/ModelAccessCard.vue` (nouveaux, carte de 15 §6.6) ; runtime `crates/runtime-protocol/src/api.rs` (`PolicyProvider`), `crates/supervisor/src/sandbox/proxy.rs`, `crates/worker/src/llm.rs`, `crates/worker/src/metrics.rs`, `crates/worker/src/model_router.rs` (nouveau), `crates/worker/src/tools/agent.rs` (`request_model_access`) | Opus (ou Sonnet + revue) | **Opus** (mandataire, clés, droits admin) | **oui** (`AiPersonalProvider`, `AiModelGrant`) |
 | 2 | **L17-mem-api** | `AiMemoryKey`, `AiMemoryEntry` (07 §12), routes utilisateur et runtime, `kind` `memory` dans les délégations, purge (1 an), effacement au départ de l'org et à la suppression du compte, catalogue, export | api `src/services/ai/memory/**` + `src/routes/aiMemory.ts` + `src/routes/runtimeInternal/memory.ts` (nouveaux), `src/services/aiRuntime/delegationService.ts` (liste des `kind`), `src/services/ai/memory/memoryLifecycle.ts` (nouveau : effacement au départ, à la suppression du compte, purge) ; **blocs `AiMemoryKey`/`AiMemoryEntry`** de `schema.prisma`, **entrées `ai.memory`, `ai.memoryKeys`** de `catalog.ts` | Sonnet | **Opus sécurité** (enveloppe, AAD, droits) | **oui** |
-| 3 | **L17-steps+ctx** | `update_steps` (worker, `clientAgent.ts`, régime `server`), trame `steps`, carte et dock ; compactage (runtime et local), évènement `compaction` | runtime `crates/worker/src/agent/**` (boucle, compactage), `crates/worker/src/tools/agent.rs`, `crates/worker/src/history.rs` ; app `src/services/agent/clientAgent.ts`, `src/services/agent/clientAgentTranscript.ts`, `src/components/agentDock/**`, `src/components/ai/StepsCard.vue` (nouveau) ; api `src/services/ai/tools/agent.ts` (manifeste `update_steps`), `src/services/ai/aiTurnRunner.ts` | Sonnet | Opus (compactage) | non |
-| 3 | **L17-res** | Ressources (§3) : `contextRefs` étendu (20), sélecteurs `@` et « Joindre » paginés, fiches, `read_resource`, `search_in_resource` (index chiffré, lots de 500) ; extrait de MP (§3.6) | runtime `crates/worker/src/tools/search.rs`, `crates/worker/src/tools/resources.rs` (nouveau), `crates/worker/src/tools/mod.rs` (enregistrement), `crates/runtime-protocol/src/client.rs` (boîte : `attachments`), `crates/supervisor/src/client_ws.rs` (`ready.caps`) ; app `src/services/aiRuntime/conversation/**`, `src/components/ai/ResourcePicker.vue`, `src/components/ai/DmExcerptWarning.vue` (nouveaux), `src/services/AIService.ts` ; api `src/services/ai/tools/resources.ts` (nouveau : `read_resource`, `search_in_resource`), `src/services/ai/toolRegistry.ts` (enregistrement), `src/services/aiRuntime/conversationValidation.ts` (boîte), `src/privacy/catalog.ts` (**note** de `ai.sessions` seulement) | Sonnet | **Opus sécurité** (P5, droits à la lecture, MP) | non |
+| 3 | **L17-steps+ctx** | `update_steps` (worker, `clientAgent.ts`, régime `server`), trame `steps`, carte et dock ; compactage (runtime et local), évènement `compaction` | runtime `crates/worker/src/agent/**` (boucle, compactage), `crates/worker/src/tools/agent.rs`, `crates/worker/src/history.rs` ; app `src/services/agent/clientAgent.ts`, `src/services/agent/clientAgentTranscript.ts`, `src/components/agentDock/AgentDockColumn.vue` (ligne « étape 3/7 »), `src/components/ai/StepsCard.vue` (nouveau), `src/components/ai/results/resultRegistry.ts` (montage de la carte) ; api `src/services/ai/tools/agent.ts` (manifeste `update_steps`), `src/services/ai/aiTurnRunner.ts` | Sonnet | Opus (compactage) | non |
+| 3 | **L17-res** | Ressources (§3) : `contextRefs` étendu (20), sélecteurs `@` et « Joindre » paginés, fiches, `read_resource`, `search_in_resource` (index chiffré, lots de 500) ; extrait de MP (§3.6) | runtime `crates/worker/src/tools/search.rs`, `crates/worker/src/tools/search/resources.rs` (nouveau sous-module déclaré dans `search.rs`, sans toucher `tools/mod.rs`), `crates/runtime-protocol/src/client.rs` (boîte : `attachments`), `crates/supervisor/src/client_ws.rs` (`ready.caps`) ; app `src/services/aiRuntime/conversation/**`, `src/components/ai/ResourcePicker.vue`, `src/components/ai/DmExcerptWarning.vue` (nouveaux), composeurs `src/views/OrgSpace/views/OrgAI.vue` et `src/components/agentDock/AgentDockPanel.vue` (montage du sélecteur ; partagés avec L17-conf, tableau ci-dessous) ; api `src/services/ai/tools/search.ts` (ajout de `read_resource`, `search_in_resource` au domaine déjà enregistré), `src/services/aiRuntime/conversationValidation.ts` (boîte), `src/privacy/catalog.ts` (**note** de `ai.sessions` seulement) | Sonnet | **Opus sécurité** (P5, droits à la lecture, MP) | non |
+| 3 | **L17-conf** | Configuration de l'org par la conversation (§13) : `read_org_settings`, `kind` de réglage exécutés par l'appareil, permission au dépôt du plan, section rouge des hausses, cartes de saisie sécurisée des clés, détection de clé collée, bloc `org_config` du prompt (texte), vecteurs `org-config-kinds.json` et `secret-paste-cases.json`, mise à jour du catalogue L14 (G6, I3, EX-4, EX-5) | api `src/services/ai/tools/orgConfig.ts` (nouveau), `src/services/ai/toolRegistry.ts`, `src/services/aiRuntime/actionPlanSchemas.ts`, `src/services/aiRuntime/actionPlanService.ts` (permission au dépôt), `src/ai/prompt/blocks.ts` (bloc `org_config` seulement), `vibe/features/SYNCOAI_TOOLS_CATALOGUE.md` ; app `src/services/aiRuntime/planKinds/org.*.ts`, `personal_provider.*.ts`, `ai.self.opt_in.ts`, `planKinds/registry.ts`, `src/services/aiRuntime/plan/PlanCard.vue`, `plan/powerRaise.ts` (nouveau), `plan/deviceActions.ts`, `src/components/ai/SecretKeyCard.vue`, `src/services/agent/secretPasteGuard.ts` (nouveaux), composeurs `OrgAI.vue` et `AgentDockPanel.vue` (un appel au garde, tableau ci-dessous) ; runtime `crates/worker/src/tools/org_config.rs` (nouveau), `crates/worker/src/tools/mod.rs`, `crates/synco-e2ee/src/plan.rs`, `crates/worker/src/plan.rs` (nouveaux `kind`, exécutant appareil) ; vecteurs `docs/plan/vectors/org-config-kinds.json`, `secret-paste-cases.json` | **Opus** | **Opus sécurité** (PC150) | non |
 | 4 | **L17-sub-rt** | Superviseur : `child_spawn`, profils, clés et outils, liste fermée de routes, règle des deux, plafonds, file équitable, cgroup enfant, compteur de budget partagé, `child_event` ; worker : `spawn_subagent`, rôle enfant, `proposals` ; trame `subagent` ; manifeste (`mayMutate`) | runtime `crates/supervisor/src/workers.rs`, `launcher.rs`, `runtime.rs`, `sandbox/cgroup.rs`, `sandbox/policy.rs`, `sandbox/proxy.rs` (compteur partagé), `crates/supervisor/src/children.rs` (nouveau), `crates/runtime-protocol/src/pipe.rs`, `crates/worker/src/agent/**`, `crates/worker/src/tools/agent.rs` ; api `src/services/ai/toolSpec.ts` (`mayMutate`), `src/services/ai/tools/agent.ts` | **Opus** | **Opus sécurité** + tests d'invariants §8 | non |
 | 5 | **L17-sub-app** | Cartes « Sous-tâche », flux en direct, actions des enfants, statistiques, dashboard runtime (sous-sessions) | app `src/components/ai/SubtaskCard.vue` (nouveau), `src/services/aiRuntime/conversation/**` (trame `subagent` : **fichier** `subagentFrames.ts` nouveau seulement), `src/services/aiUsageStats.ts`, `src/components/windows/aiSettings/StatsTab.vue` ; runtime `crates/supervisor/src/dashboard/**` | Sonnet | Sonnet | non |
 | 5 | **L17-mem-app** | Génération et enveloppe de `MK`, onglet « Mémoire », carte `propose_memory`, injection en local et en régime `server`, « Mes données » | app `src/services/aiMemory/**` (nouveau), `src/components/windows/aiSettings/MemoryTab.vue` (nouveau), `src/components/windows/AiSettings.vue`, `src/assets/utils/keyPinning.ts` (contexte `aimem:`), `src/services/agent/memoryInjection.ts` (nouveau), `src/services/agent/clientAgent.ts` (point d'injection), page « Mes données » (vue R6) | Sonnet | **Opus** (crypto) | non |
@@ -873,10 +889,19 @@ sur ces fichiers (au plus deux lignes adjacentes) se résout à la main, en gard
 (il active `subagents`, `agent_memory`, `personal_ai_providers`) ; L17-mem-api appelle
 `isFeatureAllowed(…, 'agent_memory')`, déjà typé (`PolicyFeature` inclut les réservées).
 
-Vague 3 : L17-steps+ctx et L17-res ne partagent aucun fichier (`agent/**`, `tools/agent.rs` du worker et
-`tools/agent.ts` de l'API pour l'un ; `tools/resources.rs`, `tools/mod.rs`, `search.rs`,
-`tools/resources.ts`, `toolRegistry.ts` pour l'autre ; `aiTurnRunner.ts` au seul L17-steps+ctx ;
-`catalog.ts` au seul L17-res). Vague 5 : `conversation/**` de l'app est à L17-sub-app pour le seul fichier nouveau
+Vague 3 : L17-steps+ctx, L17-res et L17-conf (PC150) : `agent/**`, `tools/agent.rs` du worker,
+`tools/agent.ts` de l'API, `aiTurnRunner.ts`, `AgentDockColumn.vue`, `resultRegistry.ts` à L17-steps+ctx ;
+`search.rs` (+ `search/resources.rs`), `tools/search.ts`, `conversation/**`, `catalog.ts` à L17-res ;
+`tools/mod.rs`, `toolRegistry.ts`, `planKinds/**`, `plan/**`, `actionPlan*`, `plan.rs`, `blocks.ts` à
+L17-conf. Seuls fichiers partagés : les deux composeurs, en ajouts disjoints :
+
+| Vague | Fichier | Bloc de L17-res | Bloc de L17-conf |
+|---|---|---|---|
+| 3 | `synco_app/src/views/OrgSpace/views/OrgAI.vue`, `src/components/agentDock/AgentDockPanel.vue` | import et montage de `ResourcePicker` (gabarit, bouton « Joindre », `@`) | **un** import et **un** appel `guardSecretPaste(text)` en tête de la fonction d'envoi (`sendMessage` d'`OrgAI.vue`, envoi du panneau), avant tout autre traitement |
+
+L'orchestrateur fusionne L17-res puis L17-conf.
+
+Vague 5 : `conversation/**` de l'app est à L17-sub-app pour le seul fichier nouveau
 `subagentFrames.ts` ; L17-mem-app n'y touche pas.
 
 ---
@@ -893,24 +918,25 @@ Vague 3 : L17-steps+ctx et L17-res ne partagent aucun fichier (`agent/**`, `tool
 | D8-6 MP joint à une conversation de fond ? | A refusé | **B** : copié par l'appareil après avertissement (§3.6) | PC137 |
 | — Fournisseurs IA personnels | — | ajout par le membre si l'admin l'autorise (§12) | PC138 |
 | — Découpage de L17 | — | §10 | PC139 |
+| Q1 Sous-tâche vers un autre fournisseur | auto-hébergé seulement | **Tout fournisseur autorisé par l'utilisateur**, sur demande par carte ; refus = repli (§6.6) | PC140 |
+| Q2 Choix automatique pour le tour principal | non | **Non** (§6.4) | PC141 |
+| Q3 Prévenir l'autre personne d'un MP copié | non en v1 | **Non en v1**, décrit sur « Mes données » (§3.6) | PC142 |
+| Q4 Fournisseurs personnels en arrière-plan | non en v1 | **Non en v1** (§12.5) | PC143 |
+| Q5 Stockage des fournisseurs personnels | table dédiée | **Table dédiée**, même chiffrement de champ (§12.3) | PC144 |
+| Q6 Retrait de l'autorisation | effacement à 30 j | **Clés effacées tout de suite** (retrait ou blocage), simple information au membre (§12.6) | PC145 |
+| Q7 Défaut des nouvelles politiques | `all` / `none` | **`none`** pour `subagents`, `agent_memory`, `personal_ai_providers` | PC146 |
+| — Configuration de l'org par la conversation | — | §13 ; sous-lot L17-conf en vague 3 | PC147 à PC150 |
 
 Le texte des questions posées au fondateur (L16) est conservé dans l'historique git de ce document
 (`c21a342`).
 
 ### 11.1 Questions restantes pour l'utilisateur (L17-spec)
 
-Points que L17-spec n'a pas tranchés parce qu'ils engagent un choix de produit ; chaque sous-lot
-applique la recommandation tant que la question n'est pas tranchée, sauf Q1 (rien n'est activé).
+Q1 à Q7 sont tranchées (tableau ci-dessus). Reste :
 
 | # | Question | Recommandation |
 |---|---|---|
-| Q1 | Le choix automatique du modèle peut-il envoyer une sous-tâche vers un **autre fournisseur** que celui de la conversation ? | **Seulement vers un fournisseur auto-hébergé** de l'org (passerelle, serveur `custom` déclaré auto-hébergé par le runtime), jamais vers un autre cloud ; en attendant : même fournisseur strict (§6.6) |
-| Q2 | Le choix automatique s'applique-t-il aussi au **tour principal** (pas seulement aux sous-tâches) ? | **Non** : le modèle choisi par l'utilisateur sert au tour principal ; Synco choisit pour les sous-tâches, le compactage et les titres (§6.4) |
-| Q3 | Prévenir l'**autre personne** quand un MP est copié dans une conversation Synco AI ? | **Non en v1** : avertissement à chaque jointure, extrait borné et figé ; une notification révélerait l'usage de l'IA par l'utilisateur sans protéger le contenu déjà copié |
-| Q4 | Les **fournisseurs personnels** en arrière-plan (régime `runtime`) ? | **Non en v1** : D1 maintenu (aucune clé de l'API vers le runtime) ; en arrière-plan, les fournisseurs de l'org configurés dans le runtime |
-| Q5 | Stockage des fournisseurs personnels : table dédiée `AiPersonalProvider` (clé en chiffrement de champ, comme `aiProviderKeys`) **ou** littéralement dans `Organization.aiProviderKeys` ? | **Table dédiée**, même chiffrement et même format d'entrée : un champ unique par org grossirait avec 1 000 membres et serait réécrit à chaque ajout (courses) ; la liste admin paginée et le blocage par ligne en ont besoin |
-| Q6 | Retrait de l'autorisation (politique repassée à « personne » ou membre retiré de la liste) : effacer les clés personnelles **tout de suite** ou après un délai ? | **Inutilisables tout de suite, effacées après 30 jours** (une erreur de réglage de l'admin ne fait pas ressaisir 1 000 clés ; PC50 : effacement dès que ce n'est plus utile, délai court et annoncé) |
-| Q7 | Valeur par défaut des politiques `subagents` et `agent_memory` (jusqu'ici réservées) ? | **`all`** pour les deux (fonctions sans baisse de sécurité nette : garde-fous §2, mémoire explicite) ; `personal_ai_providers` : **`none`** (PC138 : « si l'admin l'autorise ») |
+| Q8 | La carte « autre fournisseur ou modèle » (§6.6) doit-elle proposer « **Toujours autoriser** ce fournisseur » (autorisation durable dans les réglages de l'utilisateur, hors conversation) ? | **Non en v1** : « une fois » ou « pour cette conversation » seulement ; une autorisation durable enverrait des données chez un autre fournisseur sans que l'utilisateur le revoie. À rouvrir si la carte gêne le travail de fond (recette) |
 
 ---
 
@@ -1024,3 +1050,109 @@ les montre sous « Mes fournisseurs », séparés de ceux de l'org.
 - `ai.sessions` : note « avec un fournisseur personnel, le fournisseur choisi par le membre reçoit la
   conversation » ; souvenirs et extraits de MP injectés le suivent.
 - « Mes données » : ligne « Vos fournisseurs IA personnels » (quoi, pourquoi, jusqu'à quand, supprimer).
+
+## 13. Configuration de l'org par la conversation (PC147 à PC150)
+
+### 13.1 Ce que c'est
+
+L'utilisateur demande à Synco AI de régler l'org (« active le module Agenda », « ouvre l'accès web à
+l'équipe support », « ajoute Mistral avec un modèle économique »). L'agent lit les réglages, prépare les
+changements **dans un plan d'action**, et l'utilisateur les valide sur son appareil. Périmètre (PC147) :
+**tout** ce que l'utilisateur pourrait régler lui-même à l'écran — modules, réglages généraux,
+fournisseurs IA de l'org et leurs paliers, politiques IA (accès web, sous-agents, mémoire, fournisseurs
+personnels, mode autonome, mode runtime, « toujours accepter »), politique runtime (plafonds, `toolPolicy`,
+durée de délégation), ses propres fournisseurs personnels et ses propres activations (mode autonome,
+accès web) — **seulement si l'utilisateur a déjà la permission correspondante**.
+
+### 13.2 Outils et types d'action
+
+- **Lecture** : `read_org_settings({ sections? })` (outil `server`, non mutant, tous régimes) : réglages
+  que l'utilisateur peut lire, **jamais une clé** (seulement `hasApiKey`), avec ses droits
+  `canEdit: { general, modules, ai, personalProviders, selfOptIn }` pour que l'agent ne propose pas ce
+  qui serait refusé. Politiques : mode et **nombre** de membres de la liste, membres par recherche
+  paginée seulement (≥ 1 000 membres).
+- **Modification** : uniquement par `propose_actions`, avec de nouveaux `kind` (12 §4, liste fermée
+  amendée), **tous exécutés par l'appareil** (phase d'appareil, 12 §8.2), jamais par l'agent :
+
+| `kind` | Arguments (bornés, stricts) | Route exécutée par l'appareil | Permission |
+|---|---|---|---|
+| `org.settings.update` | champs généraux de la liste blanche (nom, description, fuseau, langue…) | `PATCH /orgs/:orgId` | `ORG_GENERAL` |
+| `org.modules.update` | `{ modules: { <module>: bool } }` | `PATCH /orgs/:orgId/config` (modules) | `ORG_GENERAL` |
+| `org.ai.config.update` | fournisseurs (`enabled`, `modelId`, `lightModelId`, `strongModelId`, `endpointUrl`, `gatewayUrl`), `defaultProvider`, `reasoningEffort`, `personalProviders.allowedKinds`, `runtime` (`enabled`, `maxDelegationDays`, `toolPolicy`, `limits`) ; **aucun champ de clé** (`apiKey` → `plan_invalid`) | `PATCH /orgs/:orgId/config` (`aiConfig`) | `ORG_AI` (ou propriétaire) |
+| `org.ai.policy.update` | `{ feature, mode?, addMemberIds?, removeMemberIds? }` (≤ 100 membres par action) | routes de 12 §12.3 | `ORG_AI` (ou propriétaire) |
+| `org.ai.key.set` | `{ provider }` (jamais la clé) | carte de saisie sécurisée → `PATCH /orgs/:orgId/config` (§13.4) | `ORG_AI` (ou propriétaire) |
+| `org.ai.personal_provider.block` | `{ providerId, blocked }` | 07 §13 | `ORG_AI` (ou propriétaire) |
+| `personal_provider.upsert` / `.delete` | type, libellé, modèle, paliers, adresse ; **sans clé** | 07 §13 ; avertissement de 15 §12.4 affiché dans la carte | politique `personal_ai_providers` |
+| `personal_provider.key.set` | `{ providerId }` | carte de saisie sécurisée → `PATCH …/personal-providers/:id` | propriétaire de la ligne |
+| `ai.self.opt_in` | `{ feature: autonomous_mode \| web_access, enabled }` | avertissement habituel (12 §11.3) puis `PUT/DELETE …/me/:feature/opt-in` ; pour `autonomous_mode`, nouvelle délégation signée par l'appareil | politique de la fonctionnalité |
+
+Tous ces `kind` sont **sensibles** (12 §4.1) : jamais `auto`, jamais « toujours accepter », jamais
+précochés, cochés un par un (PC86) ; l'exécutant est **toujours l'appareil**, dans les deux modes.
+
+### 13.3 Garde-fous
+
+1. **Permission préalable (PC147)** : l'API refuse au dépôt (`POST …/plans`) un plan dont une action exige
+   une permission que le propriétaire n'a pas (`403 permission_required`, numéro de l'action), l'appareil
+   recontrôle à l'affichage, et la route exécutée fait foi. Un agent ne gagne **jamais** une permission
+   par ce chemin : il ne peut proposer que ce que l'utilisateur pourrait faire à l'écran.
+2. **Toujours validé (PC149)** : même en mode autonome, même avec « toujours accepter », même pour une
+   baisse de pouvoir : aucune de ces actions n'est exécutée sans le clic de l'utilisateur sur la carte du
+   plan. L'agent n'a aucune route d'écriture de ces réglages (liste du runtime, 04 §4 ; enfants, 06 §4.4).
+3. **Hausse des pouvoirs de l'agent signalée à part (PC147)** : l'appareil compare l'état **courant**
+   (relu par lui, jamais tiré du plan) à l'état qui résulterait de l'action ; toute hausse apparaît dans
+   une section **rouge** distincte de la carte, « Ceci augmente ce que Synco AI peut faire », avec une
+   phrase par effet. Liste fermée des hausses :
+
+   | Hausse | Exemples |
+   |---|---|
+   | Politique élargie | `none` → `list`/`all`, membres ajoutés, pour `autonomous_mode`, `web_access`, `subagents`, `agent_memory`, `personal_ai_providers`, `runtime_mode`, `tool_auto_accept` |
+   | Activation personnelle | `ai.self.opt_in` qui active `autonomous_mode` ou `web_access` |
+   | Outil assoupli | `toolPolicy` `deny` → `ask` → `auto` |
+   | Runtime élargi | `runtime.enabled` vrai, `maxDelegationDays` ou tout plafond de `limits` relevé (dont `maxSubagentsPerTurn`, `maxStrongTokensPerTurn`, délais d'attente) |
+   | Module activé | nouveaux outils pour l'agent sur ce module |
+| Données vers un nouveau destinataire | fournisseur activé, `defaultProvider` changé, `strongModelId` posé, `allowedKinds` élargi, clé posée (`*.key.set`), fournisseur personnel ajouté ou débloqué |
+
+   Une action qui baisse un pouvoir n'est pas rouge. Règles figées dans un vecteur écrit par L17-conf
+   (`org-config-kinds.json` : validation, permission, hausse).
+4. **Clés jamais au modèle (PC148)** : voir §13.4.
+5. **Sous-agents** : aucun de ces `kind` n'est exécutable par un enfant ; un enfant peut les mettre dans
+   `proposals` (15 §2.4 règle 6), le parent les reprend, l'utilisateur valide.
+
+### 13.4 Clés d'API : saisie sécurisée, jamais dans la conversation (PC148)
+
+- `org.ai.key.set` / `personal_provider.key.set` ouvrent, à l'exécution par l'appareil, une **carte de
+  saisie sécurisée** (champ masqué, sans historique, sans collage vers le chat) ; l'app envoie la clé
+  **directement à l'API** par la route de réglage ; la clé ne passe **jamais** par le modèle, le
+  transcript, la boîte, le plan, le résultat de phase (`{ "keySet": true }` seulement), le runtime, un
+  journal. La valeur est effacée de la mémoire du composant après l'envoi.
+- **Clé collée dans le chat** : avant tout envoi d'un message à l'IA (tous régimes), l'app la détecte
+  (`secretPasteGuard.ts` : préfixes `sk-`, `sk-proj-`, `AIza…`, jetons longs à forte entropie, liste et
+  vecteurs `secret-paste-cases.json` écrits par L17-conf), **masque** la zone, **n'envoie pas** le
+  message, et propose la carte sécurisée (si l'utilisateur en a le droit). Pas de « envoyer quand même ».
+- Le prompt (bloc `org_config`, 15 §5.2) interdit à l'agent de demander une clé dans la conversation et
+  lui dit de proposer `*.key.set`.
+
+### 13.5 Régimes
+
+Lecture et plan dans les trois régimes où le plan existe : `runtime` (plan d'action, 12) ; `server` et
+`client` : la confirmation existante, avec la même carte et la même section rouge (l'exécutant reste
+l'appareil). Les cartes sécurisées et la détection de clé vivent dans l'app, donc partout.
+
+### 13.6 Ce qui change dans le catalogue L14
+
+- **EX-5** (`PATCH /orgs/:id/config`) est **levée** : couverte par `org.modules.update`,
+  `org.ai.config.update`, `org.ai.key.set`, exécutés par l'appareil après validation ; les clés passent par
+  la carte sécurisée (le motif (a) « contient des secrets » est traité par §13.4).
+- **EX-4** est **levée pour la partie politiques d'org IA et adhésion au mode autonome** (I3) :
+  `org.ai.policy.update`, `ai.self.opt_in` ; le motif (b) « l'agent ne doit jamais régler ses propres
+  pouvoirs » est remplacé par : il ne fait que **proposer**, chaque hausse est signalée en rouge et validée
+  par l'utilisateur (PC147, PC149). Le reste d'EX-4 (runtimes, appairage, délégations, tickets, montages,
+  lecture d'autres conversations) reste exclu.
+- Le fichier `synco_api/vibe/features/SYNCOAI_TOOLS_CATALOGUE.md` est mis à jour par **L17-conf** (lignes
+  G6, I3, EX-4, EX-5), avec le code.
+
+### 13.7 RGPD
+
+Aucune donnée nouvelle : plans et résultats dans le transcript (`CK`), réglages là où ils vivent déjà,
+journal des politiques existant (`AiFeaturePolicyEvent`), clés comme aujourd'hui (`aiProviderKeys`,
+`AiPersonalProvider.apiKey`).

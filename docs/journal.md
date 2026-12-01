@@ -1787,3 +1787,7 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   collée) ; 12 §4.2 bis ; EX-5 et EX-4 (politiques) levées ; bloc `org_config` (`prompt-cases.json`, 22 blocs) ;
   sous-lot L17-conf en vague 3 (fichiers partagés : deux composeurs, ajouts disjoints).
 - Question restante : Q8 (« toujours autoriser » un autre fournisseur ; recommandé : non en v1).
+- **PC151** (Q8, 2026-12-01) : la carte propose aussi « Toujours autoriser » ; `AiModelGrant` gagne la portée
+  `always` (`sessionId` nul, `orgId`, lié au fournisseur et au modèle), liste et révocation dans les réglages IA,
+  effacée à la désactivation, au retrait du modèle ou au blocage par l'admin et au départ de l'org ; catalogue
+  `ai.modelGrants` (ref 79), « Mes données » (15 §6.6, 07 §14, 12 §4.2 bis). Plus aucune question ouverte.

@@ -749,12 +749,14 @@ de l'org (explicites, pas de `@relation`), blocage et retrait de l'autorisation 
 ```prisma
 model AiModelGrant {
   id         String    @id @default(uuid())
-  sessionId  String
-  session    AiChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  orgId      String
   userId     String
+  /// null pour scope = 'always' (PC151) ; sinon conversation de l'accord
+  sessionId  String?
+  session    AiChatSession? @relation(fields: [sessionId], references: [id], onDelete: Cascade)
   provider   String
   modelId    String
-  /// 'once' | 'conversation'
+  /// 'once' | 'conversation' | 'always'
   scope      String
   /// toolCallId de la carte request_model_access
   toolCallId String
@@ -762,6 +764,7 @@ model AiModelGrant {
   createdAt  DateTime  @default(now())
 
   @@index([sessionId])
+  @@index([orgId, userId, provider, modelId])
   @@map("ai_model_grants")
 }
 ```
@@ -773,9 +776,24 @@ existant ; seule modification d'un modèle existant par L17-model+byok).
 |---|---|---|---|
 | `POST /api/orgs/:orgId/ai/sessions/:sessionId/model-grants` | **propriétaire** de la conversation (appareil) | `{ provider, modelId, scope, toolCallId }` → `201 { id }` ; fournisseur activé pour l'org, modèle dans la liste de l'admin pour ce fournisseur | `400 invalid_body`, `403 model_not_allowed`, `404` |
 | `DELETE …/model-grants/:id` | propriétaire | retrait (réglage « Autorisations de cette conversation ») | `404` |
+| `GET /api/orgs/:orgId/ai/model-grants` | l'utilisateur | ses accords `always` dans l'org : `{ grants: [{ id, provider, modelId, createdAt }] }` (réglages IA) | — |
+| `DELETE /api/orgs/:orgId/ai/model-grants/:id` | l'utilisateur | révocation d'un accord `always` → `204` | `404` |
 | `GET /api/runtime/v1/conversations/:sessionId/model-grants` | runtime (S+A) | autorisations non consommées : `{ grants: [{ id, provider, modelId, scope }] }` | `403` (autorisation de session) |
 | `POST /api/runtime/v1/conversations/:sessionId/model-grants/:id/consume` | runtime (S+A) | `scope = once` : `consumedAt` posé dans un `updateMany` conditionné à `consumedAt = null` → `200` ; déjà consommée → `409 grant_consumed` | `404` |
 
+**PC151** : `POST …/sessions/:sessionId/model-grants` accepte `scope: "always"` (la ligne est écrite avec
+`sessionId = null`, `orgId`, `userId`). La lecture runtime rend les accords de la conversation **et** les
+accords `always` du propriétaire dans l'org, filtrés sur `provider` **et** `modelId` exacts. Effacement
+des `always` : révocation par l'utilisateur ; dans la même transaction que l'écriture d'`aiConfig` qui
+désactive le fournisseur ou retire ce modèle de la liste (`lightModelId`, `strongModelId`, `modelId`), ou
+qui le bloque (y compris par `org.ai.config.update`, 12 §4.2 bis) ; départ de l'org, suppression du
+compte et de l'org (explicites).
+
 Aucune route du runtime ne **crée** une autorisation. Métadonnées seulement (aucun contenu) ;
-effacement avec la conversation (cascade) ; catalogue : note dans `ai.sessions`.
+`once`/`conversation` effacées avec la conversation (cascade). Catalogue : entrée **`ai.modelGrants`**
+(`ref: 79`, thème `ai`, `personal: 'pseudonymous'`, `protection: ['clear']`, durée « jusqu'à révocation ou
+fin de la conversation », effacement anticipé : révocation, désactivation du fournisseur ou du modèle par
+l'admin, départ de l'org, suppression du compte ; `export: 'metadata'` ; sous-traitants : fournisseurs
+autorisés). « Mes données » : ligne « Fournisseurs autorisés pour vos sous-tâches » (quoi, pourquoi,
+jusqu'à quand, retirer).
 

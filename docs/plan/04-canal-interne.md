@@ -282,6 +282,11 @@ réveille le runtime si la conversation repasse `queued` (`afterWorkerWrite`,
 la mémoire n'existe côté runtime. `GET /llm-policy` (§4.1) porte les paliers et
 `runtime.limits.maxSubagentsPerTurn` / `maxStrongTokensPerTurn` (07 §6). Un worker enfant n'atteint que
 la liste fermée de 06 §4.4.
+**PC140** : `GET …/conversations/:sessionId/model-grants` et `POST …/model-grants/:id/consume` (S+A,
+07 §14) : lecture et consommation des autorisations d'un autre fournisseur ou modèle, écrites par
+l'appareil de l'utilisateur ; aucune route du runtime n'en crée. **PC147-PC149** : aucune route du runtime
+n'écrit les réglages de l'org (config, politiques, fournisseurs, opt-in) ; ils ne sont modifiés que par
+l'appareil, après validation (12 §4.2 bis).
 
 ### 4.3 Données E2EE de l'org (dans le périmètre de la délégation) (révisé après L03c, 2026-11-20 ; après L03d, 2026-11-21)
 

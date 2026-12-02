@@ -529,6 +529,161 @@ pub struct Init {
     /// absent = ancien superviseur ou aucune délégation, aucun message autonome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_id: Option<String>,
+    /// Rôle du worker (06 §3.4, L17-sub-rt) : absent = `parent` (comportement antérieur).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<WorkerRole>,
+    /// Sous-tâche d'un worker `role: "child"` (06 §3.4) ; absente pour un parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<ChildInit>,
+}
+
+/// Rôle d'un worker (06 §3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerRole {
+    /// Agent principal d'une conversation.
+    Parent,
+    /// Sous-agent (15 §2) : ni `CK`, ni `MK`, liste fermée de routes (06 §4.4).
+    Child,
+}
+
+/// Profil d'un sous-agent (15 §2.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChildProfile {
+    /// Outils Synco du parent (hors exclusions), clés des `refs`, pas de web.
+    Synco,
+    /// `web_search` / `web_fetch` seulement, aucune clé.
+    Web,
+    /// Aucun outil, aucune clé : analyse d'un texte fourni.
+    Analyst,
+}
+
+impl ChildProfile {
+    /// Nom.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Synco => "synco",
+            Self::Web => "web",
+            Self::Analyst => "analyst",
+        }
+    }
+}
+
+/// Champ `child` de l'`init` d'un enfant (06 §3.4). Tout est **choisi par le superviseur** : profil et
+/// `refs` relus de la demande du parent, plafonds, palier et ensemble de modèles autorisés.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ChildInit {
+    /// Identifiant de l'enfant (`[a-z0-9]`, ≤ 16).
+    pub child_id: String,
+    /// Appel `spawn_subagent` du parent.
+    pub parent_tool_call_id: String,
+    /// Profil.
+    pub profile: ChildProfile,
+    /// Sous-tâche (≤ 4 000 caractères).
+    pub task: String,
+    /// Texte fourni (`analyst` seulement, ≤ 32 Kio).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// Ressources de la sous-tâche (`thread:<id>`, `space:<id>`…).
+    pub refs: Vec<String>,
+    /// Appels au fournisseur au plus (15).
+    pub max_steps: u64,
+    /// Outils `auto` mutants exécutés au plus (10).
+    pub max_actions: u64,
+    /// Taille maximale du résultat (16 Kio).
+    pub max_result_bytes: u64,
+    /// Palier choisi par le routeur du superviseur (`light`, `main`, `strong`), ou `null` pour un modèle autorisé
+    /// explicitement par l'utilisateur (15 §6.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    /// Modèles que le mandataire laissera passer (15 §6.7) : informatif, le mandataire fait foi.
+    pub allowed_models: Vec<String>,
+}
+
+/// `child_spawn` (worker parent → superviseur, 06 §4, 15 §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ChildSpawnMsg {
+    /// Identifiant choisi par le parent (`[a-z0-9]`, ≤ 16), unique dans le worker.
+    pub child_id: String,
+    /// Appel `spawn_subagent`.
+    pub parent_tool_call_id: String,
+    /// Profil demandé.
+    pub profile: ChildProfile,
+    /// Titre affiché (≤ 80 caractères).
+    pub title: String,
+    /// Sous-tâche (≤ 4 000 caractères).
+    pub task: String,
+    /// Ressources (≤ 20).
+    #[serde(default)]
+    pub refs: Vec<String>,
+    /// `low`, `medium`, `high` (défaut `medium`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<String>,
+    /// Texte fourni (`analyst` seulement, ≤ 32 Kio).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// Autre fournisseur ou modèle (15 §6.6) : exige une autorisation de l'utilisateur lue dans l'API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ChildModel>,
+}
+
+/// Fournisseur et modèle demandés pour un enfant (15 §6.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ChildModel {
+    /// Fournisseur (`openai`, `mistral`…).
+    pub provider: String,
+    /// Modèle.
+    pub model_id: String,
+}
+
+/// `child_cancel` (worker parent → superviseur).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ChildCancelMsg {
+    /// Enfant.
+    pub child_id: String,
+}
+
+/// Genre d'une sortie d'enfant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChildOutputKind {
+    /// Texte en cours.
+    Delta,
+    /// Résultat final (une fois).
+    Final,
+}
+
+/// `child_output` (worker enfant → superviseur, 06 §4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ChildOutputMsg {
+    /// `delta` ou `final`.
+    pub kind: ChildOutputKind,
+    /// Texte.
+    pub text: String,
+    /// Actions proposées (brouillon validé par le worker enfant, `final` seulement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposals: Option<Value>,
+}
+
+/// `child_event` (superviseur → worker parent, 06 §3.4). Champs selon `kind` ; le texte des `delta` ne passe que dans
+/// le pipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ChildEventMsg {
+    /// Enfant.
+    pub child_id: String,
+    /// `queued`, `started`, `delta`, `tool`, `usage`, `done`, `failed`.
+    pub kind: String,
+    /// Champs du genre (`model`, `tier`, `text`, `name`, `state`, `result`, `proposals`, `header`, `code`…).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, Value>,
 }
 
 /// Outils web d'un worker (06 §3, 10 §4.2) : `available` = socket `web` monté (bail `webAllowed` et
@@ -587,6 +742,8 @@ pub enum SupervisorMsg {
     CreatedKey(CreatedKeyMsg),
     /// Réponse à `sign_message` (L15-rt, 12 §4.3).
     MessageSignature(MessageSignatureMsg),
+    /// Évènement d'un enfant, vers son parent (L17-sub-rt, 06 §3.4).
+    ChildEvent(ChildEventMsg),
 }
 
 /// Messages autonomes qu'un worker peut faire signer par le superviseur au cours de sa vie (L15-rt) ;
@@ -888,6 +1045,12 @@ pub enum WorkerMsg {
     Snapshot(SnapshotMsg),
     /// Signature `csk` d'un message autonome (L15-rt).
     SignMessage(SignMessageReq),
+    /// Lancer un enfant (parent seulement ; un enfant qui l'envoie est tué).
+    ChildSpawn(ChildSpawnMsg),
+    /// Arrêter un enfant (parent seulement).
+    ChildCancel(ChildCancelMsg),
+    /// Sortie d'un enfant (enfant seulement).
+    ChildOutput(ChildOutputMsg),
 }
 
 /// `ready`.
@@ -1212,6 +1375,28 @@ mod tests {
         }
         drop(a);
         assert_eq!(read_frame(&mut b).await.unwrap_err(), PipeError::Closed);
+    }
+
+    #[test]
+    fn trames_des_enfants() {
+        let spawn = r#"{"type":"child_spawn","childId":"c1","parentToolCallId":"call_1","profile":"synco","title":"t","task":"x","refs":["thread:t1"]}"#;
+        let WorkerMsg::ChildSpawn(m) = decode_json::<WorkerMsg>(spawn.as_bytes()).unwrap() else { panic!() };
+        assert_eq!(m.profile, ChildProfile::Synco);
+        assert!(m.model.is_none() && m.difficulty.is_none());
+        // `tier` retiré (15 §2.2) : désérialisation stricte.
+        let tier = spawn.replace(r#""refs""#, r#""tier":"strong","refs""#);
+        assert!(decode_json::<WorkerMsg>(tier.as_bytes()).is_err());
+        assert!(decode_json::<WorkerMsg>(spawn.replace("synco", "reader").as_bytes()).is_err());
+        let ev = SupervisorMsg::ChildEvent(ChildEventMsg {
+            child_id: "c1".into(),
+            kind: "queued".into(),
+            fields: BTreeMap::new(),
+        });
+        let json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(json, r#"{"type":"child_event","childId":"c1","kind":"queued"}"#);
+        assert_eq!(decode_json::<SupervisorMsg>(json.as_bytes()).unwrap(), ev);
+        let out = r#"{"type":"child_output","kind":"final","text":"ok"}"#;
+        assert!(matches!(decode_json::<WorkerMsg>(out.as_bytes()).unwrap(), WorkerMsg::ChildOutput(_)));
     }
 
     #[test]

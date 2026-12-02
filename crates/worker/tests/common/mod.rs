@@ -1085,6 +1085,8 @@ pub fn init(epoch: u64) -> Init {
         web: None,
         cdn_relay: false,
         delegation_id: None,
+        role: None,
+        child: None,
     }
 }
 

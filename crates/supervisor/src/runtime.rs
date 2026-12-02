@@ -82,6 +82,8 @@ pub struct Runtime {
     pub repair_wake: Notify,
     /// Journaux à débit limité des réparations (rafale de trames).
     pub(crate) repair_log: std::sync::Mutex<crate::repairs::LogGate>,
+    /// Sous-agents (15 §2) : parents, enfants lancés, file équitable. Verrou `std` pris **après** `state`.
+    pub children: std::sync::Mutex<crate::children::Registry>,
 }
 
 impl core::fmt::Debug for Runtime {
@@ -133,6 +135,7 @@ impl Runtime {
             api_connected: std::sync::atomic::AtomicBool::new(false),
             repair_wake: Notify::new(),
             repair_log: std::sync::Mutex::new(crate::repairs::LogGate::default()),
+            children: std::sync::Mutex::new(crate::children::Registry::default()),
         })
     }
 
@@ -696,37 +699,16 @@ impl Runtime {
         let mut keys = st.vault.keys_for_conversation(user_id, session_id, now_secs()).ok_or("init_unavailable")?;
         let policy = st.policy.as_ref();
         let provider_id = policy.and_then(|p| p.default_provider.clone()).unwrap_or_else(|| "custom".to_owned());
-        let provider = match provider_id.as_str() {
-            "openai" => LlmProvider::Openai,
-            "mistral" => LlmProvider::Mistral,
-            "gemini" => LlmProvider::Gemini,
-            "anthropic" => LlmProvider::Anthropic,
-            "gateway" => LlmProvider::Gateway,
-            "custom" => LlmProvider::Custom,
-            _ => return Err("llm_provider_not_configured"),
-        };
+        let (provider, base_url) = self.provider_base_url(policy, &provider_id)?;
         let entry = policy.and_then(|p| p.providers.iter().find(|x| x.id == provider_id));
         let configured = self.config.llm.providers.get(&provider_id);
-        let base_url = if provider == LlmProvider::Gateway {
-            let url = configured
-                .and_then(|c| c.base_url.clone())
-                .or_else(|| entry.and_then(|e| e.gateway_url.clone()))
-                .ok_or("llm_provider_not_configured")?;
-            if configured.and_then(|c| c.base_url.as_ref()).is_none()
-                && !crate::sandbox::proxy::gateway_url_allowed(&url)
-            {
-                return Err("llm_gateway_url_refused");
-            }
-            url
-        } else {
-            configured.and_then(|c| c.base_url.clone()).ok_or("llm_provider_not_configured")?
-        };
         let route = Some(LlmRoute {
             provider: provider_id.clone(),
             base_url: base_url.clone(),
             budget: crate::launcher::LlmBudget::default(),
             // 15 §6.7 : seuls les modèles listés par l'admin pour le fournisseur de la conversation.
             allowed_models: entry.map(PolicyProvider::allowed_models).unwrap_or_default().into(),
+            meters: Vec::new(),
         });
         let pricing = configured.and_then(|c| match (c.input_eur_per_mtok, c.output_eur_per_mtok) {
             (Some(i), Some(o)) => Some(Pricing { input_per_m_tok: i, output_per_m_tok: o }),
@@ -786,9 +768,66 @@ impl Runtime {
             cdn_relay: false,
             // Auteur `rt1:` des messages autonomes (12 §4.3) ; `sign_message` revérifie la délégation courante.
             delegation_id: st.vault.get(user_id).filter(|d| d.exp() > now_secs()).map(|d| d.delegation_id().to_owned()),
+            role: None,
+            child: None,
         };
-        let route = route.map(|r| LlmRoute { budget: crate::launcher::LlmBudget::from_limits(&init.limits), ..r });
+        // Compteur de la conversation (15 §2.5, §6.8, 10 §4.1) : partagé avec les routes des enfants de ce worker, qui
+        // n'ouvrent pas de budget neuf.
+        let l = &init.limits;
+        let conversation = crate::launcher::TokenMeter::new(
+            "proxy_token_budget",
+            l.max_tokens_per_turn,
+            l.max_tokens_per_conversation,
+            l.max_turn_duration_secs,
+        );
+        let route = route.map(|r| LlmRoute {
+            budget: crate::launcher::LlmBudget::from_limits(&init.limits),
+            meters: vec![conversation],
+            ..r
+        });
         Ok((init, keys, route))
+    }
+
+    /// Fournisseur nommé, `None` s'il est inconnu.
+    #[must_use]
+    pub fn provider_enum(provider_id: &str) -> Option<LlmProvider> {
+        Some(match provider_id {
+            "openai" => LlmProvider::Openai,
+            "mistral" => LlmProvider::Mistral,
+            "gemini" => LlmProvider::Gemini,
+            "anthropic" => LlmProvider::Anthropic,
+            "gateway" => LlmProvider::Gateway,
+            "custom" => LlmProvider::Custom,
+            _ => return None,
+        })
+    }
+
+    /// URL de base d'un fournisseur (B1) : celle de la configuration du runtime ; pour `gateway` seulement, l'URL
+    /// publique `https` de la politique quand la configuration n'en donne pas. Sert au parent et aux enfants
+    /// (15 §6.7 : un enfant autorisé sur un autre fournisseur suit les mêmes règles).
+    pub(crate) fn provider_base_url(
+        &self,
+        policy: Option<&LlmPolicy>,
+        provider_id: &str,
+    ) -> Result<(LlmProvider, String), &'static str> {
+        let provider = Self::provider_enum(provider_id).ok_or("llm_provider_not_configured")?;
+        let entry = policy.and_then(|p| p.providers.iter().find(|x| x.id == provider_id));
+        let configured = self.config.llm.providers.get(provider_id);
+        let base_url = if provider == LlmProvider::Gateway {
+            let url = configured
+                .and_then(|c| c.base_url.clone())
+                .or_else(|| entry.and_then(|e| e.gateway_url.clone()))
+                .ok_or("llm_provider_not_configured")?;
+            if configured.and_then(|c| c.base_url.as_ref()).is_none()
+                && !crate::sandbox::proxy::gateway_url_allowed(&url)
+            {
+                return Err("llm_gateway_url_refused");
+            }
+            url
+        } else {
+            configured.and_then(|c| c.base_url.clone()).ok_or("llm_provider_not_configured")?
+        };
+        Ok((provider, base_url))
     }
 
     /// Réglages des plans d'action du worker (12 §3.2, §8.7, §10.3) : mode du mandat **vérifié** de la

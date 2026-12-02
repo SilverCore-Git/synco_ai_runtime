@@ -16,6 +16,7 @@
 
 pub mod api;
 pub mod app;
+pub mod children;
 pub mod cli;
 pub mod client_ws;
 pub mod clock;

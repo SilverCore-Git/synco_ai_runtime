@@ -118,6 +118,18 @@ pub struct MockState {
     pub authorizations_omitted: Vec<String>,
     /// `GET /llm-policy` remplacé (défaut : `openai`, `gpt-test`).
     pub policy: Option<Value>,
+    /// `features` du bail (`{ webAllowed, subagentsAllowed }`) ; `Null` : absent.
+    pub lease_features: Value,
+    /// Manifeste servi par `GET /conversations/:id/tools` (absent : 404).
+    pub tools: Option<Value>,
+    /// Outils exécutés (`POST …/tools/:name/execute`), dans l'ordre.
+    pub executed: Vec<String>,
+    /// Accords de modèle servis au runtime (`GET …/model-grants`).
+    pub model_grants: Vec<Value>,
+    /// Accords consommés (`POST …/model-grants/:id/consume`).
+    pub consumed_grants: Vec<String>,
+    /// Salon de chaque message servi par `GET /e2ee/messages/:id`.
+    pub message_threads: BTreeMap<String, String>,
 }
 
 pub struct MockApi {
@@ -371,6 +383,11 @@ async fn channel(
             axum::Json(json!({ "items": page, "nextCursor": next })).into_response()
         }
         ("GET", ["e2ee", "members", "keys"]) => axum::Json(json!({ "members": st.members })).into_response(),
+        ("GET", ["e2ee", "threads", _, "messages"]) => axum::Json(json!({ "messages": [] })).into_response(),
+        ("GET", ["e2ee", "messages", id]) => {
+            let thread = st.message_threads.get(*id).cloned().unwrap_or_default();
+            axum::Json(json!({ "message": { "id": id, "threadId": thread }, "replies": [] })).into_response()
+        }
         ("GET", ["users", id, "sign-key"]) => match st.sign_keys.get(*id) {
             Some(k) => {
                 let chain = st.transitions.get(*id).cloned().unwrap_or_default();
@@ -416,6 +433,12 @@ async fn channel(
                 st.auth_failures.push(format!("{m} {path}"));
                 return error(403, "auth_invalid");
             }
+            let st = &mut *st;
+            let st_features = st.lease_features.clone();
+            let st_tools = st.tools.clone();
+            let st_executed = &mut st.executed;
+            let st_grants = st.model_grants.clone();
+            let st_consumed = &mut st.consumed_grants;
             let conv = st.conversations.get_mut(&sid).unwrap();
             match (m, rest) {
                 ("GET", []) => axum::Json(json!({
@@ -429,8 +452,31 @@ async fn channel(
                         conv.lease_epoch += 1;
                         conv.lease_released = false;
                     }
-                    axum::Json(json!({ "leaseEpoch": conv.lease_epoch, "expiresAt": "2030-01-01T00:00:00.000Z" }))
-                        .into_response()
+                    let mut lease = json!({ "leaseEpoch": conv.lease_epoch, "expiresAt": "2030-01-01T00:00:00.000Z" });
+                    if !st_features.is_null() {
+                        lease["features"] = st_features.clone();
+                    }
+                    axum::Json(lease).into_response()
+                }
+                ("GET", ["tools"]) if st_tools.is_some() => axum::Json(st_tools.clone().unwrap()).into_response(),
+                ("POST", ["tools", name, "execute"]) => {
+                    st_executed.push((*name).to_owned());
+                    axum::Json(json!({ "ok": true, "data": { "done": name } })).into_response()
+                }
+                ("GET", ["model-grants"]) => {
+                    let grants: Vec<Value> = st_grants
+                        .iter()
+                        .filter(|g| !st_consumed.iter().any(|c| Some(c.as_str()) == g["id"].as_str()))
+                        .cloned()
+                        .collect();
+                    axum::Json(json!({ "grants": grants })).into_response()
+                }
+                ("POST", ["model-grants", id, "consume"]) => {
+                    if st_consumed.iter().any(|c| c == id) {
+                        return error(409, "grant_consumed");
+                    }
+                    st_consumed.push((*id).to_owned());
+                    axum::Json(json!({ "ok": true })).into_response()
                 }
                 ("DELETE", ["lease"]) => {
                     conv.lease_released = true;

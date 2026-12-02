@@ -247,6 +247,8 @@ async fn reader<S: AsyncRead + Send>(mut rd: ReadHalf<S>, inner: Arc<Inner>, ctl
                     break;
                 }
             }
+            // Évènements d'enfants (L17-sub-rt) : consommés par `spawn_subagent` (lot L17-sub-rt-2) ; ignorés d'ici là.
+            SupervisorMsg::ChildEvent(_) => {}
             // `init` / `start` répétés : violation du protocole.
             SupervisorMsg::Init(_) | SupervisorMsg::Start(_) => break,
         }

@@ -3021,3 +3021,665 @@ async fn cles_rsa_bornes_org_et_concurrence() {
     }
     synco_ai_runtime::app::shutdown(&rt).await;
 }
+
+// ---------------------------------------------------------------------------
+// Sous-agents, côté superviseur (L17-sub-rt-1, 15 §2, 06 §3.4, §4.4) : parent et enfants scriptés
+// ---------------------------------------------------------------------------
+
+use runtime_protocol::pipe::{ChildEventMsg, ChildProfile, ChildSpawnMsg, KeyKind, WorkerRole};
+
+#[derive(Default, Clone)]
+struct ChildSeen {
+    init: Option<wire::Init>,
+    keys: Vec<(KeyKind, String)>,
+    /// Réponses reçues (statut, code relais, corps).
+    responses: Vec<(u16, Option<String>, String)>,
+    /// L'enfant a obtenu une réponse APRÈS une action interdite (ne doit jamais arriver).
+    survived: bool,
+    /// Tâche de l'enfant terminée ou interrompue (tué).
+    closed: bool,
+    /// Rang de son `WorkerSpec` dans `Lab::specs`.
+    spec: usize,
+}
+
+#[derive(Default)]
+struct Lab {
+    specs: Vec<WorkerSpec>,
+    events: Vec<ChildEventMsg>,
+    children: BTreeMap<String, ChildSeen>,
+    cmds: Option<tokio::sync::mpsc::UnboundedReceiver<WorkerMsg>>,
+}
+
+type SharedLab = Arc<std::sync::Mutex<Lab>>;
+
+struct LabLauncher(SharedLab);
+
+/// Marque l'enfant `closed` quand sa tâche s'arrête, y compris interrompue (tuée).
+struct Closed(SharedLab, String);
+impl Drop for Closed {
+    fn drop(&mut self) {
+        if let Ok(mut l) = self.0.lock() {
+            l.children.entry(self.1.clone()).or_default().closed = true;
+        }
+    }
+}
+
+impl WorkerLauncher for LabLauncher {
+    fn spawn(&self, spec: WorkerSpec) -> BoxFuture<'_, Result<SpawnedWorker, LaunchError>> {
+        Box::pin(async move {
+            let index = {
+                let mut l = self.0.lock().unwrap();
+                l.specs.push(spec);
+                l.specs.len() - 1
+            };
+            let (ours, theirs) = tokio::io::duplex(1 << 20);
+            let task = tokio::spawn(lab_worker(Arc::clone(&self.0), theirs, index));
+            Ok(SpawnedWorker { io: Box::new(ours), process: Box::new(Task(Some(task))) })
+        })
+    }
+    fn name(&self) -> &'static str {
+        "lab"
+    }
+}
+
+async fn send(wr: &mut Wr, m: &WorkerMsg) {
+    let _ = wire::write_json(wr, m).await;
+}
+
+async fn lab_worker(lab: SharedLab, io: tokio::io::DuplexStream, index: usize) {
+    let (mut rd, mut wr) = tokio::io::split(io);
+    let Ok(Frame::Json(j)) = wire::read_frame(&mut rd).await else { return };
+    let Ok(SupervisorMsg::Init(init)) = wire::decode_json::<SupervisorMsg>(&j) else { return };
+    send(&mut wr, &WorkerMsg::Ready(wire::ReadyMsg { pid: 1, version: "test".into() })).await;
+    let mut keys = Vec::new();
+    loop {
+        match wire::read_frame(&mut rd).await {
+            Ok(Frame::Keys(k)) => {
+                for e in wire::KeyFrame::decode(&k).unwrap().entries {
+                    keys.push((e.kind, e.reference));
+                }
+            }
+            Ok(Frame::Json(j)) => {
+                if matches!(wire::decode_json::<SupervisorMsg>(&j), Ok(SupervisorMsg::Start(_))) {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    match init.child.clone() {
+        Some(c) if init.role == Some(WorkerRole::Child) => {
+            let id = c.child_id.clone();
+            {
+                let mut l = lab.lock().unwrap();
+                let seen = l.children.entry(id.clone()).or_default();
+                seen.init = Some((*init).clone());
+                seen.keys = keys;
+                seen.spec = index;
+            }
+            let _guard = Closed(Arc::clone(&lab), id.clone());
+            child_script(&lab, &id, &init, &c.task, &mut rd, &mut wr).await;
+        }
+        _ => parent_script(&lab, &mut rd, &mut wr).await,
+    }
+}
+
+/// Parent : écrit les commandes du test (`child_spawn`, `child_cancel`, `done` pour quitter) et note les
+/// `child_event` reçus.
+async fn parent_script(lab: &SharedLab, rd: &mut Rd, wr: &mut Wr) {
+    let Some(mut cmds) = lab.lock().unwrap().cmds.take() else { return };
+    loop {
+        tokio::select! {
+            frame = wire::read_frame(rd) => match frame {
+                Ok(Frame::Json(j)) => {
+                    if let Ok(SupervisorMsg::ChildEvent(e)) = wire::decode_json::<SupervisorMsg>(&j) {
+                        lab.lock().unwrap().events.push(e);
+                    }
+                }
+                Ok(Frame::Keys(_)) => {}
+                Err(_) => return,
+            },
+            cmd = cmds.recv() => match cmd {
+                Some(WorkerMsg::Done(d)) => {
+                    send(wr, &WorkerMsg::Done(d)).await;
+                    return;
+                }
+                Some(m) => send(wr, &m).await,
+                None => return,
+            },
+        }
+    }
+}
+
+/// Requête relayée ; `None` si aucune réponse (enfant tué).
+async fn child_request(
+    rd: &mut Rd,
+    wr: &mut Wr,
+    id: &str,
+    method: HttpMethod,
+    path: &str,
+    body: &[u8],
+) -> Option<(u16, Option<String>, String)> {
+    for p in SignedRequest::split(id, method, path, body, true) {
+        wire::write_json(wr, &WorkerMsg::SignedRequest(p)).await.ok()?;
+    }
+    let mut buf = Reassembly::default();
+    loop {
+        let Ok(Frame::Json(j)) = wire::read_frame(rd).await else { return None };
+        if let Ok(SupervisorMsg::SignedRequestResponse(r)) = wire::decode_json::<SupervisorMsg>(&j)
+            && r.id == id
+        {
+            buf.push(r.part, &r.body, wire::MAX_RELAY_RESPONSE_BYTES).unwrap();
+            if r.last {
+                return Some((r.status, r.error, String::from_utf8_lossy(&buf.into_body()).into_owned()));
+            }
+        }
+    }
+}
+
+/// Comportement d'un enfant, lu dans sa tâche (`final`, `block`, `manifest`, `exec:<n>:<outil>`, `route:<M>:<chemin>`,
+/// `msg:<id>`, `sign`, `keys`, `spawn`, `status`).
+async fn child_script(lab: &SharedLab, id: &str, init: &wire::Init, task: &str, rd: &mut Rd, wr: &mut Wr) {
+    let conv = format!("/api/runtime/v1/conversations/{}", init.session_id);
+    let note = |r: Option<(u16, Option<String>, String)>| {
+        if let Some(r) = r {
+            lab.lock().unwrap().children.entry(id.to_owned()).or_default().responses.push(r);
+        }
+    };
+    let finish = |text: &str| {
+        WorkerMsg::ChildOutput(wire::ChildOutputMsg {
+            kind: wire::ChildOutputKind::Final,
+            text: text.to_owned(),
+            proposals: None,
+        })
+    };
+    let done = WorkerMsg::Done(wire::DoneMsg { reason: wire::DoneReason::Idle });
+    let mut parts = task.splitn(3, ':');
+    match parts.next().unwrap_or_default() {
+        "final" => {}
+        "block" => {
+            while wire::read_frame(rd).await.is_ok() {}
+            return;
+        }
+        "manifest" => note(child_request(rd, wr, "m1", HttpMethod::Get, &format!("{conv}/tools"), b"").await),
+        "msg" => {
+            let mid = parts.next().unwrap();
+            note(
+                child_request(rd, wr, "g1", HttpMethod::Get, &format!("/api/runtime/v1/e2ee/messages/{mid}"), b"")
+                    .await,
+            );
+        }
+        "exec" => {
+            let n: usize = parts.next().unwrap().parse().unwrap();
+            let tool = parts.next().unwrap();
+            let body = json!({ "leaseEpoch": init.lease_epoch, "args": {} }).to_string();
+            for i in 0..n {
+                let path = format!("{conv}/tools/{tool}/execute");
+                note(child_request(rd, wr, &format!("call{i}"), HttpMethod::Post, &path, body.as_bytes()).await);
+            }
+        }
+        forbidden => {
+            match forbidden {
+                "route" => {
+                    let method = match parts.next().unwrap() {
+                        "PUT" => HttpMethod::Put,
+                        "POST" => HttpMethod::Post,
+                        "PATCH" => HttpMethod::Patch,
+                        _ => HttpMethod::Get,
+                    };
+                    let path = parts.next().unwrap().replace("{conv}", &conv);
+                    let body = json!({ "leaseEpoch": init.lease_epoch, "args": {} }).to_string();
+                    if child_request(rd, wr, "x1", method, &path, body.as_bytes()).await.is_some() {
+                        lab.lock().unwrap().children.entry(id.to_owned()).or_default().survived = true;
+                    }
+                    return;
+                }
+                "sign" => {
+                    send(
+                        wr,
+                        &WorkerMsg::SignMessage(wire::SignMessageReq {
+                            id: "s1".into(),
+                            thread_id: "cm3threadexample000000001".into(),
+                            client_msg_id: "cm3clientmsg0000000000001".into(),
+                            delegation_id: "d-good".into(),
+                            iv_b64: "AAAA".into(),
+                            ciphertext_b64: "AAAA".into(),
+                            rev: 0,
+                            td: "x".into(),
+                        }),
+                    )
+                    .await;
+                }
+                "keys" => {
+                    let frame = wire::KeyFrame {
+                        op: wire::KeyOp::Add,
+                        entries: vec![wire::KeyEntry {
+                            kind: KeyKind::Thread,
+                            reference: "cm3threadmock000000000001".into(),
+                            version: 1,
+                            key: Zeroizing::new(vec![1; 32]),
+                        }],
+                    };
+                    let _ = wire::write_keys(wr, &frame.encode().unwrap()).await;
+                }
+                "spawn" => send(wr, &spawn_msg("petit", ChildProfile::Analyst, "final", &[])).await,
+                "status" => send(wr, &WorkerMsg::Status(wire::StatusMsg { status: "idle".into(), reason: None })).await,
+                _ => {}
+            }
+            // Tué avant toute réponse : cette requête ne doit jamais aboutir.
+            let after = tokio::time::timeout(
+                Duration::from_secs(3),
+                child_request(rd, wr, "apres", HttpMethod::Get, &format!("{conv}/tools"), b""),
+            )
+            .await;
+            if matches!(after, Ok(Some(_))) {
+                lab.lock().unwrap().children.entry(id.to_owned()).or_default().survived = true;
+            }
+            return;
+        }
+    }
+    send(wr, &finish("résultat de l'enfant")).await;
+    send(wr, &done).await;
+    while wire::read_frame(rd).await.is_ok() {}
+}
+
+fn spawn_msg(id: &str, profile: ChildProfile, task: &str, refs: &[&str]) -> WorkerMsg {
+    WorkerMsg::ChildSpawn(ChildSpawnMsg {
+        child_id: id.into(),
+        parent_tool_call_id: format!("call_{id}"),
+        profile,
+        title: format!("Sous-tâche {id}"),
+        task: task.into(),
+        refs: refs.iter().map(|r| (*r).to_owned()).collect(),
+        difficulty: None,
+        input: None,
+        model: None,
+    })
+}
+
+/// Manifeste servi au parent : lectures, outils mutants `ask` et `auto`, exclusions.
+fn lab_manifest() -> Value {
+    let t = |name: &str, mutating: bool, extra: Value| {
+        let mut v = json!({ "name": name, "description": "d", "category": "server", "mutating": mutating,
+            "interactive": false, "parameters": { "type": "object" } });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    };
+    json!({ "version": 7, "tools": [
+        t("read_thread_messages", false, json!({})),
+        t("list_spaces", false, json!({})),
+        t("create_task", true, json!({})),
+        t("rename_task", true, json!({})),
+        t("spawn_subagent", true, json!({})),
+        t("ask_question", false, json!({ "interactive": true })),
+        t("send_file", true, json!({})),
+        t("create_thread", true, json!({ "category": "client" })),
+        t("search_messages", false, json!({ "category": "client" })),
+    ] })
+}
+
+fn lab_policy(tool_policy: Value, providers: Value) -> Value {
+    json!({
+        "v": 1, "orgId": ORG, "defaultProvider": "openai", "reasoningEffort": "medium", "providers": providers,
+        "runtime": { "enabled": true, "maxDelegationDays": 7, "toolPolicy": tool_policy,
+            "limits": { "maxStepsPerTurn": 10, "maxTokensPerConversation": 1000, "maxTokensPerTurn": 500,
+                "maxTurnDurationSecs": 60, "maxOutputTokensPerCall": 100 } }
+    })
+}
+
+/// Superviseur avec le lanceur du labo, `subagents` autorisé au bail ; le parent est lancé et reçoit `cmds`.
+async fn lab_env(
+    policy: Value,
+    extra_config: &str,
+    tune: impl FnOnce(&mut common::MockState),
+) -> (Env, SharedLab, tokio::sync::mpsc::UnboundedSender<WorkerMsg>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let lab: SharedLab = Arc::new(std::sync::Mutex::new(Lab { cmds: Some(rx), ..Lab::default() }));
+    let launcher = Arc::new(LabLauncher(Arc::clone(&lab)));
+    let env =
+        setup_hops_mandate(launcher, 0, Some(policy), "http://127.0.0.1:9/v1", 0, Mandate::V1, extra_config).await;
+    env.api.with(|st| {
+        st.lease_features = json!({ "webAllowed": false, "subagentsAllowed": true });
+        st.tools = Some(lab_manifest());
+        tune(st);
+    });
+    wait_until("délégations traitées", || env.api.with(|st| st.delegation_status.len() == 2)).await;
+    authorize(&env).await;
+    env.api.push(json!({ "type": "conversation.wake", "sessionId": SESSION, "authId": AUTH, "reason": "inbox" }));
+    wait_until("parent lancé", || lab.lock().unwrap().specs.len() == 1).await;
+    (env, lab, tx)
+}
+
+fn events_of(lab: &SharedLab, child: &str) -> Vec<ChildEventMsg> {
+    lab.lock().unwrap().events.iter().filter(|e| e.child_id == child).cloned().collect()
+}
+
+fn ended(lab: &SharedLab, child: &str) -> Option<ChildEventMsg> {
+    events_of(lab, child).into_iter().find(|e| e.kind == "done" || e.kind == "failed")
+}
+
+fn code(e: &ChildEventMsg) -> &str {
+    e.fields.get("code").and_then(Value::as_str).unwrap_or_default()
+}
+
+async fn wait_ended(lab: &SharedLab, children: &[&str]) {
+    wait_until("enfants terminés", || children.iter().all(|c| ended(lab, c).is_some())).await;
+}
+
+/// Invariants 15 §8 : un enfant ne reçoit jamais `CK` ni une clé hors `refs` ; `outils(enfant) ⊆ outils(parent) ∩
+/// profil` (manifeste filtré, `toolPolicy` restreinte) ; `init` d'enfant sans signature `rt1`, sans web, plafonds
+/// serrés ; cgroup enfant ; compteur de tokens de la conversation partagé avec le parent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enfant_isole_cles_outils_et_init() {
+    let policy = lab_policy(json!({ "create_task": "ask" }), json!([{ "id": "openai", "modelId": "gpt-test" }]));
+    let (env, lab, cmds) = lab_env(policy, "", |_| {}).await;
+    let refs = ["thread:cm3threadexample000000001", "space:cm3spacenotheld000000001", &format!("conv:{SESSION}")];
+    cmds.send(spawn_msg("c1", ChildProfile::Synco, "manifest", &refs)).unwrap();
+    cmds.send(spawn_msg("c2", ChildProfile::Web, "final", &["thread:cm3threadexample000000001"])).unwrap();
+    cmds.send(spawn_msg("c3", ChildProfile::Analyst, "final", &["thread:cm3threadexample000000001"])).unwrap();
+    wait_ended(&lab, &["c1", "c2", "c3"]).await;
+    {
+        let l = lab.lock().unwrap();
+        for c in ["c1", "c2", "c3"] {
+            let e = l.events.iter().find(|e| e.child_id == c && (e.kind == "done" || e.kind == "failed")).unwrap();
+            assert_eq!(e.kind, "done", "{c} : {e:?}");
+        }
+        let c1 = &l.children["c1"];
+        let init = c1.init.as_ref().unwrap();
+        let child = init.child.as_ref().unwrap();
+        assert_eq!(init.role, Some(WorkerRole::Child));
+        assert_eq!((init.session_id.as_str(), init.auth_id.as_str()), (SESSION, AUTH), "autorisation du parent");
+        assert_eq!(init.delegation_id, None, "jamais de signature rt1 pour un enfant");
+        assert!(!init.web.as_ref().unwrap().available);
+        assert!(init.limits.max_steps_per_turn <= 15 && init.limits.max_turn_duration_secs <= 600);
+        assert_eq!((child.max_steps, child.max_actions, child.max_result_bytes), (15, 10, 16 * 1024));
+        assert_eq!(child.tier.as_deref(), Some("main"));
+        assert_eq!(child.allowed_models, ["gpt-test"]);
+        // Clés : la seule clé de salon des `refs` détenue par la délégation ; jamais `CK` (même demandée en `refs`).
+        assert_eq!(c1.keys, vec![(KeyKind::Thread, "cm3threadexample000000001".to_owned())]);
+        let tools: Vec<&str> = init.tool_policy.keys().map(String::as_str).collect();
+        assert_eq!(tools, ["list_spaces", "read_thread_messages", "search_messages"]);
+        let (status, _, body) = c1.responses[0].clone();
+        assert_eq!(status, 200);
+        let served: Vec<String> = serde_json::from_str::<Value>(&body).unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(served, ["read_thread_messages", "list_spaces", "search_messages"], "manifeste filtré");
+        for c in ["c2", "c3"] {
+            let s = &l.children[c];
+            assert!(s.keys.is_empty(), "{c} : aucune clé");
+            assert!(s.init.as_ref().unwrap().tool_policy.is_empty(), "{c} : aucun outil (pas de web monté ici)");
+        }
+        // Cgroup enfant (256 Mio, 32 processus) ; compteur de la conversation partagé avec le parent.
+        let parent_meter = l.specs[0].llm.as_ref().unwrap().meters[0].clone();
+        let child_specs: Vec<&WorkerSpec> = l.specs.iter().filter(|s| s.child).collect();
+        assert_eq!(child_specs.len(), 3);
+        for s in child_specs {
+            assert_eq!((s.resources.memory_max_bytes, s.resources.pids_max), (256 << 20, 32));
+            let m = &s.llm.as_ref().unwrap().meters;
+            assert_eq!(m.len(), 2);
+            assert_eq!(m[0], parent_meter, "budget de la conversation partagé (G5)");
+            assert!(s.web.is_none());
+        }
+        // En-tête neutre du superviseur.
+        let done = l.events.iter().find(|e| e.child_id == "c1" && e.kind == "done").unwrap();
+        assert_eq!(done.fields["header"]["profile"], "synco");
+        assert_eq!(done.fields["header"]["state"], "done");
+        assert_eq!(done.fields["result"], "résultat de l'enfant");
+    }
+    env.api.with(|st| {
+        let tools_reads: Vec<_> = st.seen.iter().filter(|s| s.path.ends_with("/tools")).collect();
+        assert!(tools_reads.iter().all(|s| s.auth.as_deref() == Some(AUTH)));
+    });
+    synco_ai_runtime::app::shutdown(&env.running.runtime).await;
+}
+
+/// Invariant 15 §8 : une `signed_request` d'enfant hors liste fermée (historique, plan, outil `ask`, écriture e2ee),
+/// un `sign_message`, une trame `0x02`, un `child_spawn` (profondeur 1) ou un `status` : refusés, enfant tué, rien
+/// n'atteint l'API. Un enfant en mode plan ne dépose jamais de plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enfant_hors_liste_tue_sans_appel() {
+    let policy = lab_policy(json!({ "create_task": "ask" }), json!([{ "id": "openai", "modelId": "gpt-test" }]));
+    let (env, lab, cmds) = lab_env(policy, "", |_| {}).await;
+    let cases = [
+        ("k1", "route:PUT:{conv}/transcript", "child_route_forbidden"),
+        ("k2", "route:POST:{conv}/plans", "child_route_forbidden"),
+        ("k3", "route:POST:{conv}/tools/create_task/execute", "child_route_forbidden"),
+        ("k4", "route:POST:/api/runtime/v1/e2ee/threads/cm3threadexample000000001/messages", "child_route_forbidden"),
+        ("k5", "sign", "child_forbidden"),
+        ("k6", "keys", "child_forbidden"),
+        ("k7", "spawn", "child_forbidden"),
+        ("k8", "status", "child_forbidden"),
+    ];
+    for (id, task, _) in cases {
+        cmds.send(spawn_msg(id, ChildProfile::Synco, task, &["thread:cm3threadexample000000001"])).unwrap();
+    }
+    let ids: Vec<&str> = cases.iter().map(|c| c.0).collect();
+    wait_ended(&lab, &ids).await;
+    {
+        let l = lab.lock().unwrap();
+        for (id, _, incident) in cases {
+            let e = l.events.iter().find(|e| e.child_id == id && e.kind == "failed").unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(code(e), "failed", "{id}");
+            assert_eq!(e.fields["header"]["incident"], incident, "{id}");
+            assert!(!l.children[id].survived, "{id} : tué avant toute réponse");
+        }
+        assert!(!l.events.iter().any(|e| e.child_id == "petit"), "profondeur 1 : aucun petit-enfant");
+        assert_eq!(l.specs.len(), 9, "parent et 8 enfants, aucun autre lancement");
+    }
+    env.api.with(|st| {
+        for s in &st.seen {
+            assert!(!s.path.ends_with("/transcript") && !s.path.contains("/plans"), "{} {}", s.method, s.path);
+            assert!(!(s.method == "POST" && s.path.contains("/e2ee/threads/")), "{}", s.path);
+        }
+        assert!(st.executed.is_empty(), "outil ask jamais exécuté");
+    });
+    let rt = Arc::clone(&env.running.runtime);
+    let st = rt.state.lock().await;
+    assert!(has_alert(&st, "child_route_forbidden") && has_alert(&st, "child_forbidden"));
+    drop(st);
+    synco_ai_runtime::app::shutdown(&rt).await;
+}
+
+/// Invariant 15 §8 : au plus 10 outils `auto` mutants par enfant ; le 11ᵉ reçoit `child_action_limit` sans appel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enfant_outils_auto_plafonnes() {
+    let policy = lab_policy(json!({ "rename_task": "auto" }), json!([{ "id": "openai", "modelId": "gpt-test" }]));
+    let (env, lab, cmds) = lab_env(policy, "", |_| {}).await;
+    cmds.send(spawn_msg("e1", ChildProfile::Synco, "exec:11:rename_task", &[])).unwrap();
+    wait_ended(&lab, &["e1"]).await;
+    {
+        let l = lab.lock().unwrap();
+        let r = &l.children["e1"].responses;
+        assert_eq!(r.len(), 11);
+        assert!(r[..10].iter().all(|(s, _, _)| *s == 200));
+        assert_eq!(r[10].0, 429);
+        assert!(r[10].2.contains("child_action_limit"), "{:?}", r[10]);
+    }
+    let done = ended(&lab, "e1").unwrap();
+    assert_eq!(done.kind, "done");
+    assert_eq!(done.fields["header"]["autoActions"].as_array().unwrap().len(), 10);
+    env.api.with(|st| assert_eq!(st.executed.len(), 10, "10 outils auto au plus"));
+    synco_ai_runtime::app::shutdown(&env.running.runtime).await;
+}
+
+/// Invariants 15 §8 : le 4ᵉ enfant simultané attend, le 9ᵉ du tour est refusé (`subagent_limit`) ; `child_cancel`
+/// libère une place ; tuer le parent tue ses enfants et vide sa file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plafonds_file_et_fin_du_parent() {
+    let policy = lab_policy(json!({}), json!([{ "id": "openai", "modelId": "gpt-test" }]));
+    let (env, lab, cmds) = lab_env(policy, "", |_| {}).await;
+    let rt = Arc::clone(&env.running.runtime);
+    let ids: Vec<String> = (1..=9).map(|i| format!("b{i}")).collect();
+    for id in &ids {
+        cmds.send(spawn_msg(id, ChildProfile::Analyst, "block", &[])).unwrap();
+    }
+    let count = |kind: &str| lab.lock().unwrap().events.iter().filter(|e| e.kind == kind).count();
+    wait_until("3 lancés, 5 en file, 1 refusé", || {
+        count("started") == 3 && count("queued") == 5 && count("failed") == 1
+    })
+    .await;
+    assert_eq!(code(&ended(&lab, "b9").unwrap()), "subagent_limit");
+    {
+        let reg = synco_ai_runtime::children::lock(&rt);
+        assert_eq!((reg.running_total(), reg.queued_total()), (3, 5));
+    }
+    // Arrêt d'un enfant lancé : une place se libère pour le suivant de la file.
+    let first = lab.lock().unwrap().events.iter().find(|e| e.kind == "started").unwrap().child_id.clone();
+    cmds.send(WorkerMsg::ChildCancel(wire::ChildCancelMsg { child_id: first.clone() })).unwrap();
+    wait_until("annulé puis remplacé", || count("started") == 4).await;
+    assert_eq!(code(&ended(&lab, &first).unwrap()), "cancelled");
+    wait_until("enfant annulé tué", || lab.lock().unwrap().children[&first].closed).await;
+    // Fin du parent : ses enfants sont tués, sa file vidée.
+    let running: Vec<String> = {
+        let l = lab.lock().unwrap();
+        l.events.iter().filter(|e| e.kind == "started" && e.child_id != first).map(|e| e.child_id.clone()).collect()
+    };
+    assert_eq!(running.len(), 3);
+    cmds.send(WorkerMsg::Done(wire::DoneMsg { reason: wire::DoneReason::Idle })).unwrap();
+    wait_until("enfants tués avec le parent", || {
+        let l = lab.lock().unwrap();
+        running.iter().all(|c| l.children.get(c).is_some_and(|s| s.closed))
+    })
+    .await;
+    wait_until("registre vide", || {
+        let reg = synco_ai_runtime::children::lock(&rt);
+        reg.running_total() == 0 && reg.queued_total() == 0
+    })
+    .await;
+    assert_eq!(
+        lab.lock().unwrap().specs.iter().filter(|s| s.child).count(),
+        4,
+        "les enfants en file ne partent jamais"
+    );
+    synco_ai_runtime::app::shutdown(&rt).await;
+}
+
+/// Invariant 15 §8 (G5) : budget de la conversation (partagé) ou quota de l'enfant épuisé → enfant arrêté.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn budget_epuise_arrete_l_enfant() {
+    let policy = lab_policy(json!({}), json!([{ "id": "openai", "modelId": "gpt-test" }]));
+    let (env, lab, cmds) = lab_env(policy, "", |_| {}).await;
+    cmds.send(spawn_msg("u1", ChildProfile::Analyst, "block", &[])).unwrap();
+    cmds.send(spawn_msg("u2", ChildProfile::Analyst, "block", &[])).unwrap();
+    let started = |c: &str| lab.lock().unwrap().children.get(c).is_some_and(|s| s.init.is_some());
+    wait_until("enfants lancés", || started("u1") && started("u2")).await;
+    let meters = |c: &str| {
+        let l = lab.lock().unwrap();
+        l.specs[l.children[c].spec].llm.as_ref().unwrap().meters.clone()
+    };
+    // Quota propre de u1 épuisé (100 000 tokens) : u1 arrêté, u2 continue.
+    meters("u1")[1].charge(100_000);
+    wait_ended(&lab, &["u1"]).await;
+    assert_eq!(code(&ended(&lab, "u1").unwrap()), "budget_exceeded");
+    assert!(ended(&lab, "u2").is_none());
+    // Budget de la conversation (parent + enfants) épuisé : u2 arrêté aussi.
+    meters("u2")[0].charge(10_000);
+    wait_ended(&lab, &["u2"]).await;
+    assert_eq!(code(&ended(&lab, "u2").unwrap()), "budget_exceeded");
+    synco_ai_runtime::app::shutdown(&env.running.runtime).await;
+}
+
+/// Invariant 15 §8 (15 §6.6, §6.7) : un enfant ne part sur un autre fournisseur ou modèle qu'avec une autorisation
+/// lue dans l'API (`model_grant_required` sinon, sans lancement) ; `once` ne sert qu'une fois ; un modèle hors de la
+/// liste de l'admin est refusé (`model_not_allowed`) ; le mandataire de l'enfant est lié au seul modèle autorisé.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accords_de_modele_lus_dans_l_api() {
+    let providers = json!([
+        { "id": "openai", "modelId": "gpt-test", "lightModelId": "gpt-light" },
+        { "id": "mistral", "modelId": "mistral-large" },
+    ]);
+    let policy = lab_policy(json!({}), providers);
+    let extra = "[llm.providers.mistral]\nbase_url = \"https://api.mistral.ai/v1\"\n";
+    let (env, lab, cmds) = lab_env(policy, extra, |st| {
+        st.model_grants = vec![
+            json!({ "id": "g1", "provider": "mistral", "modelId": "mistral-large", "scope": "once" }),
+            json!({ "id": "g2", "provider": "openai", "modelId": "gpt-light", "scope": "conversation" }),
+        ];
+    })
+    .await;
+    let with_model = |id: &str, provider: &str, model: &str, difficulty: Option<&str>| {
+        let WorkerMsg::ChildSpawn(mut m) = spawn_msg(id, ChildProfile::Analyst, "final", &[]) else { panic!() };
+        m.model =
+            (!provider.is_empty()).then(|| wire::ChildModel { provider: provider.into(), model_id: model.into() });
+        m.difficulty = difficulty.map(str::to_owned);
+        WorkerMsg::ChildSpawn(m)
+    };
+    // m1 : modèle de la liste mais différent du choix du routeur (`main`), sans accord.
+    env.api.with(|st| st.model_grants.retain(|g| g["id"] != "g2"));
+    cmds.send(with_model("m1", "openai", "gpt-light", None)).unwrap();
+    wait_ended(&lab, &["m1"]).await;
+    assert_eq!(code(&ended(&lab, "m1").unwrap()), "model_grant_required");
+    env.api.with(|st| {
+        st.model_grants
+            .push(json!({ "id": "g2", "provider": "openai", "modelId": "gpt-light", "scope": "conversation" }))
+    });
+    cmds.send(with_model("m2", "mistral", "mistral-libre", None)).unwrap();
+    cmds.send(with_model("m3", "mistral", "mistral-large", None)).unwrap();
+    cmds.send(with_model("m4", "mistral", "mistral-large", None)).unwrap();
+    cmds.send(with_model("m5", "openai", "gpt-test", None)).unwrap();
+    cmds.send(with_model("m6", "", "", Some("low"))).unwrap();
+    cmds.send(with_model("m7", "openai", "gpt-light", None)).unwrap();
+    wait_ended(&lab, &["m2", "m3", "m4", "m5", "m6", "m7"]).await;
+    assert_eq!(code(&ended(&lab, "m2").unwrap()), "model_not_allowed");
+    // `once` consommé une seule fois : un seul des deux enfants part chez mistral.
+    let (a, b) = (ended(&lab, "m3").unwrap(), ended(&lab, "m4").unwrap());
+    let kinds = [a.kind.as_str(), b.kind.as_str()];
+    assert!(kinds.contains(&"done") && kinds.contains(&"failed"), "{a:?} {b:?}");
+    let refused = if a.kind == "failed" { &a } else { &b };
+    assert_eq!(code(refused), "model_grant_required");
+    let granted = if a.kind == "done" { "m3" } else { "m4" };
+    for c in ["m5", "m6", "m7"] {
+        assert_eq!(ended(&lab, c).unwrap().kind, "done", "{c}");
+    }
+    {
+        let l = lab.lock().unwrap();
+        assert!(!l.children.contains_key("m1") && !l.children.contains_key("m2"), "aucun lancement sans accord");
+        let init = |c: &str| l.children[c].init.clone().unwrap();
+        let spec_of = |model: &str, provider: &str| {
+            l.specs.iter().filter(|s| s.child).map(|s| s.llm.clone().unwrap()).find(|r| {
+                r.provider == provider && r.allowed_models.snapshot().first().map(String::as_str) == Some(model)
+            })
+        };
+        // Enfant autorisé chez mistral : route liée à ce fournisseur et à ce seul modèle.
+        let g = init(granted);
+        assert_eq!((g.llm.provider, g.llm.model.as_str()), (wire::LlmProvider::Mistral, "mistral-large"));
+        assert_eq!(g.llm.base_url, "https://api.mistral.ai/v1");
+        let r = spec_of("mistral-large", "mistral").unwrap();
+        assert_eq!(&*r.allowed_models.snapshot(), ["mistral-large".to_owned()]);
+        assert_eq!(g.child.as_ref().unwrap().tier, None);
+        // Choix du routeur demandé explicitement : sans accord, palier `main`.
+        assert_eq!(init("m5").llm.model, "gpt-test");
+        // `low` : palier `light`, ensemble `{ light } ∪ paliers supérieurs`.
+        let m6 = init("m6");
+        assert_eq!((m6.llm.model.as_str(), m6.child.as_ref().unwrap().tier.as_deref()), ("gpt-light", Some("light")));
+        assert_eq!(m6.child.as_ref().unwrap().allowed_models, ["gpt-light", "gpt-test"]);
+        // Accord `conversation` : non consommé.
+        assert_eq!(init("m7").llm.model, "gpt-light");
+    }
+    env.api.with(|st| {
+        assert_eq!(st.consumed_grants, ["g1"], "`once` consommé une fois ; `conversation` jamais");
+        assert!(
+            !st.seen.iter().any(|s| s.method == "POST" && s.path.ends_with("/model-grants")),
+            "aucune route du runtime ne crée d'accord"
+        );
+    });
+    synco_ai_runtime::app::shutdown(&env.running.runtime).await;
+}
+
+/// Politique `subagents` refusée au bail (absente = refusée, PC146) : aucun enfant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sous_agents_fermes_sans_politique() {
+    let policy = lab_policy(json!({}), json!([{ "id": "openai", "modelId": "gpt-test" }]));
+    let (env, lab, cmds) = lab_env(policy, "", |st| st.lease_features = json!({ "webAllowed": true })).await;
+    cmds.send(spawn_msg("p1", ChildProfile::Analyst, "final", &[])).unwrap();
+    wait_ended(&lab, &["p1"]).await;
+    assert_eq!(code(&ended(&lab, "p1").unwrap()), "subagent_limit");
+    assert_eq!(lab.lock().unwrap().specs.len(), 1);
+    synco_ai_runtime::app::shutdown(&env.running.runtime).await;
+}

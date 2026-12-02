@@ -55,6 +55,9 @@ pub struct WorkerSpec {
     /// celui du mandataire LLM (exige `llm`). Le droit de lire est celui de la délégation (clés d'espace) et de
     /// l'API (route `files/:fileId/download`) ; le superviseur borne et relaie.
     pub cdn: Option<crate::sandbox::cdn_proxy::CdnRoute>,
+    /// Worker **enfant** (15 §2.3, 10 §5) : cgroup frère `c-<n>-<pid>` au lieu de `w-<n>-<pid>` ; les plafonds
+    /// serrés (256 Mio, 32 processus, 1 CPU) sont dans [`Self::resources`].
+    pub child: bool,
 }
 
 /// Outils web d'un lanceur (section `[web.search]` valide).
@@ -81,6 +84,102 @@ pub struct LlmRoute {
     /// conversation, ou le seul modèle autorisé d'un enfant sur un autre fournisseur. Le mandataire
     /// refuse tout autre `model` (`403 proxy_model_forbidden`) ; **vide = tout refusé**.
     pub allowed_models: ModelSet,
+    /// Compteurs de tokens **partagés** (15 §2.5, §6.8, 10 §4.1) : celui de la conversation (parent et enfants), et
+    /// pour un enfant son quota propre. Chaque appel est admis seulement s'il tient dans **tous**, et facturé à tous.
+    pub meters: Vec<TokenMeter>,
+}
+
+/// Compteur de tokens partagé entre plusieurs routes du mandataire (10 §4.1) : fenêtre « tour »
+/// (`window_secs`) et total sur la vie du compteur. Un clone partage l'état. Le superviseur observe
+/// [`Self::exhausted`] pour arrêter un enfant dont le budget est épuisé (15 §2.5, G5).
+#[derive(Debug, Clone)]
+pub struct TokenMeter(std::sync::Arc<MeterInner>);
+
+#[derive(Debug)]
+struct MeterInner {
+    /// Code du refus au mandataire (`proxy_token_budget`, `proxy_child_token_budget`).
+    code: &'static str,
+    max_turn: u64,
+    max_total: u64,
+    window: std::time::Duration,
+    state: std::sync::Mutex<MeterState>,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Debug)]
+struct MeterState {
+    start: std::time::Instant,
+    turn: u64,
+    total: u64,
+}
+
+impl PartialEq for TokenMeter {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for TokenMeter {}
+
+impl TokenMeter {
+    /// Compteur borné à `max_turn` tokens par fenêtre de `window_secs` et `max_total` sur sa vie.
+    #[must_use]
+    pub fn new(code: &'static str, max_turn: u64, max_total: u64, window_secs: u64) -> Self {
+        Self(std::sync::Arc::new(MeterInner {
+            code,
+            max_turn,
+            max_total,
+            window: std::time::Duration::from_secs(window_secs.max(1)),
+            state: std::sync::Mutex::new(MeterState { start: std::time::Instant::now(), turn: 0, total: 0 }),
+            changed: tokio::sync::Notify::new(),
+        }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MeterState> {
+        let mut g = self.0.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        if now.saturating_duration_since(g.start) >= self.0.window {
+            g.start = now;
+            g.turn = 0;
+        }
+        g
+    }
+
+    /// `estimate` tokens tiennent-ils encore ? `Err(code)` sinon.
+    pub fn admit(&self, estimate: u64) -> Result<(), &'static str> {
+        let g = self.lock();
+        if g.turn.saturating_add(estimate) > self.0.max_turn || g.total.saturating_add(estimate) > self.0.max_total {
+            return Err(self.0.code);
+        }
+        Ok(())
+    }
+
+    /// Facture `tokens` (après l'appel) et réveille les observateurs.
+    pub fn charge(&self, tokens: u64) {
+        {
+            let mut g = self.lock();
+            g.turn = g.turn.saturating_add(tokens);
+            g.total = g.total.saturating_add(tokens);
+        }
+        self.0.changed.notify_waiters();
+    }
+
+    /// Plafond atteint (fenêtre ou total) : plus aucun appel ne peut passer.
+    #[must_use]
+    pub fn exhausted(&self) -> bool {
+        let g = self.lock();
+        g.turn >= self.0.max_turn || g.total >= self.0.max_total
+    }
+
+    /// Tokens facturés sur la vie du compteur.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.lock().total
+    }
+
+    /// Attend la prochaine facturation.
+    pub async fn changed(&self) {
+        self.0.changed.notified().await;
+    }
 }
 
 /// Ensemble de modèles autorisés d'une route, **partagé** entre le mandataire et le superviseur : quand `llm-policy`

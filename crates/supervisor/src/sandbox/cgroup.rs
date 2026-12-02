@@ -5,8 +5,10 @@
 //! ```text
 //! <base>/                 cgroup du service (systemd `Delegate=yes`) ou `sandbox.cgroup_root`
 //! ├── supervisor/         le superviseur s'y déplace lui-même au démarrage
-//! └── w-<n>/              un par worker : memory.max, memory.swap.max = 0,
-//!                         memory.oom.group = 1, pids.max, cpu.max
+//! ├── w-<n>/              un par worker : memory.max, memory.swap.max = 0,
+//! │                       memory.oom.group = 1, pids.max, cpu.max
+//! └── c-<n>/              un par worker **enfant** (15 §2.3, 10 §5) : frère, jamais sous le cgroup du
+//!                         parent ; mêmes réglages, plafonds serrés (256 Mio, 32 processus, 1 CPU)
 //! ```
 //!
 //! L'assistant du bac à sable s'inscrit lui-même dans `w-<n>/cgroup.procs` **avant** de créer ses
@@ -24,6 +26,8 @@ pub const CGROUP_FS: &str = "/sys/fs/cgroup";
 pub const REQUIRED_CONTROLLERS: [&str; 3] = ["memory", "pids", "cpu"];
 /// Préfixe des cgroups de workers.
 const WORKER_PREFIX: &str = "w-";
+/// Préfixe des cgroups de workers enfants (sous-agents).
+const CHILD_PREFIX: &str = "c-";
 /// Feuille du superviseur.
 const SUPERVISOR_LEAF: &str = "supervisor";
 /// Période de `cpu.max` (µs).
@@ -155,7 +159,8 @@ impl CgroupTree {
         // Noms `w-<n>-<pid du superviseur>` : ceux de ce processus (second lanceur) sont gardés.
         let own = format!("-{}", std::process::id());
         for e in entries.flatten() {
-            if e.file_name().to_str().is_some_and(|n| n.starts_with(WORKER_PREFIX) && !n.ends_with(&own)) {
+            let ours = |n: &str| n.starts_with(WORKER_PREFIX) || n.starts_with(CHILD_PREFIX);
+            if e.file_name().to_str().is_some_and(|n| ours(n) && !n.ends_with(&own)) {
                 let cg = WorkerCgroup { path: e.path() };
                 cg.kill();
                 let _ = cg.try_remove();
@@ -165,10 +170,16 @@ impl CgroupTree {
 
     /// Crée le cgroup d'un worker et y écrit ses plafonds.
     pub fn create(&self, name: &str, limits: &ResourceLimits) -> Result<WorkerCgroup, &'static str> {
+        self.create_for(name, limits, false)
+    }
+
+    /// Comme [`Self::create`] ; `child` : cgroup frère `c-<name>` d'un worker enfant (10 §5).
+    pub fn create_for(&self, name: &str, limits: &ResourceLimits, child: bool) -> Result<WorkerCgroup, &'static str> {
         if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || name.is_empty() {
             return Err("cgroup_bad_name");
         }
-        let path = self.base.join(format!("{WORKER_PREFIX}{name}"));
+        let prefix = if child { CHILD_PREFIX } else { WORKER_PREFIX };
+        let path = self.base.join(format!("{prefix}{name}"));
         if path.exists() {
             let stale = WorkerCgroup { path: path.clone() };
             stale.kill();

@@ -1806,3 +1806,12 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   mandataire est `/models` (même URL en amont).
 - **Non vérifié** : aucun appel réel à Anthropic (pas de clé). Reste à recetter : boucle d'outils avec réflexion (les blocs
   `thinking` ne sont pas rejoués dans l'historique, le worker ne les conserve pas), `GET /models`.
+### L17-steps+ctx — étapes visibles et compactage du contexte (worker), 2026-12-02
+
+- **Étapes** : `update_steps` validé dans le worker (`tools/agent/steps.rs`, vecteurs `steps-cases.json` rejoués aussi par
+  l'API), appel clos sans aller-retour vers l'API, trame `steps` (`done`/`total` en clair, liste chiffrée sous `CK`).
+- **Compactage** : `history.rs` (pur : quoi garder, quoi résumer, ce que voit le modèle) et `agent/compaction.rs`
+  (appel du résumeur sans outil, enregistrement du message `cmp-…`). Voir 15 §4.1, « Réalisation ».
+- **Prompt** : `agent.rs` assemble avec le mandat réel (`init.plan`), `steps` seulement si `update_steps` est offert,
+  plus de mode plan par défaut (`prompt::system_prompt` supprimé, `assemble_without` ajouté).
+- **Tests** : `tests/steps_compaction.rs` (9) et unitaires `history` ; chaque invariant a été vérifié par mutation.

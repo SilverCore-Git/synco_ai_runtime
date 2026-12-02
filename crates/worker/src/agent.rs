@@ -29,16 +29,20 @@ use synco_e2ee::{OsRandom, RandomSource, SymmetricKey};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
+mod compaction;
 mod plan_run;
 mod send_file;
+mod steps;
 
 use crate::api::{Api, ApiResponse, PREFIX};
 use crate::events::Emitter;
+use crate::history;
 use crate::link::{self, Control, Link};
 use crate::metrics::Counters;
 use crate::provider::{
     self, ChatMessage, ChatRequest, ChatToolCall, FinishReason, LlmAdapter, LlmError, LlmEvent, ToolDef, Usage,
 };
+use crate::tools::agent::steps::UPDATE_STEPS;
 use crate::tools::{self, Decision, Outcome, ToolCtx, ToolSpec, files, web};
 use crate::transcript::{self, Message, PendingToolCall, Role, ToolCall, ToolStatus};
 
@@ -224,6 +228,8 @@ struct Agent {
     cdn_socket: Option<PathBuf>,
     /// Noms des membres pour la garde de fuite (`GET …/web-guard/names`, lus une fois par worker).
     web_names: Option<Vec<String>>,
+    /// Pas de nouvel essai de compactage tant que l'historique n'a pas atteint cette taille (échec ou coupe impossible).
+    compaction_retry_at: usize,
 }
 
 impl Agent {
@@ -284,6 +290,7 @@ impl Agent {
             web_socket,
             cdn_socket,
             web_names: None,
+            compaction_retry_at: 0,
             init,
         }
     }
@@ -945,6 +952,12 @@ impl Agent {
             // Déjà dans l'historique (reprise) : simplement consommé.
             return Ok(true);
         }
+        // Préfixe réservé aux messages de compactage, que seul le worker écrit : jamais un message de l'utilisateur
+        // (il passerait pour un résumé et ferait disparaître l'historique du contexte).
+        if id.starts_with(history::COMPACTION_PREFIX) {
+            self.link.send(log("warn", "inbox_reserved_id", &[])).await?;
+            return Ok(false);
+        }
         let Ok(text) = session::decrypt_field(&self.ck, &self.init.session_id, id, "content", content) else {
             self.link.send(log("warn", "inbox_unreadable", &[])).await?;
             return Ok(false);
@@ -1166,6 +1179,7 @@ impl Agent {
                 // Un appel attend (une décision vient de remettre une attente) : fin du tour.
                 break Flow::Awaiting;
             }
+            self.maybe_compact().await?;
             let deadline = after(started, Duration::from_secs(l.max_turn_duration_secs));
             steps = steps.saturating_add(1);
             let step = self.model_step(deadline).await?;
@@ -1236,12 +1250,58 @@ impl Agent {
         Ok(Flow::Failed)
     }
 
-    /// Historique au format du fournisseur.
+    /// Prompt système (15 §5.2) : blocs communs assemblés avec les **vraies** valeurs de la conversation (mandat du
+    /// plan, outils réellement offerts). Un bloc n'est injecté que si ce qu'il décrit est offert : `steps` seulement
+    /// si `update_steps` l'est, mode plan ou autonome seulement avec un mandat (jamais le plan « par défaut »).
+    /// Sous-agents refusés tant que le lot L17-sub-rt n'existe pas.
+    fn system_prompt(&self) -> Result<String, crate::prompt::PromptError> {
+        use crate::prompt::{self, PromptInput, Regime, Role as PRole, ToolFormat};
+        let mut skip: Vec<&str> = Vec::new();
+        if !self.steps_offered() {
+            skip.push("steps");
+        }
+        // Sans plan (ancien superviseur) : aucun outil `propose_actions`, donc aucun texte de mode plan.
+        let mode = self.init.plan.map(|p| p.mode);
+        if mode.is_none() {
+            skip.push("plan_mode");
+        }
+        prompt::assemble_without(
+            &PromptInput {
+                role: PRole::Parent,
+                regime: Regime::Runtime,
+                tool_format: ToolFormat::Native,
+                mode: Some(mode.unwrap_or(pipe::PlanMode::Plan)),
+                effort: self.init.llm.reasoning_effort,
+                profile: None,
+                // Le bloc `find_tools` n'est donné que si l'outil est réellement offert au modèle.
+                has_deferred_tools: self.llm_tools.iter().any(|t| t.name == "find_tools"),
+                subagents_allowed: false,
+                resources: 0,
+                dm_excerpts: 0,
+                memories_injected: 0,
+            },
+            &skip,
+        )
+    }
+
+    /// Historique au format du fournisseur : le dernier résumé de compactage remplace les tours anciens
+    /// ([`crate::history`]) ; il est donné comme une donnée enveloppée, jamais comme une consigne.
     fn chat_messages(&self) -> Vec<ChatMessage> {
         let mut out = Vec::new();
-        for m in &self.messages {
+        for entry in history::context(&self.messages) {
+            let (m, clipped) = match entry {
+                history::Entry::Summary(text) => {
+                    out.push(ChatMessage::User { content: text });
+                    continue;
+                }
+                history::Entry::Message { m, clip } => (m, clip),
+            };
             match m.role {
-                Role::User => out.push(ChatMessage::User { content: m.content.clone().unwrap_or_default() }),
+                Role::User => {
+                    let text = m.content.clone().unwrap_or_default();
+                    out.push(ChatMessage::User { content: if clipped { history::clip(&text, 4_000) } else { text } });
+                }
+                Role::Assistant if history::is_compaction(m) => {}
                 Role::Assistant => out.push(ChatMessage::Assistant {
                     content: m.content.clone().filter(|c| !c.is_empty() || m.tool_calls.is_empty()),
                     tool_calls: m
@@ -1304,7 +1364,7 @@ impl Agent {
             }
             let req = ChatRequest {
                 model: self.init.llm.model.clone(),
-                system: crate::prompt::system_prompt(self.init.llm.reasoning_effort),
+                system: self.system_prompt().map_err(|_| Stop::Fatal("internal"))?,
                 messages: self.chat_messages(),
                 tools: self.llm_tools.clone(),
                 reasoning_effort: self.init.llm.reasoning_effort,
@@ -1659,6 +1719,9 @@ impl Agent {
             }
             Outcome::Done(v) => {
                 self.close_call(&tc.id, &tc.name, ToolStatus::Done, v).await?;
+                if tc.name == UPDATE_STEPS {
+                    self.emit_steps(&mid, &tc).await?;
+                }
                 self.persist("running", None).await?;
                 Ok(Flow::Continue)
             }
@@ -1687,6 +1750,12 @@ impl Agent {
             plan: None,
             cdn_socket: self.cdn_socket.as_deref(),
         };
+        // `update_steps` : validation locale, aucun aller-retour vers l'API (le texte des étapes n'y va pas).
+        if spec.name == UPDATE_STEPS
+            && let Some(o) = tools::agent::run(&ctx, &spec.name, args).await
+        {
+            return o;
+        }
         tools::execute(&ctx, spec, args).await
     }
 

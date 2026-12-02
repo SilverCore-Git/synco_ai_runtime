@@ -70,6 +70,7 @@ fn init() -> Init {
             base_url: String::new(),
             reasoning_effort: ReasoningEffort::Medium,
             pricing: None,
+            context_tokens: None,
         },
         limits: WorkerLimits {
             max_steps_per_turn: 25,

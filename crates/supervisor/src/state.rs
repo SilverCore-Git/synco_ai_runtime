@@ -67,6 +67,9 @@ pub struct WorkerHandle {
     pub last_seq: u64,
     /// Le worker a annoncé `ready` et reçu `start`.
     pub started: bool,
+    /// Fournisseur de la route LLM et son ensemble de modèles autorisés, partagé avec le mandataire : mis à jour quand
+    /// `llm-policy` change ([`State::sync_worker_models`]). `None` : pas de route LLM.
+    pub models: Option<(String, crate::launcher::ModelSet)>,
     /// Dernières métriques (dashboard).
     pub metrics: Option<Metrics>,
     /// Débit des `signed_request`.
@@ -409,6 +412,17 @@ impl SignedActions {
     }
 }
 
+/// Modèles autorisés pour `provider` d'après la politique (vide si le fournisseur n'y figure plus).
+#[must_use]
+pub fn models_for(policy: &LlmPolicy, provider: &str) -> Vec<String> {
+    policy
+        .providers
+        .iter()
+        .find(|p| p.id == provider)
+        .map(runtime_protocol::api::PolicyProvider::allowed_models)
+        .unwrap_or_default()
+}
+
 impl State {
     /// État initial.
     #[must_use]
@@ -453,6 +467,20 @@ impl State {
         self.revoked_delegations.retain(|_, exp| *exp > now);
     }
 
+    /// Aligne l'ensemble de modèles autorisés des workers en cours sur la politique courante (15 §6.7) : un modèle retiré
+    /// par l'admin est refusé aussitôt au mandataire, sans attendre la fin de la conversation ; un fournisseur disparu
+    /// de la politique n'autorise plus rien.
+    pub fn sync_worker_models(&self) {
+        let Some(policy) = &self.policy else { return };
+        for conv in self.convs.values() {
+            if let WorkerState::Running(h) = &conv.worker
+                && let Some((provider, set)) = &h.models
+            {
+                set.set(models_for(policy, provider));
+            }
+        }
+    }
+
     /// Workers occupant une place (en cours ou en lancement).
     #[must_use]
     pub fn active_workers(&self) -> usize {
@@ -472,6 +500,64 @@ mod tests {
 
     fn f(s: &str) -> Arc<str> {
         Arc::from(s)
+    }
+
+    fn policy(models: &str) -> LlmPolicy {
+        serde_json::from_str(&format!(
+            r#"{{"orgId":"o","defaultProvider":"openai","reasoningEffort":"medium","providers":[{models}],
+            "runtime":{{"enabled":true,"maxDelegationDays":7.0,"toolPolicy":{{}},"limits":{{"maxStepsPerTurn":1,
+            "maxTokensPerConversation":1,"maxTokensPerTurn":1,"maxTurnDurationSecs":1,"maxOutputTokensPerCall":1}}}}}}"#
+        ))
+        .expect("politique")
+    }
+
+    fn running(provider: &str, set: crate::launcher::ModelSet) -> Conv {
+        let (tx, _rx) = mpsc::channel(1);
+        let (kill, _k) = watch::channel(false);
+        Conv {
+            user_id: "u".into(),
+            auth_id: "a".into(),
+            clients: Vec::new(),
+            buffer: ReplayBuffer::new(4, 1 << 10),
+            worker: WorkerState::Running(Box::new(WorkerHandle {
+                tx,
+                kill,
+                epoch: 1,
+                last_seq: 0,
+                started: false,
+                models: Some((provider.into(), set)),
+                metrics: None,
+                requests: TokenBucket::new(1, 1),
+                in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
+                uploads: HashMap::new(),
+                created_keys: 0,
+                created_threads: Default::default(),
+                signed_messages: 0,
+                signed_references: Default::default(),
+            })),
+            status: "running".into(),
+            snapshots: Default::default(),
+        }
+    }
+
+    /// 15 §6.7 : la politique rafraîchie fait foi pour les workers en cours ; modèle retiré ou fournisseur disparu →
+    /// refusé aussitôt. Échoue si l'ensemble reste figé au lancement.
+    #[test]
+    fn modeles_autorises_suivent_la_politique() {
+        let mut st = State::new(PinStore::in_memory(), AuthStore::in_memory());
+        let set = crate::launcher::ModelSet::from(vec!["m".to_owned(), "s".to_owned()]);
+        st.convs.insert("c".into(), running("openai", set.clone()));
+        st.policy = Some(policy(r#"{"id":"openai","modelId":"m","strongModelId":"s"}"#));
+        st.sync_worker_models();
+        assert_eq!(&*set.snapshot(), ["m", "s"]);
+        // l'admin retire le modèle puissant
+        st.policy = Some(policy(r#"{"id":"openai","modelId":"m"}"#));
+        st.sync_worker_models();
+        assert_eq!(&*set.snapshot(), ["m"]);
+        // le fournisseur disparaît de la politique : plus rien d'autorisé
+        st.policy = Some(policy(r#"{"id":"mistral","modelId":"x"}"#));
+        st.sync_worker_models();
+        assert!(set.snapshot().is_empty());
     }
 
     #[test]

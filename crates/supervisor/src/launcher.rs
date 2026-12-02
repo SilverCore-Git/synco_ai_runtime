@@ -77,6 +77,51 @@ pub struct LlmRoute {
     pub base_url: String,
     /// Quotas appliqués par le mandataire (D6, `init.limits`).
     pub budget: LlmBudget,
+    /// Modèles que ce worker peut demander (15 §6.7) : `{ main, light, strong }` du fournisseur de la
+    /// conversation, ou le seul modèle autorisé d'un enfant sur un autre fournisseur. Le mandataire
+    /// refuse tout autre `model` (`403 proxy_model_forbidden`) ; **vide = tout refusé**.
+    pub allowed_models: ModelSet,
+}
+
+/// Ensemble de modèles autorisés d'une route, **partagé** entre le mandataire et le superviseur : quand `llm-policy`
+/// change (modèle retiré par l'admin), le superviseur met l'ensemble à jour et le mandataire refuse aussitôt le modèle
+/// retiré, sans relancer le worker (15 §6.7). Un clone partage l'état.
+#[derive(Debug, Clone, Default)]
+pub struct ModelSet(std::sync::Arc<std::sync::RwLock<std::sync::Arc<[String]>>>);
+
+impl ModelSet {
+    /// Remplace l'ensemble (vide = tout refusé).
+    pub fn set(&self, models: Vec<String>) {
+        let fresh: std::sync::Arc<[String]> = models.into();
+        match self.0.write() {
+            Ok(mut g) => *g = fresh,
+            Err(poisoned) => *poisoned.into_inner() = fresh,
+        }
+    }
+
+    /// Ensemble courant.
+    #[must_use]
+    pub fn snapshot(&self) -> std::sync::Arc<[String]> {
+        match self.0.read() {
+            Ok(g) => std::sync::Arc::clone(&g),
+            Err(poisoned) => std::sync::Arc::clone(&poisoned.into_inner()),
+        }
+    }
+}
+
+impl PartialEq for ModelSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.snapshot() == other.snapshot()
+    }
+}
+impl Eq for ModelSet {}
+
+impl From<Vec<String>> for ModelSet {
+    fn from(models: Vec<String>) -> Self {
+        let set = Self::default();
+        set.set(models);
+        set
+    }
 }
 
 /// Quotas d'appels LLM d'un worker, appliqués par le mandataire (D6 ; valeurs d'`init.limits`).

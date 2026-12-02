@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use runtime_protocol::api::{DelegationRecord, LlmPolicy, PendingConversation};
+use runtime_protocol::api::{DelegationRecord, LlmPolicy, PendingConversation, PolicyProvider};
 use runtime_protocol::client::CloseCode;
 use runtime_protocol::pipe::{
     Init, KeyEntry, KeyFrame, KeyKind, KeyOp, LlmConfig, LlmProvider, PlanInit, PlanMode, Pricing, ReasoningEffort,
@@ -724,6 +724,8 @@ impl Runtime {
             provider: provider_id.clone(),
             base_url: base_url.clone(),
             budget: crate::launcher::LlmBudget::default(),
+            // 15 §6.7 : seuls les modèles listés par l'admin pour le fournisseur de la conversation.
+            allowed_models: entry.map(PolicyProvider::allowed_models).unwrap_or_default().into(),
         });
         let pricing = configured.and_then(|c| match (c.input_eur_per_mtok, c.output_eur_per_mtok) {
             (Some(i), Some(o)) => Some(Pricing { input_per_m_tok: i, output_per_m_tok: o }),

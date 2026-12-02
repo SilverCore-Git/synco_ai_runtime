@@ -22,6 +22,7 @@ pub mod keys;
 pub mod link;
 pub mod llm;
 pub mod metrics;
+pub mod model_router;
 pub mod plan;
 pub mod prompt;
 pub mod provider;

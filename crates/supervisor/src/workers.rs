@@ -151,6 +151,8 @@ pub async fn launch(rt: &Arc<Runtime>, session_id: &str) -> Result<(), &'static 
         cdn: None,
         llm,
     };
+    // Ensemble de modèles partagé avec le mandataire : suit `llm-policy` tant que le worker vit (15 §6.7).
+    let models = spec.llm.as_ref().map(|r| (r.provider.clone(), r.allowed_models.clone()));
     // Outils web (10 §4.2, 12 §11.2) : bail `webAllowed` ET proxy configuré ET route LLM (le socket vit à
     // côté de `llm.sock`). Sinon pas de socket et le worker ne montre aucun outil web.
     let web = rt.launcher.web_tools().filter(|_| lease.features.web_allowed && spec.llm.is_some());
@@ -200,6 +202,7 @@ pub async fn launch(rt: &Arc<Runtime>, session_id: &str) -> Result<(), &'static 
             epoch: lease.lease_epoch,
             last_seq: 0,
             started: false,
+            models,
             metrics: None,
             requests: TokenBucket::new(l.worker_signed_requests_per_sec, l.worker_signed_requests_burst),
             in_flight: Arc::new(tokio::sync::Semaphore::new(crate::state::RELAY_IN_FLIGHT_PER_WORKER)),

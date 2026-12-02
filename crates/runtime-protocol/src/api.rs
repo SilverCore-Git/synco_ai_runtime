@@ -248,10 +248,42 @@ pub struct ErrorBody {
 pub struct PolicyProvider {
     /// Identifiant (`openai`, `gateway`…).
     pub id: String,
-    /// Modèle choisi par l'org.
+    /// Modèle choisi par l'org : palier `main` (15 §6.3).
     pub model_id: Option<String>,
+    /// Palier `light` (facultatif ; absent = `main`). Un runtime ancien ignore ce champ : un seul modèle.
+    #[serde(default)]
+    pub light_model_id: Option<String>,
+    /// Palier `strong` (facultatif ; absent = `main`).
+    #[serde(default)]
+    pub strong_model_id: Option<String>,
     /// URL de la passerelle.
     pub gateway_url: Option<String>,
+}
+
+impl PolicyProvider {
+    /// Modèles des trois paliers `(light, main, strong)` : un palier absent vaut `main` (15 §6.3). `None`
+    /// si l'org n'a posé aucun modèle `main`.
+    #[must_use]
+    pub fn tier_models(&self) -> Option<(String, String, String)> {
+        let main = self.model_id.clone()?;
+        let light = self.light_model_id.clone().unwrap_or_else(|| main.clone());
+        let strong = self.strong_model_id.clone().unwrap_or_else(|| main.clone());
+        Some((light, main, strong))
+    }
+
+    /// Ensemble des modèles autorisés pour une conversation de ce fournisseur : `{ main, light, strong }`
+    /// dédoublonné, dans l'ordre `main`, `light`, `strong` (15 §6.7). Vide si aucun `main`.
+    #[must_use]
+    pub fn allowed_models(&self) -> Vec<String> {
+        let Some((light, main, strong)) = self.tier_models() else { return Vec::new() };
+        let mut out = vec![main];
+        for m in [light, strong] {
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        }
+        out
+    }
 }
 
 /// Plafonds de l'org (abaissables seulement, D6).
@@ -301,4 +333,42 @@ pub struct LlmPolicy {
     pub providers: Vec<PolicyProvider>,
     /// Politique runtime.
     pub runtime: OrgRuntimePolicy,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider(json: &str) -> PolicyProvider {
+        serde_json::from_str(json).expect("fournisseur")
+    }
+
+    #[test]
+    fn ancienne_politique_sans_paliers_light_strong_main() {
+        let p = provider(r#"{"id":"openai","modelId":"gpt-main"}"#);
+        assert_eq!(p.tier_models(), Some(("gpt-main".into(), "gpt-main".into(), "gpt-main".into())));
+        assert_eq!(p.allowed_models(), ["gpt-main"]);
+    }
+
+    #[test]
+    fn paliers_poses_dedoublonnes_et_ordonnes() {
+        let p = provider(r#"{"id":"openai","modelId":"m","lightModelId":"l","strongModelId":"s"}"#);
+        assert_eq!(p.tier_models(), Some(("l".into(), "m".into(), "s".into())));
+        assert_eq!(p.allowed_models(), ["m", "l", "s"]);
+        let p = provider(r#"{"id":"openai","modelId":"m","lightModelId":"m","strongModelId":"s"}"#);
+        assert_eq!(p.allowed_models(), ["m", "s"]);
+    }
+
+    #[test]
+    fn sans_modele_main_rien_n_est_autorise() {
+        let p = provider(r#"{"id":"openai","lightModelId":"l","strongModelId":"s"}"#);
+        assert_eq!(p.tier_models(), None);
+        assert!(p.allowed_models().is_empty());
+    }
+
+    #[test]
+    fn champs_inconnus_ignores_par_un_runtime_ancien_ou_nouveau() {
+        let p = provider(r#"{"id":"openai","modelId":"m","futur":true,"gatewayUrl":"https://g.example.com"}"#);
+        assert_eq!(p.gateway_url.as_deref(), Some("https://g.example.com"));
+    }
 }

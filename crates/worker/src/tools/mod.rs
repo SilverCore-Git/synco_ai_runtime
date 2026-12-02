@@ -228,6 +228,9 @@ pub enum Decision {
     AskConfirmation,
     /// Exécution immédiate.
     Auto,
+    /// Outil que le worker ne sait pas exécuter (`device_only`, outil client non pris en charge) : refusé
+    /// d'emblée, sans confirmation inutile (relecture m10).
+    Unavailable,
 }
 
 /// Politique d'un outil : celle de l'org si elle est donnée, sinon `ask` pour un outil mutant et
@@ -240,6 +243,9 @@ pub fn decide(spec: Option<&ToolSpec>, policy: &BTreeMap<String, ToolPolicy>) ->
     }
     if spec.interactive {
         return Decision::AwaitUser;
+    }
+    if !executable(spec) {
+        return Decision::Unavailable;
     }
     match effective_policy(spec, policy) {
         ToolPolicy::Ask => Decision::AskConfirmation,

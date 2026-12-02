@@ -61,7 +61,9 @@ mod tests {
             assert!(!names.contains(&"change_org_settings".to_owned()), "{plan:?} : outil d'appareil seulement");
         }
         let write = specs.iter().find(|s| s.name == "change_org_settings");
-        assert_eq!(decide(write, &policy), Decision::AskConfirmation, "sensible : jamais auto");
+        // Ni confirmation ni exécution : refusé d'emblée (relecture m10), même sous une politique `auto`.
+        assert_eq!(decide(write, &policy), Decision::Unavailable, "jamais exécuté par le worker");
+        assert_eq!(decide(write, &BTreeMap::new()), Decision::Unavailable);
         let read = specs.iter().find(|s| s.name == "read_org_settings");
         assert_eq!(decide(read, &BTreeMap::new()), Decision::Auto);
     }

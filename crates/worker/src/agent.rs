@@ -1536,7 +1536,7 @@ impl Agent {
             }
             // Outil que le modèle ne voit pas (masqué par le plan : `ask` mutant, appareil) mais qu'il
             // appelle quand même : jamais l'ancienne confirmation outil par outil, retour à `propose_actions`.
-            Decision::AskConfirmation | Decision::Auto
+            Decision::AskConfirmation | Decision::Auto | Decision::Unavailable
                 if self.init.plan.is_some() && !self.llm_tools.iter().any(|t| t.name == tc.name) =>
             {
                 self.close_call(
@@ -1549,6 +1549,20 @@ impl Agent {
                     }),
                 )
                 .await?;
+                self.persist("running", None).await?;
+                Ok(Flow::Continue)
+            }
+            // Outil que le worker n'exécute pas (appareil seulement) : refus immédiat, pas de confirmation (m10).
+            Decision::Unavailable => {
+                let body = if tc.name == synco_e2ee::plan::config::CONFIG_TOOL {
+                    match tools::org_config::refusal() {
+                        tools::Outcome::Failed(v) => v,
+                        _ => json!({ "error": "tool_unavailable_in_runtime" }),
+                    }
+                } else {
+                    json!({ "error": "tool_unavailable_in_runtime", "tool": tc.name })
+                };
+                self.close_call(&tc.id, &tc.name, ToolStatus::Error, body).await?;
                 self.persist("running", None).await?;
                 Ok(Flow::Continue)
             }

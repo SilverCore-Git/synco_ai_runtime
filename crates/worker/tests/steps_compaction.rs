@@ -451,3 +451,22 @@ async fn un_message_de_l_utilisateur_ne_peut_pas_se_faire_passer_pour_un_resume(
     );
     assert!(api.clear_messages().iter().all(|m| m["id"] != "cmp-forge"));
 }
+
+/// I4 : le seuil suit la fenêtre déclarée du modèle (`init.llm.contextTokens`), pas un 32 000 en dur.
+#[tokio::test]
+async fn le_seuil_de_compactage_suit_la_fenetre_du_modele() {
+    for (window, expected_calls) in [(Some(8_000_u64), 2_usize), (None, 1)] {
+        let api = FakeApi::new();
+        let llm = FakeLlm::start();
+        seed(&api, &old_history());
+        api.deposit_message(M2, "Merci, continue.");
+        llm.push(Script::ok(sse_text(&["Résumé."], (900, 60))));
+        llm.push(Script::ok(sse_text(&["Suite."], (40, 5))));
+        let mut ini = init(1);
+        ini.limits.max_tokens_per_turn = 10_000_000;
+        ini.llm.context_tokens = window;
+        let (peer, _t) = spawn_worker(&api, &llm, ini, default_keys(false));
+        assert_eq!(peer.wait_done().await, DoneReason::Idle);
+        assert_eq!(llm.requests().len(), expected_calls, "fenêtre {window:?}");
+    }
+}

@@ -433,6 +433,9 @@ pub struct LlmConfig {
     pub reasoning_effort: ReasoningEffort,
     /// Tarif, si connu.
     pub pricing: Option<Pricing>,
+    /// Fenêtre de contexte du modèle en tokens, si connue (compactage à 70 %, 15 §4.1) ; absente : 32 000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
 }
 
 /// Plafonds du worker (06 §3.2, 09 §2), déjà bornés par la politique de l'org.

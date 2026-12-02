@@ -1076,6 +1076,7 @@ pub fn init(epoch: u64) -> Init {
             base_url: "https://api.openai.com/v1".into(),
             reasoning_effort: ReasoningEffort::Medium,
             pricing: Some(pipe::Pricing { input_per_m_tok: 2.0, output_per_m_tok: 8.0 }),
+            context_tokens: None,
         },
         limits: limits(),
         tool_policy: BTreeMap::new(),

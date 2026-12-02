@@ -42,7 +42,10 @@ impl Agent {
         if self.compaction_retry_at > self.messages.len() {
             return Ok(());
         }
-        let threshold = history::threshold_tokens(DEFAULT_CONTEXT_TOKENS, self.init.limits.max_tokens_per_turn);
+        let threshold = history::threshold_tokens(
+            self.init.llm.context_tokens.unwrap_or(DEFAULT_CONTEXT_TOKENS),
+            self.init.limits.max_tokens_per_turn,
+        );
         let chars = history::context_chars(&self.messages).saturating_add(self.fixed_chars());
         if history::tokens_of(chars) <= threshold {
             return Ok(());
@@ -66,6 +69,11 @@ impl Agent {
             return Ok(());
         }
         self.messages.insert(plan.cut, m);
+        // Les éléments jamais résumés (plans, étapes, actions) peuvent à eux seuls dépasser le seuil : sans ceci, on
+        // redemanderait un résumé à chaque tranche de messages.
+        if history::tokens_of(history::context_chars(&self.messages).saturating_add(self.fixed_chars())) > threshold {
+            self.compaction_retry_at = self.messages.len().saturating_add(RETRY_AFTER_MESSAGES);
+        }
         // Enregistré tout de suite : la frontière fait partie du transcript, une reprise reconstruit le même contexte.
         self.persist("running", None).await?;
         self.link.send(log("info", "compacted", &[("dropped", json!(plan.dropped))])).await?;

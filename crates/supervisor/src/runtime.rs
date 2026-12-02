@@ -774,6 +774,7 @@ impl Runtime {
                 base_url,
                 reasoning_effort: effort,
                 pricing,
+                context_tokens: None,
             },
             limits,
             tool_policy: policy.map(|p| p.runtime.tool_policy.clone()).unwrap_or_default(),

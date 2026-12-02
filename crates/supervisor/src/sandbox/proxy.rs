@@ -15,6 +15,10 @@
 //! - borne la mémoire qu'un worker peut lui faire consommer (I1) : 4 connexions par socket, place
 //!   prise **avant** la lecture du corps, corps ≤ [`MAX_REQUEST_BYTES`] lu en 30 s au plus, octets en
 //!   tampon plafonnés par worker et pour tout le runtime ;
+//! - contrôle le **modèle** (15 §6.7) : le champ `model` du corps JSON d'un `POST` de chat doit figurer dans
+//!   l'ensemble autorisé de la route ([`LlmRoute::allowed_models`], issu de la liste de l'admin) ; sinon
+//!   `403 proxy_model_forbidden` ; corps non JSON, sans `model` ou ambigu → `400 proxy_model_missing` ; aucun
+//!   appel au fournisseur dans les deux cas ([`check_model`]) ;
 //! - applique les quotas de D6 (I3) : débit d'appels, appels et tokens par tour (fenêtre
 //!   `maxTurnDurationSecs`), tokens sur la vie du worker, débit et tokens pour tout le runtime ;
 //!   tokens comptés d'après `usage` renvoyé par le fournisseur, sinon estimés (octets / 4) ; durée
@@ -255,6 +259,81 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
 pub fn allowed_request(provider: &str, method: &Method, path_and_query: &str) -> bool {
     let chat = if provider == "gateway" { "/v1/chat/completions" } else { "/chat/completions" };
     (method == Method::POST && path_and_query == chat) || (method == Method::GET && path_and_query == "/models")
+}
+
+/// Refus du contrôle de modèle (15 §6.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelRefusal {
+    /// Corps non JSON, sans `model` textuel, ou `model` ambigu (clé répétée, autre casse) : `400 proxy_model_missing`.
+    Missing,
+    /// `model` hors de l'ensemble autorisé : `403 proxy_model_forbidden`.
+    Forbidden,
+}
+
+impl ModelRefusal {
+    fn response(self) -> Response {
+        match self {
+            Self::Missing => refuse(StatusCode::BAD_REQUEST, "proxy_model_missing"),
+            Self::Forbidden => refuse(StatusCode::FORBIDDEN, "proxy_model_forbidden"),
+        }
+    }
+}
+
+/// Clés de premier niveau d'un corps de chat qui désignent le modèle, repérées **sans** interpréter le reste.
+#[derive(Default)]
+struct ModelKeys {
+    /// Valeurs de la clé exacte `model`.
+    exact: Vec<serde_json::Value>,
+    /// Clés qui ne diffèrent de `model` que par la casse (un serveur à la lecture insensible à la casse, par
+    /// exemple en Go, les confondrait avec `model`).
+    lookalikes: usize,
+}
+
+impl<'de> serde::Deserialize<'de> for ModelKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ModelKeys;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("un objet JSON")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<ModelKeys, A::Error> {
+                let mut out = ModelKeys::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "model" {
+                        out.exact.push(map.next_value::<serde_json::Value>()?);
+                    } else {
+                        if key.eq_ignore_ascii_case("model") {
+                            out.lookalikes = out.lookalikes.saturating_add(1);
+                        }
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// Contrôle du modèle demandé par le worker (15 §6.7, `proxy_model_forbidden`) : lit `model` dans le corps JSON
+/// déjà lu en entier. Exige **exactement une** clé `model` textuelle, sans homonyme à la casse près (un serveur
+/// amont qui lirait une autre occurrence contournerait le contrôle) ; refuse tout modèle hors de `allowed`.
+///
+/// # Errors
+/// [`ModelRefusal::Missing`] si le corps n'est pas un objet JSON, n'a pas de `model` textuel unique ;
+/// [`ModelRefusal::Forbidden`] si le modèle n'est pas dans `allowed` (liste vide : tout est refusé).
+pub fn check_model(body: &[u8], allowed: &[String]) -> Result<(), ModelRefusal> {
+    let keys: ModelKeys = serde_json::from_slice(body).map_err(|_| ModelRefusal::Missing)?;
+    if keys.lookalikes > 0 || keys.exact.len() != 1 {
+        return Err(if keys.exact.is_empty() && keys.lookalikes == 0 {
+            ModelRefusal::Missing
+        } else {
+            ModelRefusal::Forbidden
+        });
+    }
+    let Some(model) = keys.exact.first().and_then(serde_json::Value::as_str) else { return Err(ModelRefusal::Missing) };
+    if allowed.iter().any(|m| m == model) { Ok(()) } else { Err(ModelRefusal::Forbidden) }
 }
 
 fn refuse(status: StatusCode, code: &'static str) -> Response {
@@ -574,6 +653,14 @@ async fn handle(State(ctx): State<Arc<RouteCtx>>, req: Request) -> Response {
         Ok(b) => b,
         Err((status, code)) => return refuse(status, code),
     };
+    // 15 §6.7 : le modèle est contrôlé AVANT les quotas et avant tout appel au fournisseur. `GET /models` n'a pas de
+    // corps et reste permis (liste du fournisseur, sans effet).
+    if parts.method == Method::POST
+        && let Err(refusal) = check_model(&body, &ctx.route.allowed_models)
+    {
+        tracing::warn!(code = "model_forbidden", provider = %ctx.route.provider, refusal = ?refusal, "appel LLM refusé (modèle)");
+        return refusal.response();
+    }
     if let Err(code) = admit(&ctx, body.len()) {
         tracing::info!(code, provider = %ctx.route.provider, "appel LLM refusé (quota)");
         return refuse(StatusCode::TOO_MANY_REQUESTS, code);
@@ -717,6 +804,60 @@ mod tests {
         ] {
             assert!(!allowed_request("openai", &m, p), "{m} {p}");
         }
+    }
+
+    fn allowed(models: &[&str]) -> Vec<String> {
+        models.iter().map(|m| (*m).to_owned()).collect()
+    }
+
+    /// 15 §6.7 : hors de l'ensemble `{ main, light, strong }` → `Forbidden` ; échoue sans le contrôle de liste.
+    #[test]
+    fn modele_hors_liste_refuse() {
+        let set = allowed(&["gpt-main", "gpt-mini"]);
+        assert_eq!(check_model(br#"{"model":"gpt-main","messages":[]}"#, &set), Ok(()));
+        assert_eq!(check_model(br#"{"messages":[],"model":"gpt-mini"}"#, &set), Ok(()));
+        assert_eq!(check_model(br#"{"model":"gpt-strong"}"#, &set), Err(ModelRefusal::Forbidden));
+        assert_eq!(check_model(br#"{"model":"GPT-MAIN"}"#, &set), Err(ModelRefusal::Forbidden));
+        assert_eq!(check_model(br#"{"model":"gpt-main "}"#, &set), Err(ModelRefusal::Forbidden));
+        assert_eq!(check_model(br#"{"model":""}"#, &set), Err(ModelRefusal::Forbidden));
+        // Liste vide : tout est refusé (jamais « tout est permis »).
+        assert_eq!(check_model(br#"{"model":"gpt-main"}"#, &[]), Err(ModelRefusal::Forbidden));
+    }
+
+    #[test]
+    fn corps_sans_modele_ou_non_json() {
+        let set = allowed(&["m"]);
+        for body in [
+            &b""[..],
+            b"{}",
+            b"not json",
+            b"[]",
+            br#""m""#,
+            br#"{"model":42}"#,
+            br#"{"model":null}"#,
+            br#"{"model":["m"]}"#,
+            br#"{"model":{"id":"m"}}"#,
+        ] {
+            assert_eq!(check_model(body, &set), Err(ModelRefusal::Missing), "{}", String::from_utf8_lossy(body));
+        }
+    }
+
+    /// Un serveur amont qui lirait une autre occurrence de `model` contournerait le contrôle : clé répétée, autre
+    /// casse, ou clé écrite avec des échappements sont refusées ou lues comme `model`.
+    #[test]
+    fn modele_ambigu_refuse() {
+        let set = allowed(&["permis"]);
+        for body in [
+            &br#"{"model":"permis","model":"interdit"}"#[..],
+            br#"{"model":"interdit","model":"permis"}"#,
+            br#"{"model":"permis","Model":"interdit"}"#,
+            br#"{"MODEL":"interdit","model":"permis"}"#,
+            br#"{"model":"permis","mod\u0065l":"interdit"}"#,
+        ] {
+            assert_eq!(check_model(body, &set), Err(ModelRefusal::Forbidden), "{}", String::from_utf8_lossy(body));
+        }
+        // Une clé imbriquée n'est pas le modèle de la requête.
+        assert_eq!(check_model(br#"{"model":"permis","metadata":{"model":"autre"}}"#, &set), Ok(()));
     }
 
     #[test]

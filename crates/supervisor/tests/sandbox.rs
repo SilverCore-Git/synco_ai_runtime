@@ -343,7 +343,12 @@ async fn mandataire_llm_injecte_la_cle() {
     let l = launcher(&run, Mode::Sandboxed, LlmProxy::new(secrets, Default::default()).unwrap()).await;
     let t = Duration::from_secs(30);
     let route = |provider: &str| {
-        Some(LlmRoute { provider: provider.into(), base_url: base.clone(), budget: LlmBudget::default() })
+        Some(LlmRoute {
+            provider: provider.into(),
+            base_url: base.clone(),
+            budget: LlmBudget::default(),
+            allowed_models: vec!["m".into()],
+        })
     };
     let args = |m: &str, p: &str| vec![m.to_owned(), p.to_owned(), "Bearer forge-par-le-worker".to_owned()];
     let r =
@@ -409,6 +414,7 @@ async fn proxy_web_joint_depuis_le_bac_a_sable() {
         provider: "openai".into(),
         base_url: "https://api.example.com/v1".into(),
         budget: LlmBudget::default(),
+        allowed_models: Vec::new(),
     });
     let case = |route: Option<WebRoute>| {
         let l = &l;
@@ -467,6 +473,7 @@ async fn relais_cdn_joint_depuis_le_bac_a_sable() {
         provider: "openai".into(),
         base_url: "https://api.example.com/v1".into(),
         budget: LlmBudget::default(),
+        allowed_models: Vec::new(),
     });
     let case = |route: Option<CdnRoute>| {
         let l = &l;
@@ -572,6 +579,7 @@ async fn lancement_refuse_sans_reste() {
         provider: "openai".into(),
         base_url: "http://evil.example.com/v1".into(),
         budget: LlmBudget::default(),
+        allowed_models: Vec::new(),
     };
     let args = synco_ai_runtime::sandbox::ChildArgs { payload: "worker".into(), ..Default::default() };
     let err = l.spawn_child(args, &limits(), Some(route), vec![]).await.unwrap_err();

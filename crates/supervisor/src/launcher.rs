@@ -77,6 +77,10 @@ pub struct LlmRoute {
     pub base_url: String,
     /// Quotas appliqués par le mandataire (D6, `init.limits`).
     pub budget: LlmBudget,
+    /// Modèles que ce worker peut demander (15 §6.7) : `{ main, light, strong }` du fournisseur de la
+    /// conversation, ou le seul modèle autorisé d'un enfant sur un autre fournisseur. Le mandataire
+    /// refuse tout autre `model` (`403 proxy_model_forbidden`) ; **vide = tout refusé**.
+    pub allowed_models: Vec<String>,
 }
 
 /// Quotas d'appels LLM d'un worker, appliqués par le mandataire (D6 ; valeurs d'`init.limits`).

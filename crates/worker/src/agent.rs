@@ -1273,8 +1273,8 @@ impl Agent {
                 mode: Some(mode.unwrap_or(pipe::PlanMode::Plan)),
                 effort: self.init.llm.reasoning_effort,
                 profile: None,
-                // Aucun outil n'est chargé à la demande dans le worker : le manifeste est donné en entier.
-                has_deferred_tools: false,
+                // Le bloc `find_tools` n'est donné que si l'outil est réellement offert au modèle.
+                has_deferred_tools: self.llm_tools.iter().any(|t| t.name == "find_tools"),
                 subagents_allowed: false,
                 resources: 0,
                 dm_excerpts: 0,

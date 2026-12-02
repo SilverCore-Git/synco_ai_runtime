@@ -15,6 +15,7 @@ pub mod files;
 pub mod members;
 pub mod messages;
 pub mod notifications;
+pub mod org_config;
 pub mod reports;
 pub mod search;
 pub mod spaces;
@@ -191,6 +192,7 @@ fn domain_handles(name: &str) -> bool {
         reports::HANDLED.as_slice(),
         support::HANDLED.as_slice(),
         web::HANDLED.as_slice(),
+        org_config::HANDLED.as_slice(),
         agent::HANDLED.as_slice(),
     ]
     .iter()
@@ -227,6 +229,9 @@ pub enum Decision {
     AskConfirmation,
     /// Exécution immédiate.
     Auto,
+    /// Outil que le worker ne sait pas exécuter (`device_only`, outil client non pris en charge) : refusé
+    /// d'emblée, sans confirmation inutile (relecture m10).
+    Unavailable,
 }
 
 /// Politique d'un outil : celle de l'org si elle est donnée, sinon `ask` pour un outil mutant et
@@ -239,6 +244,9 @@ pub fn decide(spec: Option<&ToolSpec>, policy: &BTreeMap<String, ToolPolicy>) ->
     }
     if spec.interactive {
         return Decision::AwaitUser;
+    }
+    if !executable(spec) {
+        return Decision::Unavailable;
     }
     match effective_policy(spec, policy) {
         ToolPolicy::Ask => Decision::AskConfirmation,
@@ -353,6 +361,9 @@ async fn run_domain(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> Outcome {
         return o;
     }
     if let Some(o) = web::run(ctx, name, args).await {
+        return o;
+    }
+    if let Some(o) = org_config::run(ctx, name, args).await {
         return o;
     }
     agent::run(ctx, name, args).await.unwrap_or_else(|| unavailable(name))

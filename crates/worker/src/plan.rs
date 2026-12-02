@@ -27,8 +27,9 @@ pub const MAX_PLANS_PER_TURN: usize = 3;
 /// Description de l'outil donnée au modèle (12 §3.1, PC58), reprise telle quelle.
 pub const DESCRIPTION: &str = "Propose un plan d'actions que l'utilisateur validera. Déclare pour chaque action, dans `after`, toutes les actions dont elle a **réellement** besoin, et seulement celles-là : une action sans `after` démarre tout de suite, et les actions prêtes s'exécutent **en parallèle**. N'ajoute jamais de dépendance pour imposer un ordre d'affichage ou par prudence : chaque `after` superflu ralentit le plan. Quand une action utilise l'identifiant créé par une autre, mets cette autre dans `after` et l'identifiant dans `argsRefs` (`\"$<n>.id\"`). Regroupe les actions liées avec `groups` (par exemple une catégorie et ses salons) pour que l'utilisateur lise le plan facilement ; les groupes ne changent pas l'exécution. Un plan compte **au plus 100 actions** (et 2 000 dépendances au total) : au-delà, découpe le travail en plusieurs plans successifs, chacun cohérent et utile seul (par exemple une catégorie complète par plan), et propose le suivant une fois le précédent exécuté. Tu as droit à 3 plans consécutifs par tour.";
 
-/// `kind` proposables (12 §4, §4.2) ; un kind de L00i n'est admis que si son outil est proposable.
-pub const KINDS: [&str; 14] = [
+/// `kind` proposables (12 §4, §4.2, §4.2 bis) ; un kind de L00i ou de configuration n'est admis que si
+/// son outil est proposable (`change_org_settings` pour la configuration).
+pub const KINDS: [&str; 24] = [
     "category.create",
     "thread.create",
     "folder.create",
@@ -43,6 +44,16 @@ pub const KINDS: [&str; 14] = [
     "thread.add_members",
     "support.create",
     "support.reply",
+    "org.settings.update",
+    "org.modules.update",
+    "org.ai.config.update",
+    "org.ai.policy.update",
+    "org.ai.key.set",
+    "org.ai.personal_provider.block",
+    "personal_provider.upsert",
+    "personal_provider.delete",
+    "personal_provider.key.set",
+    "ai.self.opt_in",
 ];
 
 /// `propose_actions` tel que le voit le modèle.
@@ -164,10 +175,32 @@ pub fn propose(
         "actionCount": graph.actions().len(),
         "createdAt": iso(now_secs),
         "expiresAt": iso(now_secs.saturating_add(cfg.confirmation_timeout_secs)),
-        "actions": graph.actions().iter().map(|a| json!({ "n": a.n, "executor": a.executor.as_str(), "after": a.after })).collect::<Vec<_>>(),
+        "actions": graph.actions().iter().zip(actions).map(|(a, clear)| {
+            let mut m = json!({ "n": a.n, "executor": a.executor.as_str(), "after": a.after });
+            if let Some(c) = config_meta(clear) {
+                crate::json_set(&mut m, "config", c);
+            }
+            m
+        }).collect::<Vec<_>>(),
         "serverDigests": digests.iter().map(|(n, d)| json!({ "n": n, "sha256Hex": d })).collect::<Vec<_>>(),
     });
     Ok(Proposal { plan, graph, meta })
+}
+
+/// Métadonnée en clair d'une action de configuration (12 §4.2 bis, 15 §13.3 point 1) : `kind`, et pour
+/// `ai.self.opt_in` la fonctionnalité et le sens, pour que l'API refuse au dépôt (`403 permission_required`)
+/// une action que le propriétaire ne pourrait pas faire à l'écran. Rien d'autre des arguments ne sort du
+/// plan chiffré ; `None` pour un autre kind. L'appareil recontrôle et la route exécutée fait foi.
+#[must_use]
+pub fn config_meta(action: &Value) -> Option<Value> {
+    let kind = ActionKind::parse(action.get("kind")?.as_str()?).ok().filter(|k| k.is_config())?;
+    let mut meta = json!({ "kind": kind.as_str() });
+    if kind == ActionKind::AiSelfOptIn {
+        let args = action.get("args")?;
+        crate::json_set(&mut meta, "feature", args.get("feature")?.clone());
+        crate::json_set(&mut meta, "enabled", args.get("enabled")?.clone());
+    }
+    Some(meta)
 }
 
 /// Action telle que l'API la sert (`PlanView.actions`, 12 §12.1).
@@ -457,6 +490,54 @@ mod tests {
         assert!(graph_from(&plan, &served("device"), PlanMode::Plan).is_some());
         assert!(graph_from(&plan, &served("agent"), PlanMode::Plan).is_none(), "agent interdit en mode plan");
         assert!(graph_from(&plan, &served("agent"), PlanMode::Auto).is_some());
+    }
+
+    #[test]
+    fn configuration_toujours_appareil_et_meta_en_clair() {
+        use runtime_protocol::pipe::PlanInit;
+        let plan_args = json!({ "summary": "Réglages", "actions": [
+            { "n": 1, "kind": "ai.self.opt_in", "args": { "feature": "web_access", "enabled": true } },
+            { "n": 2, "kind": "org.modules.update", "args": { "modules": { "agenda": true } } },
+            { "n": 3, "kind": "category.create", "args": { "name": "Finance" } } ] });
+        let cfg = PlanInit { mode: PlanMode::Auto, concurrency: 4, confirmation_timeout_secs: 3_600 };
+        let specs: Vec<ToolSpec> = ["change_org_settings", "create_thread"]
+            .iter()
+            .map(|n| ToolSpec {
+                name: (*n).to_owned(),
+                description: String::new(),
+                category: "client".to_owned(),
+                mutating: true,
+                interactive: false,
+                parameters: json!({ "type": "object" }),
+                domain: None,
+                risk: Some("RP".to_owned()),
+                sensitive: true,
+                default_policy: None,
+                sensitive_auto_allowed: false,
+                untrusted: None,
+                runtime: Some("device_only".to_owned()),
+            })
+            .collect();
+        let facts = ExecutorFacts {
+            available_tools: ["change_org_settings", "create_thread"].iter().map(|s| (*s).to_owned()).collect(),
+            ..ExecutorFacts::default()
+        };
+        let ids = ("6c2d3e4f-5061-4b72-8c83-a4b5c6d7e8f9", "0f0e0d0c-0b0a-4908-8706-050403020100", "call_1");
+        let p = propose(&plan_args, ids, 1_795_000_000, &cfg, &specs, &BTreeMap::new(), &facts).unwrap();
+        let meta = p.meta["actions"].as_array().unwrap();
+        // Mode autonome : un réglage reste à l'appareil (PC149) ; la métadonnée n'existe que pour la configuration.
+        assert_eq!(meta[0]["executor"], "device");
+        assert_eq!(meta[0]["config"], json!({ "kind": "ai.self.opt_in", "feature": "web_access", "enabled": true }));
+        assert_eq!(meta[1]["executor"], "device");
+        assert_eq!(meta[1]["config"], json!({ "kind": "org.modules.update" }));
+        assert!(meta[2].get("config").is_none());
+        // Une API qui servirait l'agent comme exécutant d'un réglage : graphe incohérent, rien ne part.
+        let served = PlanView::parse(&json!({ "status": "accepted", "actions": [
+            { "n": 1, "executor": "agent", "after": [], "ready": true, "state": "pending", "output": null },
+            { "n": 2, "executor": "device", "after": [], "ready": true, "state": "pending", "output": null },
+            { "n": 3, "executor": "device", "after": [], "ready": true, "state": "pending", "output": null } ] }))
+        .unwrap();
+        assert!(graph_from(&p.plan, &served, PlanMode::Auto).is_none());
     }
 
     #[test]

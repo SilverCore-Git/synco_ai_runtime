@@ -1815,3 +1815,7 @@ Un commit par point, chacun avec un test qui échoue sans lui.
 - **Prompt** : `agent.rs` assemble avec le mandat réel (`init.plan`), `steps` seulement si `update_steps` est offert,
   plus de mode plan par défaut (`prompt::system_prompt` supprimé, `assemble_without` ajouté).
 - **Tests** : `tests/steps_compaction.rs` (9) et unitaires `history` ; chaque invariant a été vérifié par mutation.
+- **L17-conf** (2026-12-02) : kinds de configuration dans synco-e2ee (`plan/config.rs`, aucune clé dans un plan),
+  worker (`org_config.rs`, métadonnée `config` pour le refus au dépôt), vecteurs `org-config-kinds.json` et
+  `secret-paste-cases.json`, copie du prompt. `cargo test --workspace` 494/0 (deux tests d'intégration du
+  superviseur instables sous charge au premier passage, verts au second).

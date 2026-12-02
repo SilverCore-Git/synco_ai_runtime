@@ -135,6 +135,36 @@ impl LlmResponse {
     }
 }
 
+/// Refus **du mandataire** (corps `{"error":"proxy_*"}`) qui change la conduite du worker (15 §6.7, §6.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyRefusal {
+    /// `403 proxy_model_forbidden` : modèle hors de l'ensemble autorisé (bug ou worker hostile). **Aucun repli** :
+    /// `provider_error` pour le parent, `tool_failed` pour un enfant, et journal `model_forbidden`.
+    ModelForbidden,
+    /// `400 proxy_model_missing` : corps sans `model` utilisable (bug du worker) ; même conduite que ci-dessus.
+    ModelMissing,
+}
+
+impl ProxyRefusal {
+    /// Code du journal du worker (`model_forbidden`), sans contenu.
+    #[must_use]
+    pub const fn log_code(self) -> &'static str {
+        "model_forbidden"
+    }
+}
+
+/// Reconnaît un refus de modèle du mandataire d'après le statut et le corps de la réponse. Un `404` du
+/// fournisseur (`model_not_found`) n'en est pas un : c'est le repli du §6.9 (même appel au palier `main`).
+#[must_use]
+pub fn proxy_refusal(status: u16, body: &[u8]) -> Option<ProxyRefusal> {
+    let code = serde_json::from_slice::<serde_json::Value>(body).ok()?.get("error")?.as_str()?.to_owned();
+    match (status, code.as_str()) {
+        (403, "proxy_model_forbidden") => Some(ProxyRefusal::ModelForbidden),
+        (400, "proxy_model_missing") => Some(ProxyRefusal::ModelMissing),
+        _ => None,
+    }
+}
+
 /// Envoie `req` au mandataire par le socket `socket` (une connexion par requête).
 pub async fn send(socket: &Path, req: LlmRequest) -> Result<LlmResponse, LlmError> {
     let mut builder =
@@ -159,4 +189,26 @@ pub async fn send(socket: &Path, req: LlmRequest) -> Result<LlmResponse, LlmErro
     let status = resp.status().as_u16();
     let (parts, body) = resp.into_parts();
     Ok(LlmResponse { status, headers: parts.headers, body, conn })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refus_de_modele_reconnus_sans_repli_possible() {
+        assert_eq!(proxy_refusal(403, br#"{"error":"proxy_model_forbidden"}"#), Some(ProxyRefusal::ModelForbidden));
+        assert_eq!(proxy_refusal(400, br#"{"error":"proxy_model_missing"}"#), Some(ProxyRefusal::ModelMissing));
+        assert_eq!(ProxyRefusal::ModelForbidden.log_code(), "model_forbidden");
+    }
+
+    #[test]
+    fn autres_reponses_ne_sont_pas_des_refus_de_modele() {
+        // Modèle inconnu du fournisseur : repli sur `main`, pas un refus du mandataire.
+        assert_eq!(proxy_refusal(404, br#"{"error":{"code":"model_not_found"}}"#), None);
+        assert_eq!(proxy_refusal(404, br#"{"error":"proxy_model_forbidden"}"#), None);
+        assert_eq!(proxy_refusal(429, br#"{"error":"proxy_token_budget"}"#), None);
+        assert_eq!(proxy_refusal(403, b"pas du json"), None);
+        assert_eq!(proxy_refusal(403, br#"{"error":42}"#), None);
+    }
 }

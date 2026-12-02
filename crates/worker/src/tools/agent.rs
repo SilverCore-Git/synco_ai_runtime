@@ -1,6 +1,8 @@
 //! Outils `client` du domaine `agent` exécutés par le worker (L15-agent). Vide au socle L15-0 : le domaine y
 //! déclare ses noms dans [`HANDLED`] et les exécute dans [`run`], sans toucher à `mod.rs`.
 
+pub mod model_access;
+
 use serde_json::Value;
 
 use super::{Outcome, ToolCtx};

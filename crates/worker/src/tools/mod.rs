@@ -15,6 +15,7 @@ pub mod files;
 pub mod members;
 pub mod messages;
 pub mod notifications;
+pub mod org_config;
 pub mod reports;
 pub mod search;
 pub mod spaces;
@@ -190,6 +191,7 @@ fn domain_handles(name: &str) -> bool {
         reports::HANDLED.as_slice(),
         support::HANDLED.as_slice(),
         web::HANDLED.as_slice(),
+        org_config::HANDLED.as_slice(),
         agent::HANDLED.as_slice(),
     ]
     .iter()
@@ -349,6 +351,9 @@ async fn run_domain(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> Outcome {
         return o;
     }
     if let Some(o) = web::run(ctx, name, args).await {
+        return o;
+    }
+    if let Some(o) = org_config::run(ctx, name, args).await {
         return o;
     }
     agent::run(ctx, name, args).await.unwrap_or_else(|| unavailable(name))

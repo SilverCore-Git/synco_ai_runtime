@@ -51,6 +51,10 @@ pub const PREFIXED_MIN_LEN: usize = 20;
 pub const ENTROPY_MIN_LEN: usize = 32;
 /// Entropie de Shannon minimale (bits par caractère) d'un jeton sans préfixe.
 pub const ENTROPY_MIN_BITS: f64 = 4.0;
+/// Longueur minimale d'un jeton fait de chiffres hexadécimaux minuscules (règle dédiée).
+pub const HEX_MIN_LEN: usize = 32;
+/// Hôtes dont les adresses sont retirées avant l'analyse (identifiants de documents, pas des clés).
+pub const IGNORED_URL_HOSTS: [&str; 2] = ["docs.google.com", "drive.google.com"];
 
 const fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
@@ -87,6 +91,9 @@ pub fn token_is_secret(token: &str) -> bool {
     if SECRET_PREFIXES.iter().any(|p| token.starts_with(p)) && len >= PREFIXED_MIN_LEN {
         return true;
     }
+    if len >= HEX_MIN_LEN && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return true;
+    }
     if len < ENTROPY_MIN_LEN {
         return false;
     }
@@ -99,7 +106,35 @@ pub fn token_is_secret(token: &str) -> bool {
 /// Le texte contient-il un jeton qui ressemble à une clé d'API (15 §13.4) ?
 #[must_use]
 pub fn looks_like_secret(text: &str) -> bool {
-    text.split(|c: char| !is_token_char(c)).any(token_is_secret)
+    without_ignored_urls(text).split(|c: char| !is_token_char(c)).any(token_is_secret)
+}
+
+/// Le texte sans les adresses `http(s)://` des hôtes de [`IGNORED_URL_HOSTS`] (jusqu'au prochain blanc).
+fn without_ignored_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("http") {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let after_scheme = from.strip_prefix("https://").or_else(|| from.strip_prefix("http://"));
+        let Some(tail) = after_scheme else {
+            out.push_str("http");
+            rest = from.get(4..).unwrap_or_default();
+            continue;
+        };
+        let host_end = tail.find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace()).unwrap_or(tail.len());
+        let host = tail.get(..host_end).unwrap_or_default();
+        if IGNORED_URL_HOSTS.contains(&host) {
+            let url_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+            rest = tail.get(url_end..).unwrap_or_default();
+        } else {
+            let scheme_len = from.len().saturating_sub(tail.len());
+            out.push_str(from.get(..scheme_len).unwrap_or_default());
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn normalized_field(name: &str) -> String {

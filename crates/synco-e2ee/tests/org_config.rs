@@ -101,6 +101,9 @@ fn detection_des_cles_collees() {
     let v = load("secret-paste-cases.json");
     assert_eq!(v["prefixedMinLength"], config::PREFIXED_MIN_LEN);
     assert_eq!(v["entropyMinLength"], config::ENTROPY_MIN_LEN);
+    assert_eq!(v["hexMinLength"], config::HEX_MIN_LEN);
+    let hosts: Vec<&str> = v["ignoredUrlHosts"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
+    assert_eq!(hosts, config::IGNORED_URL_HOSTS);
     let prefixes: Vec<&str> = v["prefixes"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
     assert_eq!(prefixes, config::SECRET_PREFIXES);
     for c in v["cases"].as_array().unwrap() {

@@ -48,6 +48,9 @@ use crate::transcript::{self, Message, PendingToolCall, Role, ToolCall, ToolStat
 
 /// Résultat d'un outil dont l'exécution a été interrompue (08 §5, texte exact de la spec).
 pub use crate::tools::UNKNOWN_OUTCOME_NOTE;
+
+/// Outil qui lance un sous-agent (15 §2.2) : jamais relancé automatiquement à la reprise (G6).
+pub const SPAWN_SUBAGENT: &str = "spawn_subagent";
 /// Refus de l'utilisateur (même texte que `aiTurnRunner.ts`).
 pub const REJECTED_BY_USER: &str = "Action refusée par l'utilisateur.";
 /// Plafond de `consumedInbox` par écriture (04 §4.2).
@@ -640,7 +643,9 @@ impl Agent {
                 if answered.contains(&tc.id) {
                     continue;
                 }
-                let is_mutating = mutating.get(&tc.name).copied().unwrap_or(true);
+                // G6 (15 §2.6, 08 §5.1 règle 2) : `spawn_subagent` est toujours repris comme un outil mutant
+                // (`unknown_outcome`, jamais relancé), quoi que dise le manifeste servi (`mutating`, `mayMutate`).
+                let is_mutating = tc.name == SPAWN_SUBAGENT || mutating.get(&tc.name).copied().unwrap_or(true);
                 let confirmed = pending.as_ref().is_some_and(|p| p.id == tc.id && p.name == tc.name);
                 match tc.status {
                     ToolStatus::Executing if is_mutating => {

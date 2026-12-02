@@ -1189,6 +1189,57 @@ async fn fournisseur_gemini_tour_simple() {
     assert_eq!(msgs[1]["usage"]["totalTokens"], 7);
 }
 
+/// L17-anthropic : tour complet par l'API Messages (appel d'outil, résultat regroupé, texte, usage), sans clé.
+#[tokio::test]
+async fn fournisseur_anthropic_outil_et_texte() {
+    let api = FakeApi::new();
+    let llm = FakeLlm::start();
+    api.with(|st| {
+        st.tool_data.insert("list_spaces".into(), json!([{ "id": "s1", "name": "Marketing" }]));
+    });
+    api.deposit_message(M1, "Liste les espaces");
+    let ev = |t: &str, v: Value| format!("event: {t}\ndata: {v}\n\n");
+    llm.push(Script::ok(vec![
+        ev("message_start", json!({"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}})),
+        ev("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"list_spaces","input":{}}})),
+        ev("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}})),
+        ev("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        ev("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}})),
+        ev("message_stop", json!({"type":"message_stop"})),
+    ]));
+    llm.push(Script::ok(vec![
+        ev("message_start", json!({"type":"message_start","message":{"usage":{"input_tokens":20,"output_tokens":1}}})),
+        ev(
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        ),
+        ev(
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Un espace."}}),
+        ),
+        ev("content_block_stop", json!({"type":"content_block_stop","index":0})),
+        ev(
+            "message_delta",
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}),
+        ),
+        ev("message_stop", json!({"type":"message_stop"})),
+    ]));
+    let mut ini = init(1);
+    ini.llm.provider = runtime_protocol::pipe::LlmProvider::Anthropic;
+    ini.llm.model = "claude-sonnet-5-5".into();
+    let (peer, _t) = spawn_worker(&api, &llm, ini, default_keys(false));
+    assert_eq!(peer.wait_done().await, DoneReason::Idle);
+    let reqs = llm.requests();
+    assert!(reqs[0]["system"].is_string());
+    assert_eq!(reqs[0]["max_tokens"], 4096);
+    assert!(reqs[0].get("messages").is_some() && reqs[0].get("temperature").is_none());
+    let result = &reqs[1]["messages"][2]["content"][0];
+    assert_eq!(result["type"], "tool_result");
+    assert!(result["tool_use_id"].as_str().unwrap().starts_with("call_"), "{result}");
+    let msgs = api.clear_messages();
+    assert_eq!(msgs.last().unwrap()["content"], "Un espace.");
+}
+
 /// PC9 : un flux fermé sans `finish_reason` ni `[DONE]` est une erreur réessayable pour tous les
 /// fournisseurs (OpenAI, `custom`, Mistral, Gemini), jamais une réponse tronquée passée pour complète.
 #[tokio::test]

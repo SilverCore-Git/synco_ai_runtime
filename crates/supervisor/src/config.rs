@@ -323,7 +323,7 @@ impl Config {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Llm {
-    /// Par identifiant de fournisseur (`openai`, `mistral`, `gemini`, `custom`, `gateway`), celui de la
+    /// Par identifiant de fournisseur (`openai`, `mistral`, `gemini`, `anthropic`, `custom`, `gateway`), celui de la
     /// politique de l'org (`GET /llm-policy`).
     #[serde(default)]
     pub providers: BTreeMap<String, Provider>,
@@ -348,7 +348,7 @@ pub struct Provider {
     pub output_eur_per_mtok: Option<f64>,
 }
 
-const KNOWN_PROVIDERS: [&str; 5] = ["openai", "mistral", "gemini", "gateway", "custom"];
+const KNOWN_PROVIDERS: [&str; 6] = ["openai", "mistral", "gemini", "anthropic", "gateway", "custom"];
 
 /// Secret d'un fournisseur, en mémoire seulement.
 pub struct ProviderSecret(pub Zeroizing<Vec<u8>>);
@@ -485,6 +485,10 @@ impl Config {
                 });
                 if !ok {
                     return Err(invalid(format!("llm.providers.{id}.base_url : https attendu")));
+                }
+                // PC153 : la clé Anthropic (`x-api-key`) n'est envoyée qu'à `api.anthropic.com`.
+                if id == "anthropic" && !crate::sandbox::proxy::anthropic_base_url_allowed(url) {
+                    return Err(invalid("llm.providers.anthropic.base_url : l'hôte doit être api.anthropic.com"));
                 }
             }
             for price in [p.input_eur_per_mtok, p.output_eur_per_mtok].into_iter().flatten() {
@@ -733,6 +737,12 @@ allowed_origins = ["https://app.example.com"]
         assert!(Config::parse(&format!("{MIN}\n[llm.providers.openai]\napi_key_env = \"X\"\n")).is_err());
         assert!(Config::parse(&format!("{MIN}\n[llm.providers.custom]\n")).is_err());
         assert!(Config::parse(&format!("{MIN}\n[llm.providers.gateway]\n")).is_ok());
+        // PC153 : la clé Anthropic ne part que vers api.anthropic.com.
+        let anthropic =
+            |url: &str| format!("{MIN}\n[llm.providers.anthropic]\nbase_url = \"{url}\"\napi_key_env = \"X\"\n");
+        assert!(Config::parse(&anthropic("https://api.anthropic.com/v1")).is_ok());
+        assert!(Config::parse(&anthropic("https://api.example.com/v1")).is_err());
+        assert!(Config::parse(&anthropic("https://api.anthropic.com.evil.example/v1")).is_err());
         // `worker_memory_high_mib` présent → avertissement. Rétrocompatibilité : un ancien fichier
         // (même avec une valeur qui ne passait pas l'ancienne validation) reste lu sans erreur.
         for v in ["448", "0", "9999"] {

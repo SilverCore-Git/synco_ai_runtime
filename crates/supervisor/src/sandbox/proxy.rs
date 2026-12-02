@@ -10,6 +10,9 @@
 //! - pour `openai`, `mistral`, `gemini`, `custom` : retire tout `authorization` du worker et ajoute
 //!   `Authorization: Bearer <clé>` depuis la configuration du runtime (D1), clé cherchée avec le même
 //!   identifiant que l'URL (B1, `Runtime::build_init`) ;
+//! - pour `anthropic` (PC153) : seuls `content-type` et `accept` du worker sont relayés ; le mandataire ajoute
+//!   `x-api-key: <clé>` et `anthropic-version`, l'hôte de la route est `api.anthropic.com` (jamais un autre),
+//!   chemins `POST /messages` et `GET /models` (base `…/v1`) ;
 //! - pour `gateway` : relaie l'`authorization` du worker (ticket `sgt1`), n'ajoute aucune clé, et ne
 //!   joint qu'une adresse **publique** (résolveur [`PublicOnlyResolver`]) ;
 //! - borne la mémoire qu'un worker peut lui faire consommer (I1) : 4 connexions par socket, place
@@ -19,6 +22,8 @@
 //!   l'ensemble autorisé de la route ([`LlmRoute::allowed_models`], issu de la liste de l'admin) ; sinon
 //!   `403 proxy_model_forbidden` ; corps non JSON, sans `model` ou ambigu → `400 proxy_model_missing` ; aucun
 //!   appel au fournisseur dans les deux cas ([`check_model`]) ;
+//! - refuse les outils **serveur** du fournisseur et les champs à effet externe ([`check_body`]) et plafonne
+//!   `max_tokens` : `403 proxy_body_forbidden` ;
 //! - applique les quotas de D6 (I3) : débit d'appels, appels et tokens par tour (fenêtre
 //!   `maxTurnDurationSecs`), tokens sur la vie du worker, débit et tokens pour tout le runtime ;
 //!   tokens comptés d'après `usage` renvoyé par le fournisseur, sinon estimés (octets / 4) ; durée
@@ -202,6 +207,20 @@ pub fn base_url_allowed(url: &str) -> bool {
     })
 }
 
+/// Version de l'API Messages envoyée par le mandataire (`anthropic-version`), jamais choisie par le worker.
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// URL de base admise pour `anthropic` : `https://api.anthropic.com[/v1]` (sans port ni identifiants), ou la
+/// boucle locale en `http` (tests). La clé `x-api-key` ne part jamais vers un autre hôte (PC153).
+#[must_use]
+pub fn anthropic_base_url_allowed(url: &str) -> bool {
+    base_url_allowed(url)
+        && reqwest::Url::parse(url).is_ok_and(|u| {
+            let loopback = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+            loopback || (u.scheme() == "https" && u.host_str() == Some("api.anthropic.com") && u.port().is_none())
+        })
+}
+
 /// URL de passerelle venue de la **politique de l'org** (donc de l'API) : `https` seulement, nom
 /// d'hôte public (jamais `localhost`, `.local`, `.internal`, adresse IP privée, de lien local ou de
 /// métadonnées). La résolution est filtrée en plus à la connexion ([`PublicOnlyResolver`]).
@@ -257,7 +276,11 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
 /// (`Synco_AI_Gateway/src/app.rs`).
 #[must_use]
 pub fn allowed_request(provider: &str, method: &Method, path_and_query: &str) -> bool {
-    let chat = if provider == "gateway" { "/v1/chat/completions" } else { "/chat/completions" };
+    let chat = match provider {
+        "gateway" => "/v1/chat/completions",
+        "anthropic" => "/messages",
+        _ => "/chat/completions",
+    };
     (method == Method::POST && path_and_query == chat) || (method == Method::GET && path_and_query == "/models")
 }
 
@@ -334,6 +357,89 @@ pub fn check_model(body: &[u8], allowed: &[String]) -> Result<(), ModelRefusal> 
     }
     let Some(model) = keys.exact.first().and_then(serde_json::Value::as_str) else { return Err(ModelRefusal::Missing) };
     if allowed.iter().any(|m| m == model) { Ok(()) } else { Err(ModelRefusal::Forbidden) }
+}
+
+/// Objet JSON de premier niveau lu clé par clé, **sans** fusionner les doublons (un amont qui lirait la première
+/// occurrence là où `serde_json::Value` garde la dernière contournerait le contrôle).
+struct TopLevel(Vec<(String, serde_json::Value)>);
+
+impl<'de> serde::Deserialize<'de> for TopLevel {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = TopLevel;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("un objet JSON")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<TopLevel, A::Error> {
+                let mut out = Vec::new();
+                while let Some(k) = map.next_key::<String>()? {
+                    out.push((k, map.next_value::<serde_json::Value>()?));
+                }
+                Ok(TopLevel(out))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// Champs de premier niveau qui déclenchent un outil ou un effet **côté fournisseur** (hôte arbitraire joint par
+/// le fournisseur, hors compteur) ou un routage payant : refusés pour tous les fournisseurs.
+const FORBIDDEN_KEYS: &[&str] = &[
+    "mcp_servers",
+    "container",
+    "service_tier",
+    "speed",
+    "inference_geo",
+    "web_search_options",
+    "connectors",
+    "extra_body",
+    "betas",
+    "fallbacks",
+];
+
+/// Contrôle du corps d'un `POST` de chat (revue sécurité L17-anthropic, I1) : le mandataire ne laisse passer que
+/// des outils **client** (`function` chez les API compatibles OpenAI, sans `type` ou `custom` chez Anthropic) ;
+/// aucun outil serveur du fournisseur (recherche web, `web_fetch`, exécution de code, grounding Gemini, connecteurs
+/// Mistral, MCP…) ni `container`/`mcp_servers`/`service_tier`/`speed`/`inference_geo`/`extra_body`. Plafonne
+/// `max_tokens` (et `max_completion_tokens`) à `max_output` (0 = pas de plafond configuré). Clés dupliquées : refus.
+///
+/// # Errors
+/// `Err(raison)` : motif court (jamais le contenu du corps) quand le corps est refusé.
+pub fn check_body(provider: &str, body: &[u8], max_output: u64) -> Result<(), &'static str> {
+    let top: TopLevel = serde_json::from_slice(body).map_err(|_| "body_not_object")?;
+    for (i, (k, _)) in top.0.iter().enumerate() {
+        if top.0.iter().take(i).any(|(o, _)| o.eq_ignore_ascii_case(k)) {
+            return Err("duplicate_key");
+        }
+        if FORBIDDEN_KEYS.iter().any(|f| k.eq_ignore_ascii_case(f)) {
+            return Err("forbidden_field");
+        }
+    }
+    let get = |name: &str| top.0.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+    if let Some(tools) = get("tools") {
+        let Some(list) = tools.as_array() else { return Err("tools_not_array") };
+        for t in list {
+            let ty = t.as_object().ok_or("tool_not_object")?.get("type");
+            let ok = if provider == "anthropic" {
+                ty.is_none_or(|v| v.as_str() == Some("custom"))
+            } else {
+                ty.and_then(serde_json::Value::as_str) == Some("function")
+            };
+            if !ok {
+                return Err("server_tool");
+            }
+        }
+    }
+    for key in ["max_tokens", "max_completion_tokens"] {
+        if let Some(v) = get(key) {
+            let Some(n) = v.as_u64() else { return Err("bad_max_tokens") };
+            if max_output > 0 && n > max_output {
+                return Err("max_tokens_too_high");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn refuse(status: StatusCode, code: &'static str) -> Response {
@@ -432,6 +538,8 @@ impl LlmProxy {
     ) -> Result<tokio::task::JoinHandle<()>, &'static str> {
         let ok = if route.provider == "gateway" {
             base_url_allowed(&route.base_url) || gateway_url_allowed(&route.base_url)
+        } else if route.provider == "anthropic" {
+            anthropic_base_url_allowed(&route.base_url)
         } else {
             base_url_allowed(&route.base_url)
         };
@@ -457,6 +565,14 @@ impl LlmProxy {
                 tracing::debug!(code = "llm_proxy_stopped", "mandataire LLM arrêté");
             }
         }))
+    }
+
+    /// `x-api-key` du fournisseur `anthropic` (marqué sensible, jamais journalisé).
+    fn api_key(&self, provider: &str) -> Option<HeaderValue> {
+        let secret = self.secrets.get(provider)?;
+        let mut v = HeaderValue::from_bytes(&secret.0).ok()?;
+        v.set_sensitive(true);
+        Some(v)
     }
 
     fn bearer(&self, provider: &str) -> Option<HeaderValue> {
@@ -522,11 +638,25 @@ fn charge(ctx: &RouteCtx, tokens: u64) {
 #[must_use]
 pub fn usage_tokens(v: &serde_json::Value) -> Option<u64> {
     let u = v.get("usage")?;
+    // API Messages d'Anthropic (réponse JSON entière) : entrée + sortie.
+    if u.get("input_tokens").is_some() || u.get("output_tokens").is_some() {
+        return Some(
+            anthropic_in(u).saturating_add(u.get("output_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0)),
+        );
+    }
     u.get("total_tokens").and_then(serde_json::Value::as_u64).or_else(|| {
         let p = u.get("prompt_tokens").and_then(serde_json::Value::as_u64)?;
         let c = u.get("completion_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
         Some(p.saturating_add(c))
     })
+}
+
+/// Tokens d'entrée d'un `usage` Anthropic (entrée, écriture et lecture du cache).
+fn anthropic_in(u: &serde_json::Value) -> u64 {
+    ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+        .iter()
+        .filter_map(|k| u.get(*k).and_then(serde_json::Value::as_u64))
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Compteur d'une réponse : octets relayés et `usage` repéré (lignes SSE `data: {…}` ou corps JSON
@@ -539,6 +669,8 @@ struct Meter {
     line_overflow: bool,
     json: Option<Vec<u8>>,
     usage: Option<u64>,
+    /// Flux Anthropic : entrée (`message_start`) et sortie cumulée (`message_delta`).
+    anthropic: (u64, u64),
 }
 
 impl Meter {
@@ -572,9 +704,30 @@ impl Meter {
         if !data.windows(7).any(|w| w == b"\"usage\"") {
             return;
         }
-        if let Some(t) =
-            serde_json::from_slice::<serde_json::Value>(data.trim_ascii()).ok().as_ref().and_then(usage_tokens)
-        {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(data.trim_ascii()) else { return };
+        if self.ctx.route.provider == "anthropic" {
+            match v.get("type").and_then(serde_json::Value::as_str) {
+                Some("message_start") => {
+                    if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
+                        self.anthropic.0 = anthropic_in(u);
+                        self.anthropic.1 = self
+                            .anthropic
+                            .1
+                            .max(u.get("output_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0));
+                    }
+                }
+                Some("message_delta") => {
+                    if let Some(u) = v.get("usage") {
+                        self.anthropic.1 = self
+                            .anthropic
+                            .1
+                            .max(u.get("output_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0));
+                    }
+                }
+                _ => return,
+            }
+            self.usage = Some(self.anthropic.0.saturating_add(self.anthropic.1));
+        } else if let Some(t) = usage_tokens(&v) {
             self.usage = Some(self.usage.map_or(t, |u| u.max(t)));
         }
     }
@@ -661,6 +814,12 @@ async fn handle(State(ctx): State<Arc<RouteCtx>>, req: Request) -> Response {
         tracing::warn!(code = "model_forbidden", provider = %ctx.route.provider, refusal = ?refusal, "appel LLM refusé (modèle)");
         return refusal.response();
     }
+    if parts.method == Method::POST
+        && let Err(why) = check_body(&ctx.route.provider, &body, ctx.route.budget.max_output_tokens_per_call)
+    {
+        tracing::warn!(code = "body_forbidden", why, provider = %ctx.route.provider, "appel LLM refusé (corps)");
+        return refuse(StatusCode::FORBIDDEN, "proxy_body_forbidden");
+    }
     if let Err(code) = admit(&ctx, body.len()) {
         tracing::info!(code, provider = %ctx.route.provider, "appel LLM refusé (quota)");
         return refuse(StatusCode::TOO_MANY_REQUESTS, code);
@@ -682,6 +841,13 @@ async fn handle(State(ctx): State<Arc<RouteCtx>>, req: Request) -> Response {
             v.set_sensitive(true);
             up = up.header(header::AUTHORIZATION.as_str(), v);
         }
+    } else if ctx.route.provider == "anthropic" {
+        // Seuls `content-type` et `accept` du worker sont relayés (boucle ci-dessus) : il ne peut ni poser sa
+        // propre `x-api-key`, ni choisir la version ou un `anthropic-beta`. Sans clé configurée : refus.
+        let Some(v) = ctx.proxy.api_key("anthropic") else {
+            return refuse(StatusCode::BAD_GATEWAY, "provider_not_configured");
+        };
+        up = up.header("x-api-key", v).header("anthropic-version", ANTHROPIC_VERSION);
     } else if let Some(v) = ctx.proxy.bearer(&ctx.route.provider) {
         up = up.header(header::AUTHORIZATION.as_str(), v);
     }
@@ -707,6 +873,7 @@ async fn handle(State(ctx): State<Arc<RouteCtx>>, req: Request) -> Response {
         line_overflow: false,
         json: None,
         usage: None,
+        anthropic: (0, 0),
     };
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     tracing::debug!(code = "llm_proxy_response", status = status.as_u16(), provider = %ctx.route.provider, "appel LLM relayé");
@@ -858,6 +1025,30 @@ mod tests {
         }
         // Une clé imbriquée n'est pas le modèle de la requête.
         assert_eq!(check_model(br#"{"model":"permis","metadata":{"model":"autre"}}"#, &set), Ok(()));
+    }
+
+    #[test]
+    fn anthropic_chemins_hote_et_usage() {
+        assert!(allowed_request("anthropic", &Method::POST, "/messages"));
+        assert!(allowed_request("anthropic", &Method::GET, "/models"));
+        assert!(!allowed_request("anthropic", &Method::POST, "/chat/completions"));
+        assert!(!allowed_request("openai", &Method::POST, "/messages"));
+        assert!(anthropic_base_url_allowed("https://api.anthropic.com/v1"));
+        assert!(anthropic_base_url_allowed("http://127.0.0.1:9000/v1"));
+        for u in [
+            "https://api.example.com/v1",
+            "https://api.anthropic.com.evil.example/v1",
+            "https://evil.example/api.anthropic.com",
+            "http://api.anthropic.com/v1",
+            "https://api.anthropic.com:8443/v1",
+            "https://user:pw@api.anthropic.com/v1",
+        ] {
+            assert!(!anthropic_base_url_allowed(u), "{u}");
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(r#"{"usage":{"input_tokens":10,"cache_read_input_tokens":5,"output_tokens":7}}"#)
+                .unwrap();
+        assert_eq!(usage_tokens(&v), Some(22));
     }
 
     #[test]

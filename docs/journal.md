@@ -1791,3 +1791,13 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   `always` (`sessionId` nul, `orgId`, lié au fournisseur et au modèle), liste et révocation dans les réglages IA,
   effacée à la désactivation, au retrait du modèle ou au blocage par l'admin et au départ de l'org ; catalogue
   `ai.modelGrants` (ref 79), « Mes données » (15 §6.6, 07 §14, 12 §4.2 bis). Plus aucune question ouverte.
+
+### L17-steps+ctx — étapes visibles et compactage du contexte (worker), 2026-12-02
+
+- **Étapes** : `update_steps` validé dans le worker (`tools/agent/steps.rs`, vecteurs `steps-cases.json` rejoués aussi par
+  l'API), appel clos sans aller-retour vers l'API, trame `steps` (`done`/`total` en clair, liste chiffrée sous `CK`).
+- **Compactage** : `history.rs` (pur : quoi garder, quoi résumer, ce que voit le modèle) et `agent/compaction.rs`
+  (appel du résumeur sans outil, enregistrement du message `cmp-…`). Voir 15 §4.1, « Réalisation ».
+- **Prompt** : `agent.rs` assemble avec le mandat réel (`init.plan`), `steps` seulement si `update_steps` est offert,
+  plus de mode plan par défaut (`prompt::system_prompt` supprimé, `assemble_without` ajouté).
+- **Tests** : `tests/steps_compaction.rs` (9) et unitaires `history` ; chaque invariant a été vérifié par mutation.

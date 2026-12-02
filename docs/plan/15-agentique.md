@@ -430,6 +430,21 @@ aucune ligne serveur). L'autre personne n'est pas prévenue en v1 (PC142), ce qu
 - Les outils chargés par `find_tools` (L14 §6.2) et la liste d'étapes (§1) sont reconstruits depuis
   le transcript à chaque reprise.
 
+**Réalisation (L17-steps+ctx, `crates/worker/src/history.rs`, `agent/compaction.rs`)** :
+
+- Le résumé est un message `assistant` d'identifiant `cmp-<uuid>` (tiré par le worker ; un message de l'utilisateur
+  portant ce préfixe est refusé), **inséré à la frontière** : le schéma strict de l'historique (07) n'a pas de
+  champ propre. Le contexte du modèle = résumé, puis ce qui est gardé tel quel avant la frontière, puis la queue.
+- **Gardé tel quel, jamais résumé** : appels en attente ou en cours (la frontière ne les dépasse jamais), plans
+  `propose_actions` et leur bilan, actions mutantes non abouties (refusées, en erreur, résultat inconnu), dernière
+  liste d'étapes, messages de l'utilisateur (24 000 caractères les plus récents, 4 000 par message). Les actions
+  mutantes abouties que le résumé remplace sont **listées par nom par le worker** (bloc fiable).
+- Le résumé est donné au modèle comme une **donnée** (`<untrusted source="compaction">`, chevrons neutralisés),
+  précédé d'une consigne fixe ; le résumeur n'a aucun outil. Échec du résumeur : rien n'est retiré.
+- Seuil : le plus petit de 70 % de la fenêtre (32 000 jetons tant que la fenêtre du modèle n'est pas portée par
+  `init`) et `maxTokensPerTurn / 2`. Le palier `light` n'est pas encore câblé au worker : modèle de la conversation,
+  effort `low`.
+
 ### 4.2 Mémoire durable : options
 
 | Option | Description | Pour | Contre |

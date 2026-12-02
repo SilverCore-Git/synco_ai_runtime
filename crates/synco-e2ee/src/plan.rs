@@ -26,6 +26,8 @@ use crate::rng::RandomSource;
 use crate::secret::SymmetricKey;
 use crate::session::{self, FieldName};
 
+pub mod config;
+
 /// Version du clair (`v`).
 pub const PLAN_VERSION: u64 = 1;
 /// Nombre maximal d'actions (PC61).
@@ -520,6 +522,8 @@ pub enum ParamType {
     Boolean,
     /// Liste d'identifiants distincts (bornes en nombre d'éléments, kinds de L00i seulement).
     Ids,
+    /// Valeur JSON structurée, contrôlée par `config::check_args` (kinds de configuration seulement).
+    Json,
 }
 
 /// Contrainte d'un champ d'`args`.
@@ -551,6 +555,12 @@ impl ParamSpec {
     }
     const fn ids(required: bool, min: u64, max: u64) -> Self {
         Self { kind: ParamType::Ids, required, min: Some(min), max: Some(max), id: true, one_of: None }
+    }
+    const fn json(required: bool) -> Self {
+        Self { kind: ParamType::Json, required, min: None, max: None, id: false, one_of: None }
+    }
+    const fn boolean(required: bool) -> Self {
+        Self { kind: ParamType::Boolean, required, min: None, max: None, id: false, one_of: None }
     }
 }
 
@@ -671,6 +681,26 @@ pub enum ActionKind {
     SupportCreate,
     /// `support.reply` (`reply_support_ticket`).
     SupportReply,
+    /// `org.settings.update` (12 §4.2 bis) : réglages généraux.
+    OrgSettingsUpdate,
+    /// `org.modules.update` : modules de l'org.
+    OrgModulesUpdate,
+    /// `org.ai.config.update` : configuration IA de l'org, jamais de clé.
+    OrgAiConfigUpdate,
+    /// `org.ai.policy.update` : politique d'org d'une fonctionnalité IA.
+    OrgAiPolicyUpdate,
+    /// `org.ai.key.set` : carte de saisie sécurisée de la clé d'un fournisseur de l'org.
+    OrgAiKeySet,
+    /// `org.ai.personal_provider.block` : blocage d'un fournisseur personnel par l'admin.
+    OrgAiPersonalProviderBlock,
+    /// `personal_provider.upsert` : ajout ou modification d'un fournisseur personnel, sans clé.
+    PersonalProviderUpsert,
+    /// `personal_provider.delete`.
+    PersonalProviderDelete,
+    /// `personal_provider.key.set` : carte de saisie sécurisée de la clé d'un fournisseur personnel.
+    PersonalProviderKeySet,
+    /// `ai.self.opt_in` : activation personnelle du mode autonome ou de l'accès web.
+    AiSelfOptIn,
 }
 
 /// Extensions de `textFileFormats.ts` (`TEXT_FILE_FORMATS`, synco_app) admises par
@@ -716,6 +746,16 @@ impl ActionKind {
             "thread.add_members" => Self::ThreadAddMembers,
             "support.create" => Self::SupportCreate,
             "support.reply" => Self::SupportReply,
+            "org.settings.update" => Self::OrgSettingsUpdate,
+            "org.modules.update" => Self::OrgModulesUpdate,
+            "org.ai.config.update" => Self::OrgAiConfigUpdate,
+            "org.ai.policy.update" => Self::OrgAiPolicyUpdate,
+            "org.ai.key.set" => Self::OrgAiKeySet,
+            "org.ai.personal_provider.block" => Self::OrgAiPersonalProviderBlock,
+            "personal_provider.upsert" => Self::PersonalProviderUpsert,
+            "personal_provider.delete" => Self::PersonalProviderDelete,
+            "personal_provider.key.set" => Self::PersonalProviderKeySet,
+            "ai.self.opt_in" => Self::AiSelfOptIn,
             _ => return Err(Error::InvalidInput),
         })
     }
@@ -738,7 +778,36 @@ impl ActionKind {
             Self::ThreadAddMembers => "thread.add_members",
             Self::SupportCreate => "support.create",
             Self::SupportReply => "support.reply",
+            Self::OrgSettingsUpdate => "org.settings.update",
+            Self::OrgModulesUpdate => "org.modules.update",
+            Self::OrgAiConfigUpdate => "org.ai.config.update",
+            Self::OrgAiPolicyUpdate => "org.ai.policy.update",
+            Self::OrgAiKeySet => "org.ai.key.set",
+            Self::OrgAiPersonalProviderBlock => "org.ai.personal_provider.block",
+            Self::PersonalProviderUpsert => "personal_provider.upsert",
+            Self::PersonalProviderDelete => "personal_provider.delete",
+            Self::PersonalProviderKeySet => "personal_provider.key.set",
+            Self::AiSelfOptIn => "ai.self.opt_in",
         }
+    }
+
+    /// Kind de configuration (12 §4.2 bis, 15 §13) : exécutant **toujours** l'appareil, sensible,
+    /// permission vérifiée au dépôt par l'API, jamais de clé dans les arguments.
+    #[must_use]
+    pub const fn is_config(self) -> bool {
+        matches!(
+            self,
+            Self::OrgSettingsUpdate
+                | Self::OrgModulesUpdate
+                | Self::OrgAiConfigUpdate
+                | Self::OrgAiPolicyUpdate
+                | Self::OrgAiKeySet
+                | Self::OrgAiPersonalProviderBlock
+                | Self::PersonalProviderUpsert
+                | Self::PersonalProviderDelete
+                | Self::PersonalProviderKeySet
+                | Self::AiSelfOptIn
+        )
     }
 
     /// Kind de L00i (12 §4.2) : lié à un outil de l'agent, exécutant éventuellement conditionnel.
@@ -768,6 +837,17 @@ impl ActionKind {
             Self::SpaceAddMembers => &["spaceId"],
             Self::ThreadAddMembers => &["threadId"],
             Self::CategoryCreate | Self::ThreadCreate | Self::FolderCreate | Self::FileCreateText => &["id", "spaceId"],
+            // Un fournisseur personnel créé peut recevoir sa clé dans la même carte (`$n.id`).
+            Self::PersonalProviderUpsert => &["id"],
+            Self::OrgSettingsUpdate
+            | Self::OrgModulesUpdate
+            | Self::OrgAiConfigUpdate
+            | Self::OrgAiPolicyUpdate
+            | Self::OrgAiKeySet
+            | Self::OrgAiPersonalProviderBlock
+            | Self::PersonalProviderDelete
+            | Self::PersonalProviderKeySet
+            | Self::AiSelfOptIn => &[],
         }
     }
 
@@ -788,6 +868,16 @@ impl ActionKind {
             Self::ThreadAddMembers => "add_thread_members",
             Self::SupportCreate => "create_support_ticket",
             Self::SupportReply => "reply_support_ticket",
+            Self::OrgSettingsUpdate
+            | Self::OrgModulesUpdate
+            | Self::OrgAiConfigUpdate
+            | Self::OrgAiPolicyUpdate
+            | Self::OrgAiKeySet
+            | Self::OrgAiPersonalProviderBlock
+            | Self::PersonalProviderUpsert
+            | Self::PersonalProviderDelete
+            | Self::PersonalProviderKeySet
+            | Self::AiSelfOptIn => config::CONFIG_TOOL,
             Self::CategoryCreate
             | Self::ThreadCreate
             | Self::FolderCreate
@@ -863,6 +953,42 @@ impl ActionKind {
             }
             Self::SupportCreate => vec![("subject", ParamSpec::text(true, 1, 200)), ("text", message)],
             Self::SupportReply => vec![("ticketId", ParamSpec::id(true)), ("text", message)],
+            // Configuration (12 §4.2 bis) : champs de premier niveau ici, structure et règles croisées dans
+            // `config::check_args` ; jamais de champ de clé (un champ inconnu est déjà refusé).
+            Self::OrgSettingsUpdate => vec![("name", name)],
+            Self::OrgModulesUpdate => vec![("modules", ParamSpec::json(true))],
+            Self::OrgAiConfigUpdate => vec![
+                ("providers", ParamSpec::json(false)),
+                ("defaultProvider", ParamSpec::text(false, 1, 32)),
+                ("reasoningEffort", ParamSpec { one_of: Some(&["low", "medium", "high"]), ..ParamSpec::free_text() }),
+                ("personalProviders", ParamSpec::json(false)),
+                ("runtime", ParamSpec::json(false)),
+            ],
+            Self::OrgAiPolicyUpdate => vec![
+                ("feature", ParamSpec { one_of: Some(&config::POLICY_FEATURES), ..ParamSpec::free_text() }.required()),
+                ("mode", ParamSpec { one_of: Some(&["all", "none", "list"]), ..ParamSpec::free_text() }),
+                ("addMemberIds", ParamSpec::ids(false, 1, 100)),
+                ("removeMemberIds", ParamSpec::ids(false, 1, 100)),
+            ],
+            Self::OrgAiKeySet => vec![("provider", ParamSpec::text(true, 1, 32))],
+            Self::OrgAiPersonalProviderBlock => {
+                vec![("providerId", ParamSpec::id(true)), ("blocked", ParamSpec::boolean(true))]
+            }
+            Self::PersonalProviderUpsert => vec![
+                ("providerId", ParamSpec::id(false)),
+                ("kind", ParamSpec::text(false, 1, 32)),
+                ("label", ParamSpec::text(false, 1, 60)),
+                ("modelId", ParamSpec::text(false, 1, 200)),
+                ("lightModelId", ParamSpec::json(false)),
+                ("strongModelId", ParamSpec::json(false)),
+                ("endpointUrl", ParamSpec::text(false, 1, 512)),
+                ("gatewayUrl", ParamSpec::text(false, 1, 255)),
+            ],
+            Self::PersonalProviderDelete | Self::PersonalProviderKeySet => vec![("providerId", ParamSpec::id(true))],
+            Self::AiSelfOptIn => vec![
+                ("feature", ParamSpec { one_of: Some(&config::OPT_IN_FEATURES), ..ParamSpec::free_text() }.required()),
+                ("enabled", ParamSpec::boolean(true)),
+            ],
         };
         fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
     }
@@ -1119,6 +1245,8 @@ fn check_arg(spec: &ParamSpec, value: &Value) -> bool {
                 || n.as_i64().is_some_and(|i| i < 0 && i.unsigned_abs() <= MAX_SAFE_INTEGER && spec.min.is_none())
         }
         (ParamType::Boolean, Value::Bool(_)) => true,
+        // Structure contrôlée ensuite par `config::check_args` (validate_plan).
+        (ParamType::Json, _) => true,
         (ParamType::Ids, Value::Array(items)) => {
             let len = u64::try_from(items.len()).unwrap_or(u64::MAX);
             let distinct: BTreeSet<&str> = items.iter().filter_map(Value::as_str).collect();
@@ -1233,6 +1361,10 @@ pub fn validate_plan(plan: &Value, ctx: &PlanContext<'_>) -> core::result::Resul
             if !schema.get(field).is_some_and(|spec| check_arg(spec, value)) {
                 return Err(P::Args);
             }
+        }
+        // Configuration (12 §4.2 bis, PC148) : structure, règles croisées, aucun champ ni valeur de clé.
+        if !config::check_args(kind, args, a.get("argsRefs").and_then(Value::as_object)) {
+            return Err(P::Args);
         }
         if kind == ActionKind::MessageSend {
             // 12 §4.2 : 1 à 8 000 caractères, ou 0 à 2 000 avec `forwardOf` (args ou argsRefs).

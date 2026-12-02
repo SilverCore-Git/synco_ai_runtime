@@ -36,6 +36,39 @@ pub fn supports_adaptive(model: &str) -> bool {
         .any(|p| m.starts_with(p))
 }
 
+/// Taille maximale d'une signature ou de données `redacted_thinking` conservées.
+const MAX_SIGNATURE_BYTES: usize = 256 * 1024;
+/// Nombre de tours d'outils dont le raisonnement est gardé (le worker n'en rejoue qu'un à la fois).
+const MAX_REMEMBERED: usize = 64;
+
+type ReasoningStore = std::sync::Mutex<std::collections::VecDeque<(String, Vec<Value>)>>;
+
+fn store() -> &'static ReasoningStore {
+    static S: std::sync::OnceLock<ReasoningStore> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// Garde, en mémoire du worker seulement (jamais écrits dans le transcript ni envoyés à l'app), les blocs de
+/// raisonnement signés du message dont le premier `tool_use` porte `first_call_id`.
+fn remember_reasoning(first_call_id: &str, blocks: Vec<Value>) {
+    if blocks.is_empty() {
+        return;
+    }
+    let key = clean_id(first_call_id);
+    let mut q = store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    q.retain(|(k, _)| *k != key);
+    q.push_back((key, blocks));
+    while q.len() > MAX_REMEMBERED {
+        q.pop_front();
+    }
+}
+
+fn recall_reasoning(first_call_id: &str) -> Vec<Value> {
+    let key = clean_id(first_call_id);
+    let q = store().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    q.iter().find(|(k, _)| *k == key).map(|(_, b)| b.clone()).unwrap_or_default()
+}
+
 fn clean_id(id: &str) -> String {
     let s: String =
         id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
@@ -57,7 +90,9 @@ pub fn wire_messages(messages: &[ChatMessage]) -> Vec<Value> {
         match m {
             ChatMessage::User { content } => wire.push(json!({ "role": "user", "content": content })),
             ChatMessage::Assistant { content, tool_calls } => {
-                let mut blocks: Vec<Value> = Vec::new();
+                // Tour d'outils : l'API veut les blocs de raisonnement signés du message qui contient le
+                // `tool_use`, inchangés et AVANT le reste (sans eux : 400 quand la réflexion est active).
+                let mut blocks: Vec<Value> = tool_calls.first().map(|tc| recall_reasoning(&tc.id)).unwrap_or_default();
                 if let Some(t) = content.as_deref().filter(|t| !t.trim().is_empty()) {
                     blocks.push(json!({ "type": "text", "text": t }));
                 }
@@ -162,6 +197,10 @@ struct Block {
     id: String,
     name: String,
     arguments: String,
+    /// Raisonnement (`thinking`) et signature, ou données chiffrées d'un bloc `redacted_thinking`.
+    thinking: String,
+    signature: String,
+    redacted: Option<String>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +210,7 @@ enum BlockKind {
     Text,
     Thinking,
     ToolUse,
+    Redacted,
 }
 
 /// Décodeur du flux SSE de l'API Messages (`message_start` … `message_stop`).
@@ -179,6 +219,8 @@ pub struct MessagesDecoder {
     line: Vec<u8>,
     blocks: Vec<(u64, Block)>,
     calls: Vec<ChatToolCall>,
+    /// Blocs de raisonnement signés du message, à rendre tels quels avec le `tool_use` (boucle d'outils).
+    reasoning: Vec<Value>,
     stop_reason: Option<String>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
@@ -228,6 +270,7 @@ impl MessagesDecoder {
                     Some("text") => BlockKind::Text,
                     Some("thinking") => BlockKind::Thinking,
                     Some("tool_use") => BlockKind::ToolUse,
+                    Some("redacted_thinking") => BlockKind::Redacted,
                     _ => BlockKind::Other,
                 };
                 if self.blocks.len() >= 64 {
@@ -238,6 +281,10 @@ impl MessagesDecoder {
                     id: cb.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
                     name: cb.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
                     arguments: String::new(),
+                    thinking: String::new(),
+                    signature: String::new(),
+                    redacted: (kind == BlockKind::Redacted)
+                        .then(|| cb.get("data").and_then(Value::as_str).unwrap_or_default().to_owned()),
                 };
                 if kind == BlockKind::Text
                     && let Some(t) = cb.get("text").and_then(Value::as_str).filter(|t| !t.is_empty())
@@ -261,6 +308,18 @@ impl MessagesDecoder {
                         if let Some(t) = delta.get("thinking").and_then(Value::as_str).filter(|t| !t.is_empty()) {
                             self.count_text(t.len())?;
                             out.push(LlmEvent::Thinking(t.to_owned()));
+                            if let Some(b) = self.block_mut(index) {
+                                b.thinking.push_str(t);
+                            }
+                        }
+                    }
+                    Some("signature_delta") => {
+                        let sig = delta.get("signature").and_then(Value::as_str).unwrap_or_default();
+                        if sig.len() > MAX_SIGNATURE_BYTES {
+                            return Err(LlmError::TooLarge);
+                        }
+                        if let Some(b) = self.block_mut(index) {
+                            b.signature = sig.to_owned();
                         }
                     }
                     Some("input_json_delta") => {
@@ -280,6 +339,20 @@ impl MessagesDecoder {
                 let index = u(json, "index").unwrap_or(0);
                 if let Some(pos) = self.blocks.iter().position(|(i, _)| *i == index) {
                     let (_, b) = self.blocks.remove(pos);
+                    match b.kind {
+                        BlockKind::Thinking if !b.signature.is_empty() && self.reasoning.len() < 8 => {
+                            self.reasoning
+                                .push(json!({ "type": "thinking", "thinking": b.thinking, "signature": b.signature }));
+                        }
+                        BlockKind::Redacted if self.reasoning.len() < 8 => {
+                            if let Some(data) =
+                                b.redacted.as_deref().filter(|d| !d.is_empty() && d.len() <= MAX_SIGNATURE_BYTES)
+                            {
+                                self.reasoning.push(json!({ "type": "redacted_thinking", "data": data }));
+                            }
+                        }
+                        _ => {}
+                    }
                     if b.kind == BlockKind::ToolUse && !b.name.is_empty() && self.calls.len() < 16 {
                         let arguments = if b.arguments.trim().is_empty() { "{}".to_owned() } else { b.arguments };
                         self.calls.push(ChatToolCall { id: b.id, name: b.name, arguments });
@@ -339,6 +412,9 @@ impl StreamDecoder for MessagesDecoder {
             return Err(LlmError::BadStream);
         }
         let has_calls = !self.calls.is_empty();
+        if let Some(first) = self.calls.first() {
+            remember_reasoning(&first.id, core::mem::take(&mut self.reasoning));
+        }
         for c in self.calls.drain(..) {
             out.push(LlmEvent::ToolCall(c));
         }
@@ -552,5 +628,40 @@ mod tests {
         for m in ["claude-haiku-4-5", "claude-sonnet-4-5", "gpt-4o"] {
             assert!(!supports_adaptive(m), "{m}");
         }
+    }
+
+    /// L'API exige, dans la boucle d'outils, les blocs de raisonnement signés du message qui porte le `tool_use` :
+    /// conservés avec leur signature intacte et rendus AVANT le `tool_use`. Échoue sans cette conservation.
+    #[test]
+    fn raisonnement_signe_rendu_avec_le_tool_use() {
+        let ev = decode(&[
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"je vois\"}}\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG-OPAQUE==\"}}\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"ENC\"}}\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_SIGTEST\",\"name\":\"list_spaces\"}}\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":2}\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n",
+            "data: {\"type\":\"message_stop\"}\n",
+        ])
+        .unwrap();
+        let call = ev.iter().find_map(|e| if let LlmEvent::ToolCall(c) = e { Some(c.clone()) } else { None }).unwrap();
+        let w = wire_messages(&[
+            ChatMessage::User { content: "q".into() },
+            ChatMessage::Assistant { content: None, tool_calls: vec![call] },
+        ]);
+        let blocks = w[1]["content"].as_array().unwrap();
+        assert_eq!(blocks[0], json!({ "type": "thinking", "thinking": "je vois", "signature": "SIG-OPAQUE==" }));
+        assert_eq!(blocks[1], json!({ "type": "redacted_thinking", "data": "ENC" }));
+        assert_eq!(blocks[2]["type"], "tool_use");
+        // Un autre tour d'outils sans raisonnement mémorisé n'en reçoit pas.
+        let w = wire_messages(&[ChatMessage::Assistant {
+            content: None,
+            tool_calls: vec![ChatToolCall { id: "toolu_AUTRE".into(), name: "n".into(), arguments: "{}".into() }],
+        }]);
+        assert_eq!(w[0]["content"].as_array().unwrap().len(), 1);
     }
 }

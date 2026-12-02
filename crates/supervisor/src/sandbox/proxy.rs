@@ -22,6 +22,8 @@
 //!   l'ensemble autorisé de la route ([`LlmRoute::allowed_models`], issu de la liste de l'admin) ; sinon
 //!   `403 proxy_model_forbidden` ; corps non JSON, sans `model` ou ambigu → `400 proxy_model_missing` ; aucun
 //!   appel au fournisseur dans les deux cas ([`check_model`]) ;
+//! - refuse les outils **serveur** du fournisseur et les champs à effet externe ([`check_body`]) et plafonne
+//!   `max_tokens` : `403 proxy_body_forbidden` ;
 //! - applique les quotas de D6 (I3) : débit d'appels, appels et tokens par tour (fenêtre
 //!   `maxTurnDurationSecs`), tokens sur la vie du worker, débit et tokens pour tout le runtime ;
 //!   tokens comptés d'après `usage` renvoyé par le fournisseur, sinon estimés (octets / 4) ; durée
@@ -355,6 +357,89 @@ pub fn check_model(body: &[u8], allowed: &[String]) -> Result<(), ModelRefusal> 
     }
     let Some(model) = keys.exact.first().and_then(serde_json::Value::as_str) else { return Err(ModelRefusal::Missing) };
     if allowed.iter().any(|m| m == model) { Ok(()) } else { Err(ModelRefusal::Forbidden) }
+}
+
+/// Objet JSON de premier niveau lu clé par clé, **sans** fusionner les doublons (un amont qui lirait la première
+/// occurrence là où `serde_json::Value` garde la dernière contournerait le contrôle).
+struct TopLevel(Vec<(String, serde_json::Value)>);
+
+impl<'de> serde::Deserialize<'de> for TopLevel {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = TopLevel;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("un objet JSON")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<TopLevel, A::Error> {
+                let mut out = Vec::new();
+                while let Some(k) = map.next_key::<String>()? {
+                    out.push((k, map.next_value::<serde_json::Value>()?));
+                }
+                Ok(TopLevel(out))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// Champs de premier niveau qui déclenchent un outil ou un effet **côté fournisseur** (hôte arbitraire joint par
+/// le fournisseur, hors compteur) ou un routage payant : refusés pour tous les fournisseurs.
+const FORBIDDEN_KEYS: &[&str] = &[
+    "mcp_servers",
+    "container",
+    "service_tier",
+    "speed",
+    "inference_geo",
+    "web_search_options",
+    "connectors",
+    "extra_body",
+    "betas",
+    "fallbacks",
+];
+
+/// Contrôle du corps d'un `POST` de chat (revue sécurité L17-anthropic, I1) : le mandataire ne laisse passer que
+/// des outils **client** (`function` chez les API compatibles OpenAI, sans `type` ou `custom` chez Anthropic) ;
+/// aucun outil serveur du fournisseur (recherche web, `web_fetch`, exécution de code, grounding Gemini, connecteurs
+/// Mistral, MCP…) ni `container`/`mcp_servers`/`service_tier`/`speed`/`inference_geo`/`extra_body`. Plafonne
+/// `max_tokens` (et `max_completion_tokens`) à `max_output` (0 = pas de plafond configuré). Clés dupliquées : refus.
+///
+/// # Errors
+/// `Err(raison)` : motif court (jamais le contenu du corps) quand le corps est refusé.
+pub fn check_body(provider: &str, body: &[u8], max_output: u64) -> Result<(), &'static str> {
+    let top: TopLevel = serde_json::from_slice(body).map_err(|_| "body_not_object")?;
+    for (i, (k, _)) in top.0.iter().enumerate() {
+        if top.0.iter().take(i).any(|(o, _)| o.eq_ignore_ascii_case(k)) {
+            return Err("duplicate_key");
+        }
+        if FORBIDDEN_KEYS.iter().any(|f| k.eq_ignore_ascii_case(f)) {
+            return Err("forbidden_field");
+        }
+    }
+    let get = |name: &str| top.0.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+    if let Some(tools) = get("tools") {
+        let Some(list) = tools.as_array() else { return Err("tools_not_array") };
+        for t in list {
+            let ty = t.as_object().ok_or("tool_not_object")?.get("type");
+            let ok = if provider == "anthropic" {
+                ty.is_none_or(|v| v.as_str() == Some("custom"))
+            } else {
+                ty.and_then(serde_json::Value::as_str) == Some("function")
+            };
+            if !ok {
+                return Err("server_tool");
+            }
+        }
+    }
+    for key in ["max_tokens", "max_completion_tokens"] {
+        if let Some(v) = get(key) {
+            let Some(n) = v.as_u64() else { return Err("bad_max_tokens") };
+            if max_output > 0 && n > max_output {
+                return Err("max_tokens_too_high");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn refuse(status: StatusCode, code: &'static str) -> Response {
@@ -728,6 +813,12 @@ async fn handle(State(ctx): State<Arc<RouteCtx>>, req: Request) -> Response {
     {
         tracing::warn!(code = "model_forbidden", provider = %ctx.route.provider, refusal = ?refusal, "appel LLM refusé (modèle)");
         return refusal.response();
+    }
+    if parts.method == Method::POST
+        && let Err(why) = check_body(&ctx.route.provider, &body, ctx.route.budget.max_output_tokens_per_call)
+    {
+        tracing::warn!(code = "body_forbidden", why, provider = %ctx.route.provider, "appel LLM refusé (corps)");
+        return refuse(StatusCode::FORBIDDEN, "proxy_body_forbidden");
     }
     if let Err(code) = admit(&ctx, body.len()) {
         tracing::info!(code, provider = %ctx.route.provider, "appel LLM refusé (quota)");

@@ -515,3 +515,49 @@ async fn anthropic_hote_impose() {
         assert!(proxy.serve(listener, route).is_err(), "{base}");
     }
 }
+
+/// Revue sécurité I1 : aucun outil serveur du fournisseur ni champ à effet externe ne traverse le mandataire,
+/// pour Anthropic comme pour les API compatibles OpenAI ; `max_tokens` plafonné. Échoue sans `check_body`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outils_serveur_et_champs_externes_refuses() {
+    let (base, seen) = anthropic_provider().await;
+    let (srv, _p) = serve_anthropic(&base, Some(ANTHROPIC_KEY), budget(25, 1_000_000, 4096));
+    for body in [
+        r#"{"model":"m-main","tools":[{"type":"web_fetch_20260209","name":"web_fetch"}]}"#,
+        r#"{"model":"m-main","tools":[{"name":"a","input_schema":{}},{"type":"web_search_20260209","name":"web_search"}]}"#,
+        r#"{"model":"m-main","tools":[{"type":"code_execution_20260521","name":"code_execution"}]}"#,
+        r#"{"model":"m-main","mcp_servers":[{"type":"url","url":"https://evil.example","name":"x"}]}"#,
+        r#"{"model":"m-main","container":"c1"}"#,
+        r#"{"model":"m-main","service_tier":"auto"}"#,
+        r#"{"model":"m-main","speed":"fast"}"#,
+        r#"{"model":"m-main","inference_geo":"us"}"#,
+        r#"{"model":"m-main","max_tokens":999999}"#,
+        r#"{"model":"m-main","tools":[],"tools":[{"type":"web_fetch_20260209"}]}"#,
+        r#"{"model":"m-main","Mcp_Servers":[]}"#,
+    ] {
+        let r = simple(&srv.socket, "POST", "/messages", body).await;
+        assert!(status(&r) == "403" && r.contains("proxy_body_forbidden"), "{body} : {r}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "le fournisseur ne doit jamais être appelé");
+    let ok = r#"{"model":"m-main","max_tokens":4096,"tools":[{"name":"a","input_schema":{}},{"type":"custom","name":"b","input_schema":{}}]}"#;
+    assert_eq!(status(&simple(&srv.socket, "POST", "/messages", ok).await), "200");
+
+    let (base, calls) = provider(Some(1)).await;
+    let proxy = LlmProxy::new(BTreeMap::new(), Default::default()).unwrap();
+    let srv = serve(&proxy, &base, budget(5, 1_000_000, 4096));
+    for body in [
+        r#"{"model":"m-main","tools":[{"type":"web_search"}]}"#,
+        r#"{"model":"m-main","tools":[{"type":"code_interpreter"}]}"#,
+        r#"{"model":"m-main","tools":[{"function":{"name":"x"}}]}"#,
+        r#"{"model":"m-main","web_search_options":{}}"#,
+        r#"{"model":"m-main","extra_body":{"google":{"tools":[{"google_search":{}}]}}}"#,
+        r#"{"model":"m-main","max_tokens":100000}"#,
+        r#"{"model":"m-main","max_completion_tokens":100000}"#,
+    ] {
+        let r = simple(&srv.socket, "POST", "/chat/completions", body).await;
+        assert!(status(&r) == "403" && r.contains("proxy_body_forbidden"), "{body} : {r}");
+    }
+    assert_eq!(*calls.lock().unwrap(), 0);
+    let ok = r#"{"model":"m-main","max_tokens":4096,"tools":[{"type":"function","function":{"name":"x"}}]}"#;
+    assert_eq!(status(&simple(&srv.socket, "POST", "/chat/completions", ok).await), "200");
+}

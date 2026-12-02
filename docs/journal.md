@@ -1791,3 +1791,7 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   `always` (`sessionId` nul, `orgId`, lié au fournisseur et au modèle), liste et révocation dans les réglages IA,
   effacée à la désactivation, au retrait du modèle ou au blocage par l'admin et au départ de l'org ; catalogue
   `ai.modelGrants` (ref 79), « Mes données » (15 §6.6, 07 §14, 12 §4.2 bis). Plus aucune question ouverte.
+- **L17-conf** (2026-12-02) : kinds de configuration dans synco-e2ee (`plan/config.rs`, aucune clé dans un plan),
+  worker (`org_config.rs`, métadonnée `config` pour le refus au dépôt), vecteurs `org-config-kinds.json` et
+  `secret-paste-cases.json`, copie du prompt. `cargo test --workspace` 494/0 (deux tests d'intégration du
+  superviseur instables sous charge au premier passage, verts au second).

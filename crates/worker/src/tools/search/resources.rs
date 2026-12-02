@@ -92,6 +92,11 @@ async fn rights(ctx: &ToolCtx<'_>, reference: &str) -> Outcome {
     super::super::execute_server(ctx, "get_context_item", false, &json!({ "ref": reference })).await
 }
 
+/// `maxBytes` demandé, borné à 64 Kio (15 §3.3) ; `None` si ce n'est pas un entier positif.
+fn cap_max_bytes(v: &Value) -> Option<Value> {
+    v.as_u64().map(|n| json!(n.min(64 * 1024)))
+}
+
 async fn read_resource(ctx: &ToolCtx<'_>, args: &Value) -> Outcome {
     let (reference, kind, id) = match ref_arg(args) {
         Ok(r) => r,
@@ -114,7 +119,8 @@ async fn read_resource(ctx: &ToolCtx<'_>, args: &Value) -> Outcome {
         "file" => {
             let mut a = Map::new();
             a.insert("fileId".into(), json!(id));
-            if let Some(v) = num("maxBytes") {
+            // 64 Kio au plus par appel (15 §3.3), quelle que soit la demande.
+            if let Some(v) = num("maxBytes").and_then(|v| cap_max_bytes(&v)) {
                 a.insert("maxBytes".into(), v);
             }
             super::super::files::run(ctx, "read_file", &Value::Object(a)).await
@@ -192,11 +198,13 @@ async fn search_indexed(ctx: &ToolCtx<'_>, reference: &str, kind: &str, id: &str
         other => return other,
     };
     // 2. Espace de l'index et salons admis : l'index d'un espace contient aussi des salons que l'utilisateur n'a plus.
+    let mut list_cut = false;
     let (space, allowed): (String, BTreeSet<String>) = if kind == "thread" {
         let Some(space) = info.get("spaceId").and_then(Value::as_str) else { return error("not_indexed") };
         (space.to_owned(), BTreeSet::from([id.to_owned()]))
     } else {
         let threads = info.get("threads").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        list_cut = info.get("threadsTruncated").and_then(Value::as_bool).unwrap_or(false);
         (id.to_owned(), threads.iter().filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_owned)).collect())
     };
     if !runtime_protocol::ids::is_identifier(&space) {
@@ -230,9 +238,11 @@ async fn search_indexed(ctx: &ToolCtx<'_>, reference: &str, kind: &str, id: &str
     let entries = r.body.get("indexes").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let mut hits: Vec<(u64, Value)> = Vec::new();
     let (mut skipped, mut seen_entries, mut budget) = (0u64, 0usize, MAX_DECRYPTED_BYTES);
+    let mut cut = list_cut;
     'batches: for batch in entries.chunks(INDEX_BATCH) {
         for idx in batch {
             if seen_entries >= MAX_INDEX_ENTRIES {
+                cut = true;
                 break 'batches;
             }
             seen_entries = seen_entries.saturating_add(1);
@@ -250,13 +260,19 @@ async fn search_indexed(ctx: &ToolCtx<'_>, reference: &str, kind: &str, id: &str
                 continue;
             };
             if blob.len() > budget {
+                cut = true;
                 break 'batches;
             }
             budget = budget.saturating_sub(blob.len());
             let mut joined = iv;
             joined.extend_from_slice(&blob);
-            let Some(plain) = primitives::open(key.as_bytes(), b"", &joined) else { continue };
-            let Ok(doc) = serde_json::from_slice::<Value>(&plain) else { continue };
+            let Ok(doc) = primitives::open(key.as_bytes(), b"", &joined)
+                .ok_or(())
+                .and_then(|plain| serde_json::from_slice::<Value>(&plain).map_err(|_| ()))
+            else {
+                skipped = skipped.saturating_add(1);
+                continue;
+            };
             let text = doc.get("textContent").and_then(Value::as_str).unwrap_or_default();
             let s = score(&wanted, query, text);
             if s == 0 {
@@ -282,8 +298,9 @@ async fn search_indexed(ctx: &ToolCtx<'_>, reference: &str, kind: &str, id: &str
         "mode": "lexical",
         "results": hits.into_iter().take(MAX_RESULTS).map(|(_, h)| h).collect::<Vec<_>>(),
         "scannedEntries": seen_entries,
-        "truncated": entries.len() > seen_entries,
+        "truncated": cut || entries.len() > seen_entries,
         "skippedThreads": skipped,
+        "skippedEntries": skipped,
     }))
 }
 
@@ -343,7 +360,12 @@ fn render_excerpt(x: &Value) -> Result<String, &'static str> {
         if bytes > DM_MAX_TEXT_BYTES {
             return Err("too_large");
         }
-        lines.push(format!("[{at}] {who} : {text}"));
+        // Une seule ligne par message : un saut de ligne ne peut pas forger une ligne attribuée à l'utilisateur.
+        let flat: String = text
+            .chars()
+            .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c })
+            .collect();
+        lines.push(format!("[{at}] {who} : {flat}"));
     }
     let head = match range_text(o.get("range")) {
         Some(r) => format!(" ({r})"),
@@ -461,6 +483,13 @@ mod tests {
 
     fn att(v: &Value) -> String {
         v.to_string()
+    }
+
+    #[test]
+    fn max_bytes_borne_a_64_kio() {
+        assert_eq!(cap_max_bytes(&json!(262_144)), Some(json!(65_536)));
+        assert_eq!(cap_max_bytes(&json!(100)), Some(json!(100)));
+        assert_eq!(cap_max_bytes(&json!("x")), None);
     }
 
     #[test]

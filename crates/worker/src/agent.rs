@@ -965,6 +965,9 @@ impl Agent {
         }
         m.content = Some(text);
         m.content_sealed = Some(content.to_owned());
+        if let Some(a) = frame.get("attachments").filter(|a| a.as_str().is_some_and(|s| s.starts_with("gcm1:"))) {
+            m.extra.insert("attachments".into(), a.clone());
+        }
         self.messages.push(m);
         Ok(true)
     }
@@ -1239,9 +1242,19 @@ impl Agent {
     /// Historique au format du fournisseur.
     fn chat_messages(&self) -> Vec<ChatMessage> {
         let mut out = Vec::new();
+        let mut refs = 0usize;
         for m in &self.messages {
             match m.role {
-                Role::User => out.push(ChatMessage::User { content: m.content.clone().unwrap_or_default() }),
+                Role::User => out.push(ChatMessage::User {
+                    content: crate::tools::search::resources::user_content_for_llm(
+                        &self.ck,
+                        &self.init.session_id,
+                        &m.id,
+                        m.content.as_deref().unwrap_or_default(),
+                        m.extra.get("attachments"),
+                        &mut refs,
+                    ),
+                }),
                 Role::Assistant => out.push(ChatMessage::Assistant {
                     content: m.content.clone().filter(|c| !c.is_empty() || m.tool_calls.is_empty()),
                     tool_calls: m

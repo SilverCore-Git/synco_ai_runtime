@@ -77,7 +77,8 @@ pub const UNAVAILABLE_IN_RUNTIME: [&str; 5] =
     ["create_file", "create_folder", "list_documentation", "read_documentation", "search_documentation"];
 
 /// Outils `client` exécutés par le worker.
-pub const WORKER_CLIENT_TOOLS: [&str; 2] = ["create_thread", "search_messages"];
+pub const WORKER_CLIENT_TOOLS: [&str; 4] =
+    ["create_thread", "search_messages", search::resources::READ_RESOURCE, search::resources::SEARCH_IN_RESOURCE];
 
 /// Règle provisoire de 12 §4 pour un manifeste sans `risk` : `delete_*` et `create_email_report`.
 fn provisional_sensitive(name: &str) -> bool {
@@ -315,6 +316,9 @@ pub async fn execute(ctx: &ToolCtx<'_>, spec: &ToolSpec, args: &Value) -> Outcom
     match spec.name.as_str() {
         "search_messages" => search::run(ctx, args).await,
         "create_thread" => threads::run(ctx, args).await,
+        name @ (search::resources::READ_RESOURCE | search::resources::SEARCH_IN_RESOURCE) => {
+            search::resources::run(ctx, name, args).await.unwrap_or_else(|| unavailable(name))
+        }
         name => run_domain(ctx, name, args).await,
     }
 }

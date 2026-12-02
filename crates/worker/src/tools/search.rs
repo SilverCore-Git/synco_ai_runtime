@@ -12,6 +12,8 @@
 //! Argument facultatif `spaceId` (absent du schéma de l'API à ce jour, cf. docs/journal.md L07) :
 //! limite la recherche à cet espace ; si sa clé manque, l'outil demande la clé (`awaiting_key`).
 
+pub mod resources;
+
 use std::collections::BTreeSet;
 
 use runtime_protocol::pipe::HttpMethod;

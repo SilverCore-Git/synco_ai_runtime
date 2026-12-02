@@ -56,8 +56,12 @@ fn serve(proxy: &Arc<LlmProxy>, base: &str, budget: LlmBudget) -> Served {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("llm.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let route =
-        LlmRoute { provider: "openai".into(), base_url: base.into(), budget, allowed_models: vec![MODEL.into()] };
+    let route = LlmRoute {
+        provider: "openai".into(),
+        base_url: base.into(),
+        budget,
+        allowed_models: vec![MODEL.to_owned()].into(),
+    };
     let task = proxy.serve(listener, route).unwrap();
     Served { _dir: dir, socket, _task: task }
 }
@@ -320,7 +324,7 @@ async fn ensemble_autorise_du_worker_et_liste_des_modeles() {
         provider: "openai".into(),
         base_url: base.clone(),
         budget: LlmBudget::default(),
-        allowed_models: vec!["seul-autorise".into()],
+        allowed_models: vec!["seul-autorise".to_owned()].into(),
     };
     let _task = proxy.serve(listener, route).unwrap();
     // Le modèle principal du parent n'est pas dans l'ensemble de cet enfant.
@@ -343,9 +347,34 @@ async fn ensemble_vide_refuse_tout() {
         provider: "openai".into(),
         base_url: base,
         budget: LlmBudget::default(),
-        allowed_models: Vec::new(),
+        allowed_models: Vec::new().into(),
     };
     let _task = proxy.serve(listener, route).unwrap();
     assert!(simple(&socket, "POST", "/chat/completions", CHAT).await.contains("proxy_model_forbidden"));
     assert_eq!(*calls.lock().unwrap(), 0);
+}
+
+/// 15 §6.7 : l'ensemble autorisé est partagé avec le superviseur ; un modèle retiré par l'admin est refusé aussitôt, sans
+/// relancer le worker. Échoue si la route garde l'ensemble figé au lancement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ensemble_autorise_mis_a_jour_en_cours_de_route() {
+    let (base, calls) = provider(Some(1)).await;
+    let proxy = LlmProxy::new(BTreeMap::new(), Default::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("llm.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let models: synco_ai_runtime::launcher::ModelSet = vec!["m-main".to_owned(), "m-strong".to_owned()].into();
+    let route = LlmRoute {
+        provider: "openai".into(),
+        base_url: base,
+        budget: LlmBudget::default(),
+        allowed_models: models.clone(),
+    };
+    let _task = proxy.serve(listener, route).unwrap();
+    let strong = r#"{"model":"m-strong"}"#;
+    assert_eq!(status(&simple(&socket, "POST", "/chat/completions", strong).await), "200");
+    models.set(vec!["m-main".to_owned()]);
+    assert!(simple(&socket, "POST", "/chat/completions", strong).await.contains("proxy_model_forbidden"));
+    assert_eq!(status(&simple(&socket, "POST", "/chat/completions", CHAT).await), "200");
+    assert_eq!(*calls.lock().unwrap(), 2);
 }

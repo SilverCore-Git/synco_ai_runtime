@@ -347,7 +347,7 @@ async fn mandataire_llm_injecte_la_cle() {
             provider: provider.into(),
             base_url: base.clone(),
             budget: LlmBudget::default(),
-            allowed_models: vec!["m".into()],
+            allowed_models: vec!["m".to_owned()].into(),
         })
     };
     let args = |m: &str, p: &str| vec![m.to_owned(), p.to_owned(), "Bearer forge-par-le-worker".to_owned()];
@@ -414,7 +414,7 @@ async fn proxy_web_joint_depuis_le_bac_a_sable() {
         provider: "openai".into(),
         base_url: "https://api.example.com/v1".into(),
         budget: LlmBudget::default(),
-        allowed_models: Vec::new(),
+        allowed_models: Vec::new().into(),
     });
     let case = |route: Option<WebRoute>| {
         let l = &l;
@@ -473,7 +473,7 @@ async fn relais_cdn_joint_depuis_le_bac_a_sable() {
         provider: "openai".into(),
         base_url: "https://api.example.com/v1".into(),
         budget: LlmBudget::default(),
-        allowed_models: Vec::new(),
+        allowed_models: Vec::new().into(),
     });
     let case = |route: Option<CdnRoute>| {
         let l = &l;
@@ -579,7 +579,7 @@ async fn lancement_refuse_sans_reste() {
         provider: "openai".into(),
         base_url: "http://evil.example.com/v1".into(),
         budget: LlmBudget::default(),
-        allowed_models: Vec::new(),
+        allowed_models: Vec::new().into(),
     };
     let args = synco_ai_runtime::sandbox::ChildArgs { payload: "worker".into(), ..Default::default() };
     let err = l.spawn_child(args, &limits(), Some(route), vec![]).await.unwrap_err();

@@ -220,7 +220,12 @@ async fn run_paired(rt: &Arc<Runtime>) -> StreamEnd {
 
 async fn refresh_policy(rt: &Arc<Runtime>) {
     match rt.api.llm_policy().await {
-        Ok(p) => rt.state.lock().await.policy = Some(p),
+        Ok(p) => {
+            let mut st = rt.state.lock().await;
+            st.policy = Some(p);
+            // 15 §6.7 : les workers en cours suivent la liste de modèles de l'admin (modèle retiré = refusé aussitôt).
+            st.sync_worker_models();
+        }
         Err(e) if e.code() == Some("rt_revoked") => rt.unpaired.notify_one(),
         Err(e) => tracing::warn!(error = %e, "politique de l'org non lue"),
     }

@@ -656,7 +656,7 @@ async fn handle(State(ctx): State<Arc<RouteCtx>>, req: Request) -> Response {
     // 15 §6.7 : le modèle est contrôlé AVANT les quotas et avant tout appel au fournisseur. `GET /models` n'a pas de
     // corps et reste permis (liste du fournisseur, sans effet).
     if parts.method == Method::POST
-        && let Err(refusal) = check_model(&body, &ctx.route.allowed_models)
+        && let Err(refusal) = check_model(&body, &ctx.route.allowed_models.snapshot())
     {
         tracing::warn!(code = "model_forbidden", provider = %ctx.route.provider, refusal = ?refusal, "appel LLM refusé (modèle)");
         return refusal.response();

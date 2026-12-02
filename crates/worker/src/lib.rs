@@ -18,6 +18,7 @@ pub mod api;
 pub mod artifact;
 pub mod entry;
 pub mod events;
+pub mod history;
 pub mod keys;
 pub mod link;
 pub mod llm;

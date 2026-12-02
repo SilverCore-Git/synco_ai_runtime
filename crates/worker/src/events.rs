@@ -110,6 +110,30 @@ impl Emitter {
         .await
     }
 
+    /// Trame `steps` (05 §5.3, 15 §1.3), émise après la clôture d'un `update_steps` valide : `done` et `total` en
+    /// clair (flux direct seulement : l'API ne les voit jamais), la liste chiffrée avec **les mêmes arguments et la
+    /// même AAD** que l'appel `update_steps` de la trame `tool_call` (le client la lit comme ces arguments : la
+    /// liste est sous `steps`).
+    pub async fn steps(
+        &mut self,
+        message_id: &str,
+        tool_call_id: &str,
+        done: usize,
+        total: usize,
+        args: &Value,
+    ) -> Result<(), EmitError> {
+        let seq = self.next();
+        let steps = self.enc_json(message_id, &FieldName::ToolCallArguments(tool_call_id.to_owned()), args)?;
+        self.send(
+            seq,
+            json!({
+                "t": "steps", "messageId": message_id, "toolCallId": tool_call_id,
+                "done": done, "total": total, "steps": steps,
+            }),
+        )
+        .await
+    }
+
     /// Résultat d'un outil (message `tool` d'id `message_id`).
     pub async fn tool_result(
         &mut self,

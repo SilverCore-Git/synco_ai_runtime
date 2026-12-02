@@ -226,36 +226,24 @@ pub fn select_blocks(i: &PromptInput) -> Result<Vec<String>, PromptError> {
 /// # Errors
 /// [`PromptError::Invalid`] pour une combinaison interdite.
 pub fn assemble(i: &PromptInput) -> Result<String, PromptError> {
-    let b = blocks()?;
-    let texts: Vec<&str> = select_blocks(i)?.iter().filter_map(|n| b.texts.get(n).map(String::as_str)).collect();
-    Ok(texts.join(&b.joiner))
+    assemble_without(i, &[])
 }
 
-/// Prompt de l'agent principal en régime `runtime` pour l'effort de l'org.
+/// [`assemble`] sans les blocs de `skip` : le bloc d'un outil ou d'un mode que la conversation n'offre pas ne doit
+/// pas être injecté (il promettrait au modèle ce que le worker lui refuse). Les conditions de 15 §5.2 restent celles
+/// de [`select_blocks`] ; seul l'appelant, qui sait ce qui est offert, retire un bloc de plus (`steps` sans
+/// `update_steps`, `plan_mode` sans plan d'action).
 ///
-/// Compatibilité avec l'appelant actuel de la boucle (`agent.rs`), qui ne transmet ni le mandat, ni les
-/// sous-agents permis, ni les outils à la demande : mode plan (le plus prudent), sous-agents refusés, outils à
-/// la demande annoncés (comme l'ancien prompt). Panique plutôt que d'envoyer un prompt vide. L'appelant doit passer à [`assemble`] avec les vraies valeurs.
-#[must_use]
-#[allow(
-    clippy::expect_used,
-    reason = "blocs embarqués, rejeu de prompt-cases.json en test : un prompt vide ne doit jamais partir"
-)]
-pub fn system_prompt(effort: ReasoningEffort) -> String {
-    assemble(&PromptInput {
-        role: Role::Parent,
-        regime: Regime::Runtime,
-        tool_format: ToolFormat::Native,
-        mode: Some(PlanMode::Plan),
-        effort,
-        profile: None,
-        has_deferred_tools: true,
-        subagents_allowed: false,
-        resources: 0,
-        dm_excerpts: 0,
-        memories_injected: 0,
-    })
-    .expect("prompt-blocks.json embarqué : entrée constante valide")
+/// # Errors
+/// [`PromptError::Invalid`] pour une combinaison interdite.
+pub fn assemble_without(i: &PromptInput, skip: &[&str]) -> Result<String, PromptError> {
+    let b = blocks()?;
+    let texts: Vec<&str> = select_blocks(i)?
+        .iter()
+        .filter(|n| !skip.contains(&n.as_str()))
+        .filter_map(|n| b.texts.get(n).map(String::as_str))
+        .collect();
+    Ok(texts.join(&b.joiner))
 }
 
 #[cfg(test)]
@@ -351,7 +339,20 @@ mod tests {
     #[test]
     fn le_prompt_de_l_agent_ne_promet_plus_de_donnees_locales() {
         for effort in [ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High] {
-            let p = system_prompt(effort);
+            let p = assemble(&PromptInput {
+                role: Role::Parent,
+                regime: Regime::Runtime,
+                tool_format: ToolFormat::Native,
+                mode: Some(PlanMode::Plan),
+                effort,
+                profile: None,
+                has_deferred_tools: false,
+                subagents_allowed: false,
+                resources: 0,
+                dm_excerpts: 0,
+                memories_injected: 0,
+            })
+            .unwrap();
             assert!(p.contains("[CONFIDENTIALITE]") && p.contains("[MODE PLAN]"));
             assert!(!p.contains("100%") && !p.contains("NE REFUSE JAMAIS"));
         }

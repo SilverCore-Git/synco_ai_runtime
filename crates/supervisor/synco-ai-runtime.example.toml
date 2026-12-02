@@ -106,12 +106,18 @@ retention_days = 90
 trust_proxy_hops = 0
 
 # Fournisseurs LLM (décision D1 : les clés vivent ici, jamais dans Synco). L'identifiant est celui
-# de la politique de l'org (openai, mistral, gemini, custom, gateway).
+# de la politique de l'org (openai, mistral, gemini, anthropic, custom, gateway).
 [llm.providers.openai]
 base_url = "https://api.openai.com/v1"
 api_key_file = "/run/credentials/synco-ai-runtime.service/openai"
 input_eur_per_mtok = 2.3
 output_eur_per_mtok = 9.2
+
+# Claude (API Messages d'Anthropic). Base `https://api.anthropic.com/v1` (l'hôte doit être api.anthropic.com) ;
+# le mandataire pose `x-api-key` et `anthropic-version`, le worker ne voit jamais la clé.
+# [llm.providers.anthropic]
+# base_url = "https://api.anthropic.com/v1"
+# api_key_file = "/run/credentials/synco-ai-runtime.service/anthropic"
 
 # Les clés ne sont jamais transmises au worker : son seul accès réseau est le mandataire LLM du
 # superviseur, qui ajoute la clé à chaque appel vers base_url.

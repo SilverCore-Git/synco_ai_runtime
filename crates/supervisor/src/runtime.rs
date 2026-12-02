@@ -700,6 +700,7 @@ impl Runtime {
             "openai" => LlmProvider::Openai,
             "mistral" => LlmProvider::Mistral,
             "gemini" => LlmProvider::Gemini,
+            "anthropic" => LlmProvider::Anthropic,
             "gateway" => LlmProvider::Gateway,
             "custom" => LlmProvider::Custom,
             _ => return Err("llm_provider_not_configured"),

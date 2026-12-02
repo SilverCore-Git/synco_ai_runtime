@@ -5,7 +5,7 @@
 //! normalisés ([`LlmEvent`]) au fil des octets reçus ([`StreamDecoder`]). Le transport est commun
 //! ([`stream_completion`]) : le **mandataire LLM** du superviseur, par le socket Unix du bac à sable
 //! (`crate::llm`, docs/plan/10 §4), qui ajoute lui-même la clé du fournisseur (D1) et n'admet que
-//! `POST /chat/completions` (`/v1/chat/completions` pour la passerelle) et `GET /models`.
+//! `POST /chat/completions` (`/v1/chat/completions` pour la passerelle, `/messages` pour Anthropic) et `GET /models`.
 //!
 //! Comportements attendus de tout adaptateur (mêmes que `synco_api/src/services/ai/providerAdapters/`) :
 //!
@@ -18,6 +18,7 @@
 //!   Bearer sgt1…` est fourni par l'appelant ([`ChatRequest::bearer`]) ;
 //! - erreurs typées ([`LlmError`]), jamais de texte du fournisseur (il peut recopier le contenu).
 
+pub mod anthropic;
 pub mod gemini;
 pub mod mistral;
 pub mod openai;
@@ -329,6 +330,7 @@ pub fn adapter_for(provider: LlmProvider) -> Box<dyn LlmAdapter> {
         LlmProvider::Custom => Box::new(openai::OpenAiCompatible::custom()),
         LlmProvider::Mistral => Box::new(mistral::Mistral),
         LlmProvider::Gemini => Box::new(gemini::Gemini),
+        LlmProvider::Anthropic => Box::new(anthropic::Anthropic),
     }
 }
 

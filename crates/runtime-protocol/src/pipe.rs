@@ -377,6 +377,8 @@ pub enum LlmProvider {
     Mistral,
     /// Gemini.
     Gemini,
+    /// Claude (API Messages d'Anthropic, adaptateur natif ; L17-anthropic).
+    Anthropic,
     /// Passerelle Synco (ticket `sgt1`).
     Gateway,
     /// Point d'accès compatible OpenAI configuré dans le runtime.
@@ -391,6 +393,7 @@ impl LlmProvider {
             Self::Openai => "openai",
             Self::Mistral => "mistral",
             Self::Gemini => "gemini",
+            Self::Anthropic => "anthropic",
             Self::Gateway => "gateway",
             Self::Custom => "custom",
         }

@@ -1791,3 +1791,18 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   `always` (`sessionId` nul, `orgId`, lié au fournisseur et au modèle), liste et révocation dans les réglages IA,
   effacée à la désactivation, au retrait du modèle ou au blocage par l'admin et au départ de l'org ; catalogue
   `ai.modelGrants` (ref 79), « Mes données » (15 §6.6, 07 §14, 12 §4.2 bis). Plus aucune question ouverte.
+
+### L17-anthropic — fournisseur Claude, 2026-12-02
+
+- **Adaptateur natif** (`crates/worker/src/provider/anthropic.rs`) : API Messages (`POST /messages`, base `https://api.anthropic.com/v1`
+  dans `[llm.providers.anthropic]`), flux SSE (`message_start` … `message_stop`), outils `tool_use` / `tool_result`,
+  `thinking: adaptive` + `output_config.effort` seulement pour les modèles qui les acceptent, jamais `temperature`.
+  Un flux fermé avant `message_stop` est `BadStream` (réessayable, PC9).
+- **Mandataire** (`sandbox/proxy.rs`) : chemins `POST /messages` et `GET /models` ; `x-api-key` et `anthropic-version`
+  posés par le superviseur, seuls `content-type` et `accept` du worker sont relayés ; l'hôte de la route doit être
+  `api.anthropic.com` (refusé à la configuration et à la mise en service) ; `check_model` s'applique au corps Anthropic ;
+  `usage` Anthropic (entrée + cache + sortie) compté pour les quotas.
+- **Écart** : le plan écrit `GET /v1/models` ; avec la base `…/v1` du patron des autres fournisseurs, le chemin du
+  mandataire est `/models` (même URL en amont).
+- **Non vérifié** : aucun appel réel à Anthropic (pas de clé). Reste à recetter : boucle d'outils avec réflexion (les blocs
+  `thinking` ne sont pas rejoués dans l'historique, le worker ne les conserve pas), `GET /models`.

@@ -378,3 +378,140 @@ async fn ensemble_autorise_mis_a_jour_en_cours_de_route() {
     assert_eq!(status(&simple(&socket, "POST", "/chat/completions", CHAT).await), "200");
     assert_eq!(*calls.lock().unwrap(), 2);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Fournisseur `anthropic` (L17-anthropic, PC153) : injection de `x-api-key`, modèle, métrage.
+// ---------------------------------------------------------------------------------------------
+
+const ANTHROPIC_KEY: &str = "sk-ant-CLE-SECRETE-DU-RUNTIME";
+
+type Seen = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+
+/// Fournisseur simulé qui garde les en-têtes reçus et répond avec un `usage` au format Anthropic.
+async fn anthropic_provider() -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let s2 = Arc::clone(&seen);
+    let app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+        let seen = Arc::clone(&s2);
+        async move {
+            let h =
+                headers.iter().map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or("?").to_owned())).collect();
+            seen.lock().unwrap().push(h);
+            ([("content-type", "application/json")], r#"{"usage":{"input_tokens":600,"output_tokens":300}}"#)
+        }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (format!("http://{addr}/v1"), seen)
+}
+
+fn serve_anthropic(base: &str, key: Option<&str>, budget: LlmBudget) -> (Served, Arc<LlmProxy>) {
+    let mut secrets = BTreeMap::new();
+    if let Some(k) = key {
+        secrets.insert(
+            "anthropic".to_owned(),
+            synco_ai_runtime::config::ProviderSecret(zeroize::Zeroizing::new(k.as_bytes().to_vec())),
+        );
+    }
+    let proxy = LlmProxy::new(secrets, Default::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("llm.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let route = LlmRoute {
+        provider: "anthropic".into(),
+        base_url: base.into(),
+        budget,
+        allowed_models: vec![MODEL.to_owned()].into(),
+    };
+    let task = proxy.serve(listener, route).unwrap();
+    (Served { _dir: dir, socket, _task: task }, proxy)
+}
+
+async fn with_headers(socket: &std::path::Path, method: &str, path: &str, extra: &str, body: &str) -> String {
+    let mut s = UnixStream::connect(socket).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    response(&mut s).await
+}
+
+/// PC153 : le mandataire pose `x-api-key` et `anthropic-version` ; ce que le worker envoie (clé, version, bêta,
+/// `authorization`) n'atteint jamais le fournisseur. Échoue sans l'injection ou sans la liste d'en-têtes relayés.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anthropic_cle_injectee_par_le_mandataire() {
+    let (base, seen) = anthropic_provider().await;
+    let (srv, _p) = serve_anthropic(&base, Some(ANTHROPIC_KEY), budget(25, 1_000_000, 0));
+    let hostile = "x-api-key: sk-ant-du-worker\r\nanthropic-version: 1999-01-01\r\nanthropic-beta: tout\r\nAuthorization: Bearer pirate\r\n";
+    let r = with_headers(&srv.socket, "POST", "/messages", hostile, CHAT).await;
+    assert_eq!(status(&r), "200", "{r}");
+    assert!(!r.contains(ANTHROPIC_KEY), "la clé ne revient jamais au worker : {r}");
+    let seen = seen.lock().unwrap();
+    let h = &seen[0];
+    let get = |n: &str| h.iter().filter(|(k, _)| k == n).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+    assert_eq!(get("x-api-key"), vec![ANTHROPIC_KEY]);
+    assert_eq!(get("anthropic-version"), vec!["2023-06-01"]);
+    assert!(get("anthropic-beta").is_empty() && get("authorization").is_empty(), "{h:?}");
+}
+
+/// Sans clé configurée : refus `provider_not_configured`, aucun appel au fournisseur.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anthropic_sans_cle_refuse() {
+    let (base, seen) = anthropic_provider().await;
+    let (srv, _p) = serve_anthropic(&base, None, budget(25, 1_000_000, 0));
+    let r = with_headers(&srv.socket, "POST", "/messages", "x-api-key: du-worker\r\n", CHAT).await;
+    assert!(r.contains("provider_not_configured"), "{r}");
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// Chemins : `/messages` et `GET /models` seulement ; `/chat/completions` (autre dialecte) refusé.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anthropic_chemins_et_modele() {
+    let (base, seen) = anthropic_provider().await;
+    let (srv, _p) = serve_anthropic(&base, Some(ANTHROPIC_KEY), budget(25, 1_000_000, 0));
+    for (m, p) in
+        [("POST", "/chat/completions"), ("POST", "/messages?beta=true"), ("GET", "/messages"), ("POST", "/v1/messages")]
+    {
+        assert_eq!(status(&simple(&srv.socket, m, p, CHAT).await), "404", "{m} {p}");
+    }
+    // Modèle hors liste refusé AUSSI pour Anthropic, sans appel.
+    let r = simple(&srv.socket, "POST", "/messages", r#"{"model":"claude-opus-5-5"}"#).await;
+    assert!(status(&r) == "403" && r.contains("proxy_model_forbidden"), "{r}");
+    let r = simple(&srv.socket, "POST", "/messages", r#"{"messages":[]}"#).await;
+    assert!(status(&r) == "400" && r.contains("proxy_model_missing"), "{r}");
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(status(&simple(&srv.socket, "GET", "/models", "").await), "200");
+    assert_eq!(status(&simple(&srv.socket, "POST", "/messages", CHAT).await), "200");
+}
+
+/// Métrage : `usage` Anthropic (entrée 600 + sortie 300) compte pour 900 tokens du tour.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anthropic_tokens_comptes_d_apres_usage() {
+    let (base, seen) = anthropic_provider().await;
+    let (srv, _p) = serve_anthropic(&base, Some(ANTHROPIC_KEY), budget(25, 1_000, 200));
+    assert_eq!(status(&simple(&srv.socket, "POST", "/messages", CHAT).await), "200");
+    let r = simple(&srv.socket, "POST", "/messages", CHAT).await;
+    assert!(r.contains("429") && r.contains("proxy_token_budget"), "{r}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// La clé Anthropic ne part que vers `api.anthropic.com` : toute autre route est refusée à la mise en service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anthropic_hote_impose() {
+    let proxy = LlmProxy::new(BTreeMap::new(), Default::default()).unwrap();
+    for base in
+        ["https://api.example.com/v1", "https://api.anthropic.com.evil.example/v1", "https://api.anthropic.com:8443/v1"]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("s")).unwrap();
+        let route = LlmRoute {
+            provider: "anthropic".into(),
+            base_url: base.into(),
+            budget: LlmBudget::default(),
+            allowed_models: vec![MODEL.to_owned()].into(),
+        };
+        assert!(proxy.serve(listener, route).is_err(), "{base}");
+    }
+}

@@ -151,6 +151,11 @@ pub struct MessageItem {
     pub content: String,
     /// ISO 8601.
     pub created_at: String,
+    /// Pièces jointes (15 §3.2, §3.6) : JSON `{ v, contextRefs?, dmExcerpt? }` chiffré par `CK`
+    /// (`gcm1:`, AAD `sessionId:id:attachments`). Le superviseur ne le lit pas ; le worker le déchiffre.
+    /// Annoncé par `ready.caps` ([`READY_CAPS`]) : un client n'envoie ce champ qu'à un runtime qui le dit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<String>,
 }
 
 /// `confirm`.
@@ -239,7 +244,12 @@ impl ClientFrame {
     fn is_valid(&self) -> bool {
         match self {
             Self::Hello(h) => !h.ticket.is_empty() && h.ticket.len() <= crate::ticket::MAX_LENGTH,
-            Self::Message(m) => is_identifier(&m.id) && gcm1(&m.content) && (1..=40).contains(&m.created_at.len()),
+            Self::Message(m) => {
+                is_identifier(&m.id)
+                    && gcm1(&m.content)
+                    && (1..=40).contains(&m.created_at.len())
+                    && m.attachments.as_deref().is_none_or(gcm1)
+            }
             Self::Confirm(c) => is_identifier(&c.tool_call_id),
             Self::Answer(a) => is_identifier(&a.tool_call_id) && gcm1(&a.value),
             Self::Upload(u) => is_identifier(&u.tool_call_id) && (1..=512).contains(&u.reference.len()),
@@ -292,6 +302,10 @@ pub enum ReadyMode {
     Reload,
 }
 
+/// Capacités annoncées par `ready.caps` (05 §5.1, amendé par L17-spec) : ce que le runtime sait recevoir.
+/// `attachments` : champ `attachments` de `message` (ressources jointes et extrait de MP, 15 §3).
+pub const READY_CAPS: [&str; 1] = ["attachments"];
+
 /// `ready` (05 §5.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ready {
@@ -327,12 +341,13 @@ impl Ready {
     #[must_use]
     pub fn to_frame(&self) -> String {
         format!(
-            r#"{{"v":1,"t":"ready","status":{},"rev":{},"epoch":{},"lastSeq":{},"mode":"{}"}}"#,
+            r#"{{"v":1,"t":"ready","status":{},"rev":{},"epoch":{},"lastSeq":{},"mode":"{}","caps":{}}}"#,
             json_str(&self.status),
             self.rev,
             self.epoch,
             self.last_seq,
-            self.mode.as_str()
+            self.mode.as_str(),
+            Value::from(READY_CAPS.as_slice())
         )
     }
 }
@@ -405,6 +420,26 @@ mod tests {
     }
 
     #[test]
+    fn message_avec_pieces_jointes() {
+        let base = |att: &str| {
+            format!(
+                r#"{{"v":1,"t":"message","id":"3c2b1a09-8f7e-4d6c-9b5a-493827161504","content":"gcm1:AAAA","createdAt":"2026-11-18T10:00:00.000Z"{att}}}"#
+            )
+        };
+        let ok = ClientFrame::parse(&base(r#","attachments":"gcm1:BBBB""#)).unwrap();
+        let item = ok.inbox_item().unwrap();
+        assert_eq!(item.body["attachments"], "gcm1:BBBB", "le champ part vers l'API tel quel");
+        // Sans `attachments` : valide, et rien n'est ajouté au dépôt.
+        let plain = ClientFrame::parse(&base("")).unwrap().inbox_item().unwrap();
+        assert!(plain.body.get("attachments").is_none());
+        // En clair, trop gros, ou nul : refusé (4400), jamais déposé.
+        assert_eq!(ClientFrame::parse(&base(r#","attachments":"en clair""#)), Err(BadFrame));
+        assert_eq!(ClientFrame::parse(&base(r#","attachments":null"#)), Ok(ClientFrame::parse(&base("")).unwrap()));
+        let big = format!(r#","attachments":"gcm1:{}""#, "A".repeat(MAX_GCM1_CHARS));
+        assert_eq!(ClientFrame::parse(&base(&big)), Err(BadFrame));
+    }
+
+    #[test]
     fn trames_client_refusees() {
         for bad in [
             r#"{"t":"ping"}"#,
@@ -431,7 +466,10 @@ mod tests {
     #[test]
     fn trames_runtime() {
         let r = Ready { status: "idle".into(), rev: 12, epoch: 1, last_seq: 0, mode: ReadyMode::Idle }.to_frame();
-        assert_eq!(r, r#"{"v":1,"t":"ready","status":"idle","rev":12,"epoch":1,"lastSeq":0,"mode":"idle"}"#);
+        assert_eq!(
+            r,
+            r#"{"v":1,"t":"ready","status":"idle","rev":12,"epoch":1,"lastSeq":0,"mode":"idle","caps":["attachments"]}"#
+        );
         assert_eq!(queued_frame("x"), r#"{"v":1,"t":"queued","id":"x"}"#);
         let ev: Value =
             serde_json::from_str(r#"{"v":1,"t":"text","epoch":2,"seq":3,"messageId":"m","delta":"gcm1:x"}"#).unwrap();

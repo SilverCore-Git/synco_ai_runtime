@@ -88,6 +88,8 @@ pub enum FieldName {
     /// `web_guard` : motifs de confirmation d'un appel web (10 §4.4) ; le `messageId` de l'AAD est le
     /// `toolCallId`.
     WebGuard,
+    /// `attachments` : pièces jointes d'un message utilisateur (15 §3, 05 §6.2).
+    Attachments,
 }
 
 impl FieldName {
@@ -120,6 +122,7 @@ impl FieldName {
             Self::ArtifactMeta => Ok("artifact_meta".to_owned()),
             Self::Artifact => Ok("artifact".to_owned()),
             Self::WebGuard => Ok("web_guard".to_owned()),
+            Self::Attachments => Ok("attachments".to_owned()),
             Self::PlanResult(k) | Self::PlanAgentResult(k) => {
                 check_uint(*k)?;
                 if *k == 0 {

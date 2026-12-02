@@ -978,6 +978,9 @@ impl Agent {
         }
         m.content = Some(text);
         m.content_sealed = Some(content.to_owned());
+        if let Some(a) = frame.get("attachments").filter(|a| a.as_str().is_some_and(|s| s.starts_with("gcm1:"))) {
+            m.extra.insert("attachments".into(), a.clone());
+        }
         self.messages.push(m);
         Ok(true)
     }
@@ -1288,6 +1291,25 @@ impl Agent {
     /// ([`crate::history`]) ; il est donné comme une donnée enveloppée, jamais comme une consigne.
     fn chat_messages(&self) -> Vec<ChatMessage> {
         let mut out = Vec::new();
+        // Pièces jointes (L17-res) : rendues sur TOUT le transcript, dans l'ordre, pour que le plafond de 20 ressources
+        // compte aussi les messages déjà remplacés par un résumé de compactage (L17-steps+ctx).
+        let mut refs = 0usize;
+        let rendered_user: std::collections::HashMap<&str, String> = self
+            .messages
+            .iter()
+            .filter(|m| matches!(m.role, Role::User))
+            .map(|m| {
+                let content = crate::tools::search::resources::user_content_for_llm(
+                    &self.ck,
+                    &self.init.session_id,
+                    &m.id,
+                    m.content.as_deref().unwrap_or_default(),
+                    m.extra.get("attachments"),
+                    &mut refs,
+                );
+                (m.id.as_str(), content)
+            })
+            .collect();
         for entry in history::context(&self.messages) {
             let (m, clipped) = match entry {
                 history::Entry::Summary(text) => {
@@ -1298,7 +1320,7 @@ impl Agent {
             };
             match m.role {
                 Role::User => {
-                    let text = m.content.clone().unwrap_or_default();
+                    let text = rendered_user.get(m.id.as_str()).cloned().unwrap_or_default();
                     out.push(ChatMessage::User { content: if clipped { history::clip(&text, 4_000) } else { text } });
                 }
                 Role::Assistant if history::is_compaction(m) => {}

@@ -3731,3 +3731,56 @@ async fn annulation_pendant_la_preparation() {
     env.api.with(|st| assert!(st.consumed_grants.is_empty(), "accord once intact"));
     synco_ai_runtime::app::shutdown(&env.running.runtime).await;
 }
+
+/// 15 §6.7, PC151 : l'ensemble de modèles d'un enfant n'est pas figé. Un accord `always` retiré par l'utilisateur
+/// (plus servi par l'API) ou un modèle retiré par l'admin (`llm-policy`) cesse d'être servi au mandataire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn modeles_de_l_enfant_lies_a_la_politique() {
+    let providers = json!([
+        { "id": "openai", "modelId": "gpt-test", "lightModelId": "gpt-light" },
+        { "id": "mistral", "modelId": "mistral-large" },
+    ]);
+    let extra = "[llm.providers.mistral]\nbase_url = \"https://api.mistral.ai/v1\"\n";
+    let (env, lab, cmds) = lab_env(lab_policy(json!({}), providers), extra, |st| {
+        st.model_grants = vec![
+            json!({ "id": "g2", "provider": "openai", "modelId": "gpt-light", "scope": "conversation" }),
+            json!({ "id": "g3", "provider": "mistral", "modelId": "mistral-large", "scope": "always" }),
+        ];
+    })
+    .await;
+    let rt = Arc::clone(&env.running.runtime);
+    let with_model = |id: &str, model: Option<(&str, &str)>| {
+        let WorkerMsg::ChildSpawn(mut m) = spawn_msg(id, ChildProfile::Analyst, "block", &[]) else { panic!() };
+        m.model = model.map(|(p, x)| wire::ChildModel { provider: p.into(), model_id: x.into() });
+        WorkerMsg::ChildSpawn(m)
+    };
+    cmds.send(with_model("r1", None)).unwrap();
+    cmds.send(with_model("l1", Some(("openai", "gpt-light")))).unwrap();
+    cmds.send(with_model("x1", Some(("mistral", "mistral-large")))).unwrap();
+    let started = |c: &str| lab.lock().unwrap().children.get(c).is_some_and(|s| s.init.is_some());
+    wait_until("enfants lancés", || ["r1", "l1", "x1"].iter().all(|c| started(c))).await;
+    let set = |c: &str| {
+        let l = lab.lock().unwrap();
+        l.specs[l.children[c].spec].llm.as_ref().unwrap().allowed_models.snapshot().to_vec()
+    };
+    assert_eq!(
+        (set("r1"), set("l1"), set("x1")),
+        (vec!["gpt-test".to_owned()], vec!["gpt-light".to_owned()], vec!["mistral-large".to_owned()])
+    );
+    // L'utilisateur retire son accord `always` : l'API ne le sert plus, l'enfant n'a plus de modèle.
+    env.api.with(|st| st.model_grants.retain(|g| g["id"] != "g3"));
+    synco_ai_runtime::children::sync_models(&rt).await;
+    assert!(set("x1").is_empty(), "accord always retiré : plus servi");
+    assert_eq!((set("r1"), set("l1")), (vec!["gpt-test".to_owned()], vec!["gpt-light".to_owned()]));
+    // L'admin retire `gpt-light` de sa liste : l'enfant autorisé sur ce modèle n'est plus servi.
+    let fewer = lab_policy(
+        json!({}),
+        json!([{ "id": "openai", "modelId": "gpt-test" }, { "id": "mistral", "modelId": "mistral-large" }]),
+    );
+    rt.state.lock().await.policy = Some(serde_json::from_value(fewer).unwrap());
+    synco_ai_runtime::children::sync_models(&rt).await;
+    assert!(set("l1").is_empty(), "modèle retiré par l'admin");
+    assert_eq!(set("r1"), ["gpt-test"]);
+    assert!(set("x1").is_empty(), "accord retiré : la politique ne le rétablit pas");
+    synco_ai_runtime::app::shutdown(&rt).await;
+}

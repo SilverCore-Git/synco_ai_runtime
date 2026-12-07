@@ -39,7 +39,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::api::{ApiError, Method};
 use crate::clock::now_secs;
-use crate::launcher::{LlmBudget, LlmRoute, ResourceLimits, TokenMeter, WorkerSpec};
+use crate::launcher::{LlmBudget, LlmRoute, ModelSet, ResourceLimits, TokenMeter, WorkerSpec};
 use crate::ratelimit::TokenBucket;
 use crate::runtime::Runtime;
 use crate::state::ToWorker;
@@ -82,6 +82,8 @@ pub const MAX_TASK_CHARS: usize = 4_000;
 pub const MAX_INPUT_BYTES: usize = 32 * 1024;
 /// Texte d'un `delta` relayé au parent (octets).
 const MAX_DELTA_BYTES: usize = 8 * 1024;
+/// Relecture de l'accord réutilisable (`conversation`, `always`) d'un enfant lancé sur un autre modèle.
+const GRANT_RECHECK: Duration = Duration::from_secs(60);
 /// Délai laissé à un enfant pour quitter après son résultat final.
 const AFTER_FINAL: Duration = Duration::from_secs(5);
 /// `signed_request` d'un enfant : débit et rafale.
@@ -553,6 +555,99 @@ fn model_listed(policy: Option<&LlmPolicy>, configured: bool, provider: &str, mo
             .is_some_and(|e| e.allowed_models().iter().any(|m| m == model))
 }
 
+/// Modèles encore servis à un enfant d'après la politique **courante** (15 §6.7, PC151) : ceux choisis au lancement
+/// qui restent dans la liste de l'admin pour ce fournisseur ; pour un accord (`granted`), le fournisseur doit aussi
+/// rester activé et configuré dans le runtime, jamais personnel. Vide = tout refusé au mandataire.
+#[must_use]
+pub fn current_child_models(
+    policy: &LlmPolicy,
+    configured: bool,
+    provider: &str,
+    wanted: &[String],
+    granted: bool,
+) -> Vec<String> {
+    let listed = crate::state::models_for(policy, provider);
+    wanted
+        .iter()
+        .filter(|m| listed.contains(m) && (!granted || model_listed(Some(policy), configured, provider, m)))
+        .cloned()
+        .collect()
+}
+
+/// Ensemble de modèles d'un enfant, partagé avec son mandataire et **lié à la politique courante** : un modèle retiré
+/// par l'admin, un fournisseur désactivé ou un accord réutilisable qui n'est plus servi par l'API cessent d'être
+/// servis aussitôt ([`sync_models`]).
+#[derive(Debug, Clone)]
+struct ChildModels {
+    set: ModelSet,
+    provider: String,
+    /// Modèles choisis au lancement (palier et paliers supérieurs, ou le modèle autorisé).
+    wanted: Vec<String>,
+    /// `None` : choix du routeur ; `Some(true)` : accord réutilisable, relu dans l'API ; `Some(false)` : `once`.
+    grant: Option<bool>,
+    /// Accord retiré (relu absent dans l'API) : définitif, la politique ne le rétablit pas.
+    revoked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ChildModels {
+    fn revoked(&self) -> bool {
+        self.revoked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn revoke(&self) {
+        self.revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.set.set(Vec::new());
+    }
+
+    fn sync(&self, policy: &LlmPolicy, configured: bool) {
+        let models = if self.revoked() {
+            Vec::new()
+        } else {
+            current_child_models(policy, configured, &self.provider, &self.wanted, self.grant.is_some())
+        };
+        self.set.set(models);
+    }
+}
+
+/// L'accord réutilisable d'un enfant est-il encore servi par l'API (révocation par l'utilisateur, effacement par
+/// l'admin, PC151) ? Lecture stricte : une réponse illisible ou une erreur valent refus.
+async fn grant_served(rt: &Runtime, session: &str, auth_id: &str, m: &ChildModels) -> bool {
+    let Some(model) = m.wanted.first() else { return false };
+    match rt.api.signed(Method::Get, &conv_path(session, "/model-grants"), None, Some(auth_id)).await {
+        Ok(r) if (200..300).contains(&r.status) => serde_json::from_slice::<ModelGrantsResponse>(&r.body)
+            .is_ok_and(|g| usable_grants(&g, &m.provider, model).iter().any(|(_, once)| !once)),
+        _ => false,
+    }
+}
+
+/// Aligne les modèles des enfants lancés ou en file sur la politique courante (`llm-policy`) et relit dans l'API
+/// leurs accords réutilisables (15 §6.6, §6.7, PC151). Appelé à chaque relecture de la politique.
+pub async fn sync_models(rt: &Arc<Runtime>) {
+    let mut recheck: Vec<(String, String, ChildModels)> = Vec::new();
+    {
+        let st = rt.state.lock().await;
+        let Some(policy) = st.policy.as_ref() else { return };
+        let reg = lock(rt);
+        let running = reg.parents.iter().flat_map(|(s, p)| p.running.values().map(move |c| (s, &p.info, &c.models)));
+        let queued = reg
+            .queue
+            .iter()
+            .filter_map(|q| reg.parents.get(&q.key.session).map(|p| (&q.key.session, &p.info, &q.prepared.models)));
+        for (session, info, m) in running.chain(queued) {
+            m.sync(policy, rt.config.llm.providers.contains_key(&m.provider));
+            if m.grant == Some(true) && !m.revoked() {
+                recheck.push((session.clone(), info.auth_id.clone(), m.clone()));
+            }
+        }
+    }
+    for (session, auth_id, m) in recheck {
+        if !grant_served(rt, &session, &auth_id, &m).await {
+            tracing::info!(code = "child_grant_revoked", "accord de modèle d'un enfant retiré");
+            m.revoke();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Registre
 // ---------------------------------------------------------------------------
@@ -586,6 +681,7 @@ pub struct ParentInfo {
 
 struct RunningChild {
     kill: watch::Sender<Option<&'static str>>,
+    models: ChildModels,
 }
 
 struct ParentEntry {
@@ -774,6 +870,7 @@ struct Prepared {
     tier: Option<Tier>,
     /// Accords `once` à consommer juste avant la mise en file ([`consume_grant`]).
     consume: Vec<String>,
+    models: ChildModels,
 }
 
 /// `child_spawn` d'un parent (06 §4, 15 §2.2). Les refus de forme et de plafond sont immédiats ; la préparation
@@ -886,7 +983,7 @@ pub fn dispatch(rt: &Arc<Runtime>) -> crate::launcher::BoxFuture<'static, ()> {
             reg.last_user = Some(q.key.user.clone());
             let (kill_tx, kill_rx) = watch::channel(None);
             let Some(p) = reg.parents.get_mut(&q.key.session) else { continue };
-            p.running.insert(q.child_id.clone(), RunningChild { kill: kill_tx });
+            p.running.insert(q.child_id.clone(), RunningChild { kill: kill_tx, models: q.prepared.models.clone() });
             let info = Arc::clone(&p.info);
             drop(reg);
             drop(st);
@@ -1022,6 +1119,7 @@ async fn prepare(
         None => None,
     };
     let consume = grant.as_ref().map(|g| g.once.clone()).unwrap_or_default();
+    let grant_kind = grant.as_ref().map(|g| g.once.is_empty());
     let (provider, base_url, model, tier, effort, allowed): (String, String, String, Option<Tier>, _, Vec<String>) =
         match grant {
             Some(Grant { provider, model, .. }) => {
@@ -1079,11 +1177,20 @@ async fn prepare(
         max_tokens_per_conversation: limits.max_tokens_per_conversation.min(CHILD_MAX_TOKENS),
         ..LlmBudget::from_limits(&limits)
     };
+    // Ensemble partagé avec le mandataire, lié à la politique courante (15 §6.7) : jamais figé au lancement.
+    let model_set = ModelSet::from(allowed.clone());
+    let models = ChildModels {
+        set: model_set.clone(),
+        provider: provider.clone(),
+        wanted: allowed.clone(),
+        grant: grant_kind,
+        revoked: Arc::default(),
+    };
     let route = LlmRoute {
         provider: provider.clone(),
         base_url: base_url.clone(),
         budget,
-        allowed_models: allowed.clone().into(),
+        allowed_models: model_set.clone(),
         meters: meters.clone(),
     };
     let tool_policy: BTreeMap<String, ToolPolicy> = tools.iter().map(|(n, t)| (n.clone(), t.policy)).collect();
@@ -1145,7 +1252,7 @@ async fn prepare(
         child: true,
     };
     let ctx = RouteCtx { session_id: session.to_owned(), profile, refs, tools, cdn, provider };
-    Ok(Prepared { init, keys, spec, ctx, meters, model, tier, consume })
+    Ok(Prepared { init, keys, spec, ctx, meters, model, tier, consume, models })
 }
 
 // ---------------------------------------------------------------------------
@@ -1195,7 +1302,7 @@ async fn run_child(
     prepared: Prepared,
     mut kill_rx: watch::Receiver<Option<&'static str>>,
 ) {
-    let Prepared { init, keys, spec, ctx, meters, model, tier, .. } = prepared;
+    let Prepared { init, keys, spec, ctx, meters, model, tier, models, .. } = prepared;
     let tier_name = tier.map_or("granted", Tier::as_str);
     let header_base =
         json!({ "profile": ctx.profile.as_str(), "provider": ctx.provider, "model": model, "tier": tier_name });
@@ -1231,6 +1338,12 @@ async fn run_child(
         let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(CHILD_MAX_SECS));
         let mut final_deadline: Option<tokio::time::Instant> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(250));
+        // Accord réutilisable : relu dans l'API toutes les minutes (révoqué → plus aucun modèle servi).
+        let regrant = models.grant == Some(true);
+        let mut grant_tick = tokio::time::interval_at(
+            tokio::time::Instant::now().checked_add(GRANT_RECHECK).unwrap_or_else(tokio::time::Instant::now),
+            GRANT_RECHECK,
+        );
         let mut usage = UsageTrack::default();
         let usage_event =
             |p: u64, c: u64| json!({ "promptTokens": p, "completionTokens": c, "model": model, "tier": tier_name });
@@ -1287,6 +1400,16 @@ async fn run_child(
                 }
                 () = sleep_until_opt(deadline) => break End::Timeout,
                 () = wait_final => break End::Done,
+                _ = grant_tick.tick(), if regrant && !models.revoked() => {
+                    let (rt, session, auth_id, models) =
+                        (Arc::clone(&rt), session.clone(), info.auth_id.clone(), models.clone());
+                    tokio::spawn(async move {
+                        if !grant_served(&rt, &session, &auth_id, &models).await {
+                            tracing::info!(code = "child_grant_revoked", "accord de modèle d'un enfant retiré");
+                            models.revoke();
+                        }
+                    });
+                }
                 _ = tick.tick() => {
                     // G5 : budget de la conversation ou quota de l'enfant épuisé → l'enfant est arrêté.
                     if meters.iter().any(TokenMeter::exhausted) {
@@ -1919,6 +2042,50 @@ mod tests {
         let (p, c) = u.next(&meter).unwrap();
         assert_eq!(p.saturating_add(c), 120);
         assert_eq!(u.next(&meter), None);
+    }
+
+    /// 15 §6.7, PC151 : l'ensemble de modèles d'un enfant suit la politique courante ; un accord retiré est définitif.
+    #[test]
+    fn modeles_de_l_enfant_suivent_la_politique() {
+        let policy = |providers: Value| -> LlmPolicy {
+            serde_json::from_value(json!({
+                "orgId": "o", "defaultProvider": "openai", "reasoningEffort": "medium", "providers": providers,
+                "runtime": { "enabled": true, "maxDelegationDays": 7, "toolPolicy": {}, "limits": { "maxStepsPerTurn": 1,
+                    "maxTokensPerConversation": 1, "maxTokensPerTurn": 1, "maxTurnDurationSecs": 1,
+                    "maxOutputTokensPerCall": 1 } }
+            }))
+            .unwrap()
+        };
+        let full = policy(
+            json!([{ "id": "openai", "modelId": "m", "strongModelId": "s" }, { "id": "mistral", "modelId": "l" }]),
+        );
+        let wanted = vec!["m".to_owned(), "s".to_owned()];
+        assert_eq!(current_child_models(&full, true, "openai", &wanted, false), wanted);
+        let no_strong = policy(json!([{ "id": "openai", "modelId": "m" }, { "id": "mistral", "modelId": "l" }]));
+        assert_eq!(
+            current_child_models(&no_strong, true, "openai", &wanted, false),
+            ["m"],
+            "palier retiré par l'admin"
+        );
+        let l = vec!["l".to_owned()];
+        assert_eq!(current_child_models(&full, true, "mistral", &l, true), l);
+        assert!(current_child_models(&full, false, "mistral", &l, true).is_empty(), "fournisseur non configuré");
+        let no_mistral = policy(json!([{ "id": "openai", "modelId": "m" }]));
+        assert!(current_child_models(&no_mistral, true, "mistral", &l, true).is_empty(), "fournisseur désactivé");
+        let m = ChildModels {
+            set: ModelSet::from(l.clone()),
+            provider: "mistral".into(),
+            wanted: l.clone(),
+            grant: Some(true),
+            revoked: Arc::default(),
+        };
+        m.sync(&no_mistral, true);
+        assert!(m.set.snapshot().is_empty());
+        m.sync(&full, true);
+        assert_eq!(&*m.set.snapshot(), ["l".to_owned()], "fournisseur réactivé : de nouveau servi");
+        m.revoke();
+        m.sync(&full, true);
+        assert!(m.set.snapshot().is_empty(), "accord retiré : jamais rétabli par la politique");
     }
 
     #[test]

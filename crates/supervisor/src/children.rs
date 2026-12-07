@@ -687,7 +687,7 @@ pub async fn sync_models(rt: &Arc<Runtime>) {
 // Registre
 // ---------------------------------------------------------------------------
 
-/// Ce que le superviseur sait d'un parent (fixé au lancement de son worker).
+/// Ce que le superviseur sait d'un parent (fixé au lancement de son worker, sauf `subagents_allowed`).
 #[derive(Debug)]
 pub struct ParentInfo {
     /// Époque du bail du parent.
@@ -702,8 +702,9 @@ pub struct ParentInfo {
     pub init: Init,
     /// Route LLM du parent (fournisseur, URL, budget, compteur de la conversation).
     pub route: Option<LlmRoute>,
-    /// Bail : `subagents` autorisé et activé (12 §11.1).
-    pub subagents_allowed: bool,
+    /// Bail : `subagents` autorisé et activé (12 §11.1). Passe à faux, **définitivement** pour ce worker, dès qu'un
+    /// renouvellement du bail ne le rend plus ([`revoke_subagents`]) ; relu à chaque usage (PC146).
+    pub subagents_allowed: std::sync::atomic::AtomicBool,
     /// Bail : `webAllowed`.
     pub web_allowed: bool,
     /// Instant de lecture des droits (avant le bail), pour les routes `web` / `cdn` des enfants.
@@ -712,6 +713,14 @@ pub struct ParentInfo {
     pub cdn: bool,
     /// `maxSubagentsPerTurn` de l'org, borné par [`MAX_PER_TURN`].
     pub max_per_turn: u64,
+}
+
+impl ParentInfo {
+    /// Politique `subagents` du dernier bail connu (PC146 : relue à chaque usage).
+    #[must_use]
+    pub fn subagents_allowed(&self) -> bool {
+        self.subagents_allowed.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 struct RunningChild {
@@ -807,6 +816,11 @@ impl Registry {
                 tracing::warn!(code = "child_stale_epoch", "enfant en file d'une autre époque du parent : jeté");
                 continue;
             };
+            // Politique `subagents` retirée depuis la demande (renouvellement du bail) : jamais lancé.
+            if !p.info.subagents_allowed() {
+                fail_later(&p.info.tx, &q.child_id, "subagent_limit", json!({ "state": "failed" }));
+                continue;
+            }
             let (kill_tx, kill_rx) = watch::channel(None);
             p.running.insert(q.child_id.clone(), RunningChild { kill: kill_tx, models: q.prepared.models.clone() });
             let info = Arc::clone(&p.info);
@@ -830,6 +844,16 @@ pub fn register_parent(rt: &Runtime, session: &str, info: ParentInfo) {
         preparing: HashMap::new(),
     };
     lock(rt).parents.insert(session.to_owned(), entry);
+}
+
+/// Renouvellement du bail du parent sans `features.subagentsAllowed = true` (PC146) : plus aucun `child_spawn` de ce
+/// worker n'est accepté ni lancé, même si le manifeste qu'il a reçu offre encore `spawn_subagent`. Définitif : un
+/// renouvellement ultérieur qui le rendrait de nouveau ne rouvre rien (seul un nouveau worker relit le bail).
+pub fn revoke_subagents(rt: &Runtime, session: &str, epoch: u64) {
+    if let Some(p) = lock(rt).live(session, epoch) {
+        p.info.subagents_allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+        tracing::info!(code = "subagents_withdrawn", "politique `subagents` retirée au renouvellement du bail");
+    }
 }
 
 /// Fin du parent (08 §5.1 règle 4) : ses enfants sont tués (`cgroup.kill`), sa file vidée ; aucun ne survit.
@@ -972,7 +996,7 @@ pub fn on_spawn(rt: &Arc<Runtime>, session: &str, epoch: u64, msg: ChildSpawnMsg
         }
         // Politique `subagents` (bail) et `maxSubagentsPerTurn` (0 = désactivé), bornés par le runtime (G4).
         let cap = p.info.max_per_turn.min(MAX_PER_TURN);
-        if !p.info.subagents_allowed || p.turn_count >= cap {
+        if !p.info.subagents_allowed() || p.turn_count >= cap {
             fail_later(&tx, &msg.child_id, "subagent_limit", json!({ "state": "failed" }));
             return;
         }
@@ -2324,7 +2348,7 @@ mod tests {
                 tx,
                 init: test_init(),
                 route: None,
-                subagents_allowed: true,
+                subagents_allowed: true.into(),
                 web_allowed: false,
                 granted_at: Instant::now(),
                 cdn: false,

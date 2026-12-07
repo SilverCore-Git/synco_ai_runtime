@@ -229,7 +229,7 @@ pub async fn launch(rt: &Arc<Runtime>, session_id: &str) -> Result<(), &'static 
                 tx: tx.clone(),
                 init: init.clone(),
                 route: parent_route,
-                subagents_allowed: lease.features.subagents_allowed,
+                subagents_allowed: lease.features.subagents_allowed.into(),
                 web_allowed: lease.features.web_allowed,
                 granted_at,
                 cdn,
@@ -594,17 +594,32 @@ pub const CREATE_THREAD_PATH: &str = "/api/runtime/v1/e2ee/threads";
 /// Salons créés en attente de leur clé, au plus, par worker.
 const MAX_PENDING_CREATED_THREADS: usize = 64;
 
-/// Renouvellement du bail relayé pour le worker (10 §4.2, 12 §11.2) : une réponse 2xx qui ne rend pas
-/// `features.webAllowed = true` (faux, absent ou illisible) retire l'accès web, comme `feature.revoked`.
+/// Renouvellement du bail relayé pour le worker (10 §4.2, 12 §11.2) : `Some(features)` pour une réponse 2xx à
+/// `POST …/conversations/<session>/lease` (`features` absent ou corps illisible = tout refusé), `None` sinon.
 /// Le chemin est comparé comme Express le route : requête retirée, barres obliques finales ignorées,
 /// casse ignorée (`/LEASE/?x=1` atteint la même route).
-fn lease_withdraws_web(method: pipe::HttpMethod, path: &str, session: &str, status: u16, body: &[u8]) -> bool {
+fn renewed_lease(
+    method: pipe::HttpMethod,
+    path: &str,
+    session: &str,
+    status: u16,
+    body: &[u8],
+) -> Option<runtime_protocol::api::LeaseFeatures> {
     let bare = path.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/').to_ascii_lowercase();
     let expected = format!("/api/runtime/v1/conversations/{session}/lease").to_ascii_lowercase();
-    method == pipe::HttpMethod::Post
-        && (200..300).contains(&status)
-        && bare == expected
-        && !serde_json::from_slice::<runtime_protocol::api::LeaseResponse>(body).is_ok_and(|l| l.features.web_allowed)
+    (method == pipe::HttpMethod::Post && (200..300).contains(&status) && bare == expected).then(|| {
+        serde_json::from_slice::<runtime_protocol::api::LeaseResponse>(body).map(|l| l.features).unwrap_or_default()
+    })
+}
+
+/// Un renouvellement qui ne rend pas `features.webAllowed = true` retire l'accès web, comme `feature.revoked`.
+fn lease_withdraws_web(method: pipe::HttpMethod, path: &str, session: &str, status: u16, body: &[u8]) -> bool {
+    renewed_lease(method, path, session, status, body).is_some_and(|f| !f.web_allowed)
+}
+
+/// Un renouvellement qui ne rend pas `features.subagentsAllowed = true` retire les sous-agents (PC146).
+fn lease_withdraws_subagents(method: pipe::HttpMethod, path: &str, session: &str, status: u16, body: &[u8]) -> bool {
+    renewed_lease(method, path, session, status, body).is_some_and(|f| !f.subagents_allowed)
 }
 
 async fn note_created_thread(rt: &Arc<Runtime>, session: &str, epoch: u64, body: &[u8]) {
@@ -1216,6 +1231,10 @@ async fn relay(
                 if lease_withdraws_web(req.method, &req.path, &session, r.status, &r.body) {
                     rt.launcher.revoke_web(&user_id);
                 }
+                // Idem pour `subagentsAllowed` : plus aucun `child_spawn` de ce worker (PC146).
+                if lease_withdraws_subagents(req.method, &req.path, &session, r.status, &r.body) {
+                    crate::children::revoke_subagents(&rt, &session, epoch);
+                }
                 // Salon créé par CE worker (réponse 2xx de l'API, id lu dans la réponse) : seule
                 // source admise pour `created_key`. Noté AVANT que le worker voie la réponse.
                 if req.method == pipe::HttpMethod::Post
@@ -1297,6 +1316,24 @@ mod tests {
             assert!(!lease_withdraws_web(post, v, "s1", 200, on), "{v}");
         }
         assert!(!lease_withdraws_web(post, "/api/runtime/v1/conversations/s1/lease/x", "s1", 200, off));
+    }
+
+    #[test]
+    fn renouvellement_du_bail_sans_sous_agents() {
+        let p = "/api/runtime/v1/conversations/s1/lease";
+        let post = pipe::HttpMethod::Post;
+        let on = br#"{"leaseEpoch":2,"expiresAt":"x","features":{"webAllowed":false,"subagentsAllowed":true}}"#;
+        let off = br#"{"leaseEpoch":2,"expiresAt":"x","features":{"webAllowed":true,"subagentsAllowed":false}}"#;
+        let absent = br#"{"leaseEpoch":2,"expiresAt":"x","features":{"webAllowed":true}}"#;
+        assert!(!lease_withdraws_subagents(post, p, "s1", 200, on));
+        assert!(!lease_withdraws_web(post, p, "s1", 200, off));
+        for body in [&off[..], &absent[..], br#"{"leaseEpoch":2,"expiresAt":"x"}"#, b"illisible"] {
+            assert!(lease_withdraws_subagents(post, p, "s1", 200, body));
+            assert!(lease_withdraws_subagents(post, "/API/runtime/v1/conversations/s1/lease/?x=1", "s1", 200, body));
+            assert!(!lease_withdraws_subagents(post, p, "s1", 409, body));
+            assert!(!lease_withdraws_subagents(post, p, "s2", 200, body));
+            assert!(!lease_withdraws_subagents(pipe::HttpMethod::Get, p, "s1", 200, body));
+        }
     }
 
     #[test]

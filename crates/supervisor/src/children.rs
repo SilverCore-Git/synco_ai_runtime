@@ -835,19 +835,32 @@ pub async fn parent_gone(rt: &Arc<Runtime>, session: &str, epoch: u64) {
     dispatch(rt).await;
 }
 
-/// Statut du parent : un tour terminé (statut autre que `running`, aucun enfant actif) remet à zéro le compte des
+/// Le tour du parent est-il **réellement** fini (15 §2.5) ? Seulement `idle` (fin normale), `failed` ou `cancelled`.
+/// Une attente en cours de tour (`awaiting_user` d'`ask_question` ou de `request_model_access`,
+/// `awaiting_confirmation`, `awaiting_key`…) ou tout autre statut ne l'est pas : le compte des 8 enfants continue.
+#[must_use]
+pub fn turn_ended(status: &str) -> bool {
+    matches!(status, "idle" | "failed" | "cancelled")
+}
+
+impl Registry {
+    fn on_status(&mut self, session: &str, status: &str) {
+        let queued = self.queue.iter().any(|q| q.key.session == session);
+        if let Some(p) = self.parents.get_mut(session)
+            && turn_ended(status)
+            && p.running.is_empty()
+            && p.preparing.is_empty()
+            && !queued
+        {
+            p.turn_count = 0;
+        }
+    }
+}
+
+/// Statut du parent : seule la fin réelle du tour ([`turn_ended`], aucun enfant actif) remet à zéro le compte des
 /// enfants du tour.
 pub fn on_parent_status(rt: &Runtime, session: &str, status: &str) {
-    let mut reg = lock(rt);
-    let queued = reg.queue.iter().any(|q| q.key.session == session);
-    if let Some(p) = reg.parents.get_mut(session)
-        && status != "running"
-        && p.running.is_empty()
-        && p.preparing.is_empty()
-        && !queued
-    {
-        p.turn_count = 0;
-    }
+    lock(rt).on_status(session, status);
 }
 
 fn event(child_id: &str, kind: &str, fields: Value) -> ToWorker {
@@ -2273,6 +2286,31 @@ mod tests {
         reg.queue.push(queued("c", 2));
         assert!(reg.take_next(0, 1).is_none());
         assert_eq!(reg.queued_total(), 1);
+    }
+
+    /// 15 §2.5 : 8 enfants **par tour** ; une attente en cours de tour ne remet pas le compte à zéro.
+    #[test]
+    fn compte_du_tour_remis_a_zero_a_la_fin_reelle_seulement() {
+        let mut reg = Registry::default();
+        reg.parents.insert(S.into(), parent_entry(1));
+        let count = |r: &Registry| r.parents[S].turn_count;
+        reg.parents.get_mut(S).unwrap().turn_count = 8;
+        for mid_turn in ["running", "awaiting_user", "awaiting_confirmation", "awaiting_key", "inconnu"] {
+            reg.on_status(S, mid_turn);
+            assert_eq!(count(&reg), 8, "{mid_turn} : le tour continue");
+        }
+        reg.on_status(S, "idle");
+        assert_eq!(count(&reg), 0, "fin du tour");
+        for end in ["failed", "cancelled"] {
+            reg.parents.get_mut(S).unwrap().turn_count = 3;
+            reg.on_status(S, end);
+            assert_eq!(count(&reg), 0, "{end}");
+        }
+        // Enfant encore en préparation : pas de remise à zéro.
+        reg.parents.get_mut(S).unwrap().turn_count = 2;
+        reg.parents.get_mut(S).unwrap().preparing.insert("c".into(), false);
+        reg.on_status(S, "idle");
+        assert_eq!(count(&reg), 2);
     }
 
     #[test]

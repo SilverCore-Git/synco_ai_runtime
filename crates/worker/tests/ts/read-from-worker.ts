@@ -44,8 +44,21 @@ function extract(source: string, name: string): string {
     throw new Error(`fin de ${name} introuvable`);
 }
 
+// Constante fléchée sur une instruction (fin au premier `;` de fin de ligne).
+function extractConst(source: string, name: string): string {
+    const start = source.search(new RegExp(`const ${name}\\b`));
+    if (start < 0) throw new Error(`constante ${name} introuvable dans AIService.ts`);
+    const end = source.indexOf(';\n', start);
+    if (end < 0) throw new Error(`fin de ${name} introuvable`);
+    return source.slice(start, end + 1);
+}
+
 const aiService = readFileSync(join(app, 'src/services/AIService.ts'), 'utf8');
-const ts = [extract(aiService, 'decryptGatewaySessionMessages'), extract(aiService, 'convertStoredMessagesToChatMessages')].join('\n\n');
+const ts = [
+    extractConst(aiService, 'isCompactionStored'),
+    extract(aiService, 'decryptGatewaySessionMessages'),
+    extract(aiService, 'convertStoredMessagesToChatMessages'),
+].join('\n\n');
 const js = new Bun.Transpiler({ loader: 'ts' }).transformSync(ts);
 const factory = new Function('decryptAiField', `${js}\nreturn { decryptGatewaySessionMessages, convertStoredMessagesToChatMessages };`);
 const { decryptGatewaySessionMessages, convertStoredMessagesToChatMessages } = factory(crypto_.decryptAiField);

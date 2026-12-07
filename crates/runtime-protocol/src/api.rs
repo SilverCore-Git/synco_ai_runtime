@@ -309,6 +309,12 @@ pub struct ModelGrant {
     pub model_id: String,
     /// `once`, `conversation`, `always`.
     pub scope: String,
+    /// Conversation de l'accord (`null` pour `always`). Recomparé par le superviseur (portée, PC140).
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Propriétaire de l'accord. Absent (API ancienne) : l'accord n'est pas utilisable (échec fermé).
+    #[serde(default)]
+    pub user_id: Option<String>,
 }
 
 /// Plafonds de l'org (abaissables seulement, D6).

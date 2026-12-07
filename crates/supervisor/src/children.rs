@@ -552,13 +552,26 @@ pub fn pick_next(queue: &[QueueKey], running_of: &dyn Fn(&str) -> usize, last_us
 // ---------------------------------------------------------------------------
 
 /// Accords utilisables pour exactement `(provider, model)`, ceux qui ne se consomment pas d'abord. Le filtre de l'API
-/// n'est jamais cru : fournisseur et modèle sont recomparés ici.
+/// n'est jamais cru : fournisseur, modèle **et portée** sont recomparés ici (échec fermé) : propriétaire égal à
+/// `user` (absent = refusé), conversation égale à `session` pour `once` et `conversation`, aucune conversation pour
+/// `always` (accord de l'utilisateur dans l'org, PC151).
 #[must_use]
-pub fn usable_grants(resp: &ModelGrantsResponse, provider: &str, model: &str) -> Vec<(String, bool)> {
+pub fn usable_grants(
+    resp: &ModelGrantsResponse,
+    session: &str,
+    user: &str,
+    provider: &str,
+    model: &str,
+) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = resp
         .grants
         .iter()
         .filter(|g| g.provider == provider && g.model_id == model)
+        .filter(|g| g.user_id.as_deref() == Some(user))
+        .filter(|g| match g.scope.as_str() {
+            "always" => g.session_id.is_none(),
+            _ => g.session_id.as_deref() == Some(session),
+        })
         .filter(|g| matches!(g.scope.as_str(), "once" | "conversation" | "always"))
         .filter(|g| runtime_protocol::ids::is_identifier(&g.id))
         .map(|g| (g.id.clone(), g.scope == "once"))
@@ -632,11 +645,12 @@ impl ChildModels {
 
 /// L'accord réutilisable d'un enfant est-il encore servi par l'API (révocation par l'utilisateur, effacement par
 /// l'admin, PC151) ? Lecture stricte : une réponse illisible ou une erreur valent refus.
-async fn grant_served(rt: &Runtime, session: &str, auth_id: &str, m: &ChildModels) -> bool {
+async fn grant_served(rt: &Runtime, session: &str, info: (&str, &str), m: &ChildModels) -> bool {
+    let (user, auth_id) = info;
     let Some(model) = m.wanted.first() else { return false };
     match rt.api.signed(Method::Get, &conv_path(session, "/model-grants"), None, Some(auth_id)).await {
         Ok(r) if (200..300).contains(&r.status) => serde_json::from_slice::<ModelGrantsResponse>(&r.body)
-            .is_ok_and(|g| usable_grants(&g, &m.provider, model).iter().any(|(_, once)| !once)),
+            .is_ok_and(|g| usable_grants(&g, session, user, &m.provider, model).iter().any(|(_, once)| !once)),
         _ => false,
     }
 }
@@ -644,7 +658,7 @@ async fn grant_served(rt: &Runtime, session: &str, auth_id: &str, m: &ChildModel
 /// Aligne les modèles des enfants lancés ou en file sur la politique courante (`llm-policy`) et relit dans l'API
 /// leurs accords réutilisables (15 §6.6, §6.7, PC151). Appelé à chaque relecture de la politique.
 pub async fn sync_models(rt: &Arc<Runtime>) {
-    let mut recheck: Vec<(String, String, ChildModels)> = Vec::new();
+    let mut recheck: Vec<(String, String, String, ChildModels)> = Vec::new();
     {
         let st = rt.state.lock().await;
         let Some(policy) = st.policy.as_ref() else { return };
@@ -657,12 +671,12 @@ pub async fn sync_models(rt: &Arc<Runtime>) {
         for (session, info, m) in running.chain(queued) {
             m.sync(policy, rt.config.llm.providers.contains_key(&m.provider));
             if m.grant == Some(true) && !m.revoked() {
-                recheck.push((session.clone(), info.auth_id.clone(), m.clone()));
+                recheck.push((session.clone(), info.user_id.clone(), info.auth_id.clone(), m.clone()));
             }
         }
     }
-    for (session, auth_id, m) in recheck {
-        if !grant_served(rt, &session, &auth_id, &m).await {
+    for (session, user, auth_id, m) in recheck {
+        if !grant_served(rt, &session, (&user, &auth_id), &m).await {
             tracing::info!(code = "child_grant_revoked", "accord de modèle d'un enfant retiré");
             m.revoke();
         }
@@ -1109,7 +1123,7 @@ async fn resolve_model(
         }
         _ => return Err("model_grant_required"),
     };
-    let usable = usable_grants(&grants, &wanted.provider, &wanted.model_id);
+    let usable = usable_grants(&grants, session, &info.user_id, &wanted.provider, &wanted.model_id);
     if usable.is_empty() {
         return Err("model_grant_required");
     }
@@ -1470,10 +1484,15 @@ async fn run_child(
                 () = sleep_until_opt(deadline) => break End::Timeout,
                 () = wait_final => break End::Done,
                 _ = grant_tick.tick(), if regrant && !models.revoked() => {
-                    let (rt, session, auth_id, models) =
-                        (Arc::clone(&rt), session.clone(), info.auth_id.clone(), models.clone());
+                    let (rt, session, user, auth_id, models) = (
+                        Arc::clone(&rt),
+                        session.clone(),
+                        info.user_id.clone(),
+                        info.auth_id.clone(),
+                        models.clone(),
+                    );
                     tokio::spawn(async move {
-                        if !grant_served(&rt, &session, &auth_id, &models).await {
+                        if !grant_served(&rt, &session, (&user, &auth_id), &models).await {
                             tracing::info!(code = "child_grant_revoked", "accord de modèle d'un enfant retiré");
                             models.revoke();
                         }
@@ -2059,18 +2078,33 @@ mod tests {
 
     #[test]
     fn accords_de_modele() {
+        let (u, s) = ("user1", S);
         let resp: ModelGrantsResponse = serde_json::from_value(json!({ "grants": [
-            { "id": "g1", "provider": "mistral", "modelId": "large", "scope": "once" },
-            { "id": "g2", "provider": "mistral", "modelId": "small", "scope": "always" },
-            { "id": "g3", "provider": "openai", "modelId": "large", "scope": "conversation" },
-            { "id": "g4", "provider": "mistral", "modelId": "large", "scope": "conversation" },
-            { "id": "g5", "provider": "mistral", "modelId": "large", "scope": "forever" },
-            { "id": "a|b", "provider": "mistral", "modelId": "large", "scope": "always" },
+            { "id": "g1", "provider": "mistral", "modelId": "large", "scope": "once", "sessionId": s, "userId": u },
+            { "id": "g2", "provider": "mistral", "modelId": "small", "scope": "always", "sessionId": null, "userId": u },
+            { "id": "g3", "provider": "openai", "modelId": "large", "scope": "conversation", "sessionId": s, "userId": u },
+            { "id": "g4", "provider": "mistral", "modelId": "large", "scope": "conversation", "sessionId": s, "userId": u },
+            { "id": "g5", "provider": "mistral", "modelId": "large", "scope": "forever", "sessionId": s, "userId": u },
+            { "id": "a|b", "provider": "mistral", "modelId": "large", "scope": "always", "userId": u },
         ] }))
         .unwrap();
         // Fournisseur ET modèle exacts ; accords réutilisables avant `once` ; portée inconnue ignorée.
-        assert_eq!(usable_grants(&resp, "mistral", "large"), vec![("g4".into(), false), ("g1".into(), true)]);
-        assert!(usable_grants(&resp, "mistral", "medium").is_empty());
+        assert_eq!(usable_grants(&resp, s, u, "mistral", "large"), vec![("g4".into(), false), ("g1".into(), true)]);
+        assert!(usable_grants(&resp, s, u, "mistral", "medium").is_empty());
+        // Portée recomparée, échec fermé (relecture L17-sub-rt-1) : jamais l'accord d'une autre conversation ou d'un
+        // autre utilisateur, ni un `always` lié à une conversation, ni un accord sans propriétaire (API ancienne).
+        let scoped: ModelGrantsResponse = serde_json::from_value(json!({ "grants": [
+            { "id": "o1", "provider": "mistral", "modelId": "large", "scope": "once", "sessionId": "autre", "userId": u },
+            { "id": "o2", "provider": "mistral", "modelId": "large", "scope": "conversation", "sessionId": s, "userId": "autre" },
+            { "id": "o3", "provider": "mistral", "modelId": "large", "scope": "always", "sessionId": s, "userId": u },
+            { "id": "o4", "provider": "mistral", "modelId": "large", "scope": "always", "sessionId": null },
+            { "id": "o5", "provider": "mistral", "modelId": "large", "scope": "conversation" },
+            { "id": "o6", "provider": "mistral", "modelId": "large", "scope": "once", "userId": u },
+            { "id": "ok", "provider": "mistral", "modelId": "large", "scope": "always", "userId": u },
+        ] }))
+        .unwrap();
+        assert_eq!(usable_grants(&scoped, s, u, "mistral", "large"), vec![("ok".into(), false)]);
+        assert_eq!(usable_grants(&scoped, s, "autre", "mistral", "large"), vec![("o2".into(), false)]);
         let policy: LlmPolicy = serde_json::from_value(json!({
             "orgId": "o", "defaultProvider": "openai", "reasoningEffort": "medium",
             "providers": [{ "id": "openai", "modelId": "m" }, { "id": "mistral", "modelId": "large", "lightModelId": "small" }],

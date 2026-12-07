@@ -464,10 +464,20 @@ async fn channel(
                     axum::Json(json!({ "ok": true, "data": { "done": name } })).into_response()
                 }
                 ("GET", ["model-grants"]) => {
+                    // Comme l'API : chaque accord porte sa portée (`userId`, `sessionId` nul pour `always`), que le
+                    // superviseur recompare ; un accord qui la donne déjà est servi tel quel.
                     let grants: Vec<Value> = st_grants
                         .iter()
                         .filter(|g| !st_consumed.iter().any(|c| Some(c.as_str()) == g["id"].as_str()))
-                        .cloned()
+                        .map(|g| {
+                            let mut g = g.clone();
+                            if g.get("userId").is_none() {
+                                let session = if g["scope"] == "always" { Value::Null } else { json!(sid) };
+                                g["userId"] = json!("66666666-7777-4888-9999-aaaaaaaaaaaa");
+                                g["sessionId"] = session;
+                            }
+                            g
+                        })
                         .collect();
                     axum::Json(json!({ "grants": grants })).into_response()
                 }

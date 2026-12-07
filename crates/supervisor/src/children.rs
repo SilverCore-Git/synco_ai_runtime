@@ -767,6 +767,8 @@ struct Prepared {
     meters: Vec<TokenMeter>,
     model: String,
     tier: Option<Tier>,
+    /// Accords `once` à consommer juste avant la mise en file ([`consume_grant`]).
+    consume: Vec<String>,
 }
 
 /// `child_spawn` d'un parent (06 §4, 15 §2.2). Les refus de forme et de plafond sont immédiats ; la préparation
@@ -802,7 +804,18 @@ pub fn on_spawn(rt: &Arc<Runtime>, session: &str, epoch: u64, msg: ChildSpawnMsg
     let session = session.to_owned();
     tokio::spawn(async move {
         let child_id = msg.child_id.clone();
-        let prepared = prepare(&rt, &session, &info, &msg, refs).await;
+        let mut prepared = prepare(&rt, &session, &info, &msg, refs).await;
+        // L'accord `once` n'est consommé qu'ici, une fois tous les contrôles passés, juste avant la mise en file.
+        if let Ok(p) = &prepared
+            && !p.consume.is_empty()
+        {
+            if lock(&rt).live(&session, epoch).is_none() {
+                return;
+            }
+            if let Err(code) = consume_grant(&rt, &session, &info.auth_id, &p.consume).await {
+                prepared = Err(code);
+            }
+        }
         let refused = {
             let mut reg = lock(&rt);
             let Some(p) = reg.live_mut(&session, epoch) else { return };
@@ -877,15 +890,26 @@ fn conv_path(session: &str, rest: &str) -> String {
     format!("{}/conversations/{session}{rest}", runtime_protocol::api::CHANNEL_PREFIX)
 }
 
+/// Autorisation d'un autre fournisseur ou modèle, lue dans l'API (15 §6.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Grant {
+    provider: String,
+    model: String,
+    /// Accords `once` candidats, à consommer **en dernier**, juste avant la mise en file ; vide si un accord
+    /// réutilisable (`conversation`, `always`) couvre l'enfant.
+    once: Vec<String>,
+}
+
 /// Résout l'autre fournisseur ou modèle demandé (15 §6.6) : `Ok(None)` = rien à autoriser (choix du routeur),
-/// `Ok(Some(..))` = autorisation lue (et consommée si `once`), `Err(code)` sinon.
+/// `Ok(Some(..))` = autorisation lue (un `once` n'est **pas** encore consommé : [`consume_grant`]), `Err(code)`
+/// sinon.
 async fn resolve_model(
     rt: &Arc<Runtime>,
     session: &str,
     info: &ParentInfo,
     wanted: &pipe::ChildModel,
     router_choice: Option<(&str, &str)>,
-) -> Result<Option<(String, String)>, &'static str> {
+) -> Result<Option<Grant>, &'static str> {
     let listed = {
         let st = rt.state.lock().await;
         let configured = rt.config.llm.providers.contains_key(&wanted.provider);
@@ -906,16 +930,29 @@ async fn resolve_model(
         }
         _ => return Err("model_grant_required"),
     };
-    for (id, once) in usable_grants(&grants, &wanted.provider, &wanted.model_id) {
-        if !once {
-            return Ok(Some((wanted.provider.clone(), wanted.model_id.clone())));
-        }
-        // `once` : consommée par l'API dans un `updateMany` conditionné ; 409 = déjà servie ailleurs.
+    let usable = usable_grants(&grants, &wanted.provider, &wanted.model_id);
+    if usable.is_empty() {
+        return Err("model_grant_required");
+    }
+    // Un accord réutilisable passe avant tout `once` (tri de `usable_grants`) : rien à consommer.
+    let once =
+        if usable.iter().any(|(_, once)| !once) { Vec::new() } else { usable.into_iter().map(|(id, _)| id).collect() };
+    Ok(Some(Grant { provider: wanted.provider.clone(), model: wanted.model_id.clone(), once }))
+}
+
+/// Consomme un accord `once` (15 §6.6) : appelé **en dernier**, quand tous les contrôles qui peuvent échouer
+/// (manifeste, règle des deux, URL du fournisseur, annulation) sont passés, juste avant la mise en file. Consommé
+/// par l'API dans un `updateMany` conditionné ; 409 = déjà servi ailleurs, on essaie le suivant.
+async fn consume_grant(rt: &Arc<Runtime>, session: &str, auth_id: &str, once: &[String]) -> Result<(), &'static str> {
+    if once.is_empty() {
+        return Ok(());
+    }
+    for id in once {
         let path = conv_path(session, &format!("/model-grants/{id}/consume"));
-        if let Ok(r) = rt.api.signed(Method::Post, &path, None, auth).await
+        if let Ok(r) = rt.api.signed(Method::Post, &path, None, Some(auth_id)).await
             && (200..300).contains(&r.status)
         {
-            return Ok(Some((wanted.provider.clone(), wanted.model_id.clone())));
+            return Ok(());
         }
     }
     Err("model_grant_required")
@@ -971,9 +1008,10 @@ async fn prepare(
         }
         None => None,
     };
+    let consume = grant.as_ref().map(|g| g.once.clone()).unwrap_or_default();
     let (provider, base_url, model, tier, effort, allowed): (String, String, String, Option<Tier>, _, Vec<String>) =
         match grant {
-            Some((provider, model)) => {
+            Some(Grant { provider, model, .. }) => {
                 let base = {
                     let st = rt.state.lock().await;
                     rt.provider_base_url(st.policy.as_ref(), &provider)?
@@ -1094,7 +1132,7 @@ async fn prepare(
         child: true,
     };
     let ctx = RouteCtx { session_id: session.to_owned(), profile, refs, tools, cdn, provider };
-    Ok(Prepared { init, keys, spec, ctx, meters, model, tier })
+    Ok(Prepared { init, keys, spec, ctx, meters, model, tier, consume })
 }
 
 // ---------------------------------------------------------------------------
@@ -1144,7 +1182,7 @@ async fn run_child(
     prepared: Prepared,
     mut kill_rx: watch::Receiver<Option<&'static str>>,
 ) {
-    let Prepared { init, keys, spec, ctx, meters, model, tier } = prepared;
+    let Prepared { init, keys, spec, ctx, meters, model, tier, .. } = prepared;
     let tier_name = tier.map_or("granted", Tier::as_str);
     let header_base =
         json!({ "profile": ctx.profile.as_str(), "provider": ctx.provider, "model": model, "tier": tier_name });

@@ -3683,3 +3683,25 @@ async fn sous_agents_fermes_sans_politique() {
     assert_eq!(lab.lock().unwrap().specs.len(), 1);
     synco_ai_runtime::app::shutdown(&env.running.runtime).await;
 }
+
+/// 15 §6.6 : un accord `once` n'est consommé qu'en dernier, juste avant la mise en file. Un contrôle qui échoue
+/// après la lecture de l'accord (ici le manifeste, absent) ne le consomme pas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accord_once_consomme_en_dernier() {
+    let providers = json!([{ "id": "openai", "modelId": "gpt-test" }, { "id": "mistral", "modelId": "mistral-large" }]);
+    let extra = "[llm.providers.mistral]\nbase_url = \"https://api.mistral.ai/v1\"\n";
+    let (env, lab, cmds) = lab_env(lab_policy(json!({}), providers), extra, |st| {
+        st.model_grants =
+            vec![json!({ "id": "g1", "provider": "mistral", "modelId": "mistral-large", "scope": "once" })];
+        st.tools = None;
+    })
+    .await;
+    let WorkerMsg::ChildSpawn(mut m) = spawn_msg("o1", ChildProfile::Synco, "final", &[]) else { panic!() };
+    m.model = Some(wire::ChildModel { provider: "mistral".into(), model_id: "mistral-large".into() });
+    cmds.send(WorkerMsg::ChildSpawn(m)).unwrap();
+    wait_ended(&lab, &["o1"]).await;
+    assert_eq!(ended(&lab, "o1").unwrap().kind, "failed");
+    assert!(!lab.lock().unwrap().children.contains_key("o1"), "jamais lancé");
+    env.api.with(|st| assert!(st.consumed_grants.is_empty(), "accord once intact : {:?}", st.consumed_grants));
+    synco_ai_runtime::app::shutdown(&env.running.runtime).await;
+}

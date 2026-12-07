@@ -430,6 +430,45 @@ pub fn bound_proposals(p: &Value) -> Option<Value> {
     (actions.len() <= MAX_PROPOSALS && p.to_string().len() <= MAX_PROPOSALS_BYTES).then(|| p.clone())
 }
 
+/// Répartit `metered` tokens (nouveaux tokens facturés par le **mandataire** depuis le dernier `usage`) entre entrée
+/// et sortie, au prorata de ce que l'enfant déclare dans ses `metrics`. La déclaration ne fixe que la répartition,
+/// jamais la somme : `prompt + completion == metered`, même si l'enfant ment (06 §3.4, 15 §6.8).
+#[must_use]
+pub fn split_usage(metered: u64, declared_prompt: u64, declared_completion: u64) -> (u64, u64) {
+    let declared = u128::from(declared_prompt).saturating_add(u128::from(declared_completion));
+    let completion = u128::from(metered)
+        .saturating_mul(u128::from(declared_completion))
+        .checked_div(declared)
+        .and_then(|c| u64::try_from(c).ok())
+        .unwrap_or(0)
+        .min(metered);
+    (metered.saturating_sub(completion), completion)
+}
+
+/// Suivi du `usage` d'un enfant : le compteur du mandataire fait foi.
+#[derive(Debug, Default)]
+struct UsageTrack {
+    /// Tokens du compteur déjà signalés.
+    reported: u64,
+    /// Cumul déclaré par l'enfant (entrée, sortie) : répartition seulement.
+    declared: (u64, u64),
+    /// Cumul déclaré au dernier envoi.
+    declared_reported: (u64, u64),
+}
+
+impl UsageTrack {
+    /// `(entrée, sortie)` à signaler si le compteur a avancé.
+    fn next(&mut self, meter: &TokenMeter) -> Option<(u64, u64)> {
+        let total = meter.total();
+        let metered = total.checked_sub(self.reported).filter(|d| *d > 0)?;
+        let dp = self.declared.0.saturating_sub(self.declared_reported.0);
+        let dc = self.declared.1.saturating_sub(self.declared_reported.1);
+        self.reported = total;
+        self.declared_reported = self.declared;
+        Some(split_usage(metered, dp, dc))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // File et places (15 §2.5)
 // ---------------------------------------------------------------------------
@@ -1141,8 +1180,11 @@ async fn run_child(
         let deadline = tokio::time::Instant::now().checked_add(Duration::from_secs(CHILD_MAX_SECS));
         let mut final_deadline: Option<tokio::time::Instant> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(250));
-        let mut last_usage = (0u64, 0u64);
+        let mut usage = UsageTrack::default();
+        let usage_event =
+            |p: u64, c: u64| json!({ "promptTokens": p, "completionTokens": c, "model": model, "tier": tier_name });
         end = loop {
+            let child_meter = meters.last();
             let wait_final = sleep_until_opt(final_deadline);
             tokio::select! {
                 msg = pipe::read_frame(&mut rd) => match msg {
@@ -1172,13 +1214,10 @@ async fn run_child(
                                 tracing::debug!(code = %l.code, "worker enfant");
                             }
                         }
+                        // Déclaration de l'enfant : sert seulement à répartir entrée et sortie ; les tokens signalés sont
+                        // ceux du compteur du mandataire (comme `header.tokens`).
                         Ok(WorkerMsg::Metrics(m)) => {
-                            let (p, c) = (m.prompt_tokens, m.completion_tokens);
-                            let (dp, dc) = (p.saturating_sub(last_usage.0), c.saturating_sub(last_usage.1));
-                            last_usage = (last_usage.0.max(p), last_usage.1.max(c));
-                            if dp > 0 || dc > 0 {
-                                send_event(&info.tx, &child_id, "usage", json!({ "promptTokens": dp, "completionTokens": dc, "model": model, "tier": tier_name }));
-                            }
+                            usage.declared = (usage.declared.0.max(m.prompt_tokens), usage.declared.1.max(m.completion_tokens));
                         }
                         Ok(WorkerMsg::Done(_)) => {
                             if result.is_some() { break End::Done } else { break End::Failed }
@@ -1202,9 +1241,16 @@ async fn run_child(
                     if meters.iter().any(TokenMeter::exhausted) {
                         break End::Budget;
                     }
+                    if let Some((p, c)) = child_meter.and_then(|m| usage.next(m)) {
+                        send_event(&info.tx, &child_id, "usage", usage_event(p, c));
+                    }
                 }
             }
         };
+        // Derniers tokens facturés, signalés avant l'évènement terminal.
+        if let Some((p, c)) = meters.last().and_then(|m| usage.next(m)) {
+            send_event(&info.tx, &child_id, "usage", usage_event(p, c));
+        }
     } else {
         tracing::warn!(code = "child_handshake_failed", "le worker enfant n'a pas démarré");
     }
@@ -1804,6 +1850,24 @@ mod tests {
         fail(&tx, "c1", "failed", json!({})).await;
         let kinds = reader.await.unwrap();
         assert_eq!(kinds, ["delta", "delta", "delta", "delta", "done", "failed"]);
+    }
+
+    /// `usage` d'un enfant : somme = tokens du compteur du mandataire, quelle que soit la déclaration de l'enfant.
+    #[test]
+    fn usage_d_apres_le_compteur() {
+        assert_eq!(split_usage(300, 0, 0), (300, 0), "rien de déclaré : tout en entrée");
+        assert_eq!(split_usage(300, 200, 100), (200, 100));
+        let (p, c) = split_usage(300, 1, u64::MAX);
+        assert_eq!(p.saturating_add(c), 300, "déclaration énorme : somme bornée au compteur");
+        assert_eq!(split_usage(0, 1_000_000, 1_000_000), (0, 0), "rien facturé : rien signalé");
+        let meter = TokenMeter::new("t", 1_000, 1_000, 60);
+        let mut u = UsageTrack { declared: (9_999_999, 9_999_999), ..UsageTrack::default() };
+        assert_eq!(u.next(&meter), None, "l'enfant déclare, le mandataire n'a rien facturé");
+        meter.charge(120);
+        u.declared = (10_000_000, 10_000_010);
+        let (p, c) = u.next(&meter).unwrap();
+        assert_eq!(p.saturating_add(c), 120);
+        assert_eq!(u.next(&meter), None);
     }
 
     #[test]

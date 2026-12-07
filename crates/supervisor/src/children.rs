@@ -699,6 +699,8 @@ struct ParentEntry {
 struct Queued {
     key: QueueKey,
     child_id: String,
+    /// Époque du bail du parent qui a demandé l'enfant (recomparée au lancement).
+    epoch: u64,
     prepared: Box<Prepared>,
 }
 
@@ -746,6 +748,35 @@ impl Registry {
 
     fn live_mut(&mut self, session: &str, epoch: u64) -> Option<&mut ParentEntry> {
         self.parents.get_mut(session).filter(|p| p.info.epoch == epoch)
+    }
+
+    /// Prochain enfant de la file à lancer (tourniquet, places libres), inscrit parmi les enfants lancés de son
+    /// parent. Une entrée d'une **autre époque** du parent (bail perdu puis repris) est jetée, jamais lancée sous le
+    /// nouveau parent. `None` : rien à lancer.
+    #[allow(clippy::type_complexity)]
+    fn take_next(
+        &mut self,
+        parents_active: usize,
+        max_workers: usize,
+    ) -> Option<(Queued, Arc<ParentInfo>, watch::Receiver<Option<&'static str>>)> {
+        loop {
+            let keys: Vec<QueueKey> = self.queue.iter().map(|q| q.key.clone()).collect();
+            let i = pick_next(&keys, &|s| self.running_of(s), self.last_user.as_deref())?;
+            let parent_running = keys.get(i).map_or(usize::MAX, |k| self.running_of(&k.session));
+            if !can_start(parent_running, self.running_total(), parents_active, max_workers) {
+                return None;
+            }
+            let q = self.queue.remove(i);
+            self.last_user = Some(q.key.user.clone());
+            let Some(p) = self.live_mut(&q.key.session, q.epoch) else {
+                tracing::warn!(code = "child_stale_epoch", "enfant en file d'une autre époque du parent : jeté");
+                continue;
+            };
+            let (kill_tx, kill_rx) = watch::channel(None);
+            p.running.insert(q.child_id.clone(), RunningChild { kill: kill_tx, models: q.prepared.models.clone() });
+            let info = Arc::clone(&p.info);
+            return Some((q, info, kill_rx));
+        }
     }
 }
 
@@ -934,6 +965,7 @@ pub fn on_spawn(rt: &Arc<Runtime>, session: &str, epoch: u64, msg: ChildSpawnMsg
                     reg.queue.push(Queued {
                         key: QueueKey { user: info.user_id.clone(), session: session.clone() },
                         child_id: child_id.clone(),
+                        epoch,
                         prepared: Box::new(prepared),
                     });
                     None
@@ -947,12 +979,33 @@ pub fn on_spawn(rt: &Arc<Runtime>, session: &str, epoch: u64, msg: ChildSpawnMsg
             return;
         }
         dispatch(&rt).await;
+        let mine = |q: &Queued| q.key.session == session && q.child_id == child_id && q.epoch == epoch;
         // Encore en file (vérifié sous le verrou, avant qu'un `dispatch` ne l'en retire) : `queued` précède `started`.
-        let reg = lock(&rt);
-        if reg.queue.iter().any(|q| q.key.session == session && q.child_id == child_id) {
+        {
+            let reg = lock(&rt);
+            if !reg.queue.iter().any(mine) {
+                return;
+            }
             send_event(&info.tx, &child_id, "queued", json!({}));
         }
+        // Attente en file bornée (durée d'un tour du parent, au plus 600 s) : sans place (runtime plein, ou
+        // `max_workers` = 1 et aucune place d'enfant), l'enfant échoue proprement au lieu d'attendre sans fin.
+        tokio::time::sleep(queue_wait(&info)).await;
+        let expired = {
+            let mut reg = lock(&rt);
+            let before = reg.queue.len();
+            reg.queue.retain(|q| !mine(q));
+            reg.queue.len() != before
+        };
+        if expired {
+            fail(&info.tx, &child_id, "failed", json!({ "state": "failed", "error": "child_queue_timeout" })).await;
+        }
     });
+}
+
+/// Attente au plus d'un enfant en file : la durée d'un tour du parent, bornée à [1 s, 600 s].
+fn queue_wait(info: &ParentInfo) -> Duration {
+    Duration::from_secs(info.init.limits.max_turn_duration_secs.clamp(1, CHILD_MAX_SECS))
 }
 
 /// Lance les enfants en file tant que des places sont libres (tourniquet par utilisateur).
@@ -966,27 +1019,9 @@ pub fn dispatch(rt: &Arc<Runtime>) -> crate::launcher::BoxFuture<'static, ()> {
             // le même ordre, aucune place n'est donnée deux fois).
             let st = rt.state.lock().await;
             let parents_active = st.active_workers();
-            let mut reg = lock(rt);
-            let max = rt.config.limits.max_workers;
-            let keys: Vec<QueueKey> = reg.queue.iter().map(|q| q.key.clone()).collect();
-            let pick = {
-                let r = &*reg;
-                pick_next(&keys, &|s| r.running_of(s), r.last_user.as_deref())
-            };
-            let Some(i) = pick else { return };
-            let running_total = reg.running_total();
-            let parent_running = keys.get(i).map_or(usize::MAX, |k| reg.running_of(&k.session));
-            if !can_start(parent_running, running_total, parents_active, max) {
-                return;
-            }
-            let q = reg.queue.remove(i);
-            reg.last_user = Some(q.key.user.clone());
-            let (kill_tx, kill_rx) = watch::channel(None);
-            let Some(p) = reg.parents.get_mut(&q.key.session) else { continue };
-            p.running.insert(q.child_id.clone(), RunningChild { kill: kill_tx, models: q.prepared.models.clone() });
-            let info = Arc::clone(&p.info);
-            drop(reg);
+            let next = lock(rt).take_next(parents_active, rt.config.limits.max_workers);
             drop(st);
+            let Some((q, info, kill_rx)) = next else { return };
             let rt2 = Arc::clone(rt);
             tokio::spawn(async move {
                 run_child(rt2, q.key.session, info, q.child_id, *q.prepared, kill_rx).await;
@@ -2086,6 +2121,120 @@ mod tests {
         m.revoke();
         m.sync(&full, true);
         assert!(m.set.snapshot().is_empty(), "accord retiré : jamais rétabli par la politique");
+    }
+
+    fn test_init() -> Init {
+        Init {
+            session_id: S.into(),
+            user_id: "u1".into(),
+            org_id: "o1".into(),
+            runtime_id: "rt1".into(),
+            auth_id: "a1".into(),
+            lease_epoch: 1,
+            api_base_url: "https://api.example.com".into(),
+            llm: LlmConfig {
+                provider: pipe::LlmProvider::Custom,
+                model: "m".into(),
+                base_url: String::new(),
+                reasoning_effort: pipe::ReasoningEffort::Medium,
+                pricing: None,
+                context_tokens: None,
+            },
+            limits: pipe::WorkerLimits {
+                max_steps_per_turn: 25,
+                max_tokens_per_conversation: 2_000_000,
+                max_tokens_per_turn: 300_000,
+                max_turn_duration_secs: 1_800,
+                max_output_tokens_per_call: 4_096,
+                max_tool_result_bytes: 262_144,
+                idle_shutdown_secs: 60,
+            },
+            tool_policy: BTreeMap::new(),
+            log_level: "info".into(),
+            plan: None,
+            web: None,
+            cdn_relay: false,
+            delegation_id: None,
+            role: None,
+            child: None,
+        }
+    }
+
+    fn parent_entry(epoch: u64) -> ParentEntry {
+        let (tx, _rx) = mpsc::channel(4);
+        ParentEntry {
+            info: Arc::new(ParentInfo {
+                epoch,
+                user_id: "u1".into(),
+                auth_id: "a1".into(),
+                tx,
+                init: test_init(),
+                route: None,
+                subagents_allowed: true,
+                web_allowed: false,
+                granted_at: Instant::now(),
+                cdn: false,
+                max_per_turn: MAX_PER_TURN,
+            }),
+            turn_count: 0,
+            used: HashSet::new(),
+            running: HashMap::new(),
+            preparing: HashMap::new(),
+        }
+    }
+
+    fn queued(child_id: &str, epoch: u64) -> Queued {
+        let models = ChildModels {
+            set: ModelSet::default(),
+            provider: "openai".into(),
+            wanted: Vec::new(),
+            grant: None,
+            revoked: Arc::default(),
+        };
+        Queued {
+            key: QueueKey { user: "u1".into(), session: S.into() },
+            child_id: child_id.into(),
+            epoch,
+            prepared: Box::new(Prepared {
+                init: test_init(),
+                keys: Vec::new(),
+                spec: WorkerSpec {
+                    session_id: S.into(),
+                    user_id: "u1".into(),
+                    resources: ResourceLimits { memory_max_bytes: 1, cpu_max_percent: 1, pids_max: 1 },
+                    llm: None,
+                    web: None,
+                    cdn: None,
+                    child: true,
+                },
+                ctx: ctx(ChildProfile::Analyst),
+                meters: Vec::new(),
+                model: "m".into(),
+                tier: None,
+                consume: Vec::new(),
+                models,
+            }),
+        }
+    }
+
+    /// Un enfant mis en file par une époque du parent n'est jamais lancé sous une autre (bail perdu puis repris).
+    #[test]
+    fn file_liee_a_l_epoque_du_parent() {
+        let mut reg = Registry::default();
+        reg.parents.insert(S.into(), parent_entry(2));
+        reg.queue.push(queued("vieux", 1));
+        reg.queue.push(queued("neuf", 2));
+        let (q, info, _kill) = reg.take_next(0, 8).expect("l'enfant de l'époque courante part");
+        assert_eq!((q.child_id.as_str(), info.epoch), ("neuf", 2));
+        assert_eq!(reg.queued_total(), 0, "l'entrée de l'ancienne époque est jetée");
+        assert_eq!(reg.running_of(S), 1);
+        assert!(!reg.parents[S].running.contains_key("vieux"));
+        // `max_workers` = 1 : aucune place d'enfant, rien ne part (l'échéance de la file le fera échouer).
+        let mut reg = Registry::default();
+        reg.parents.insert(S.into(), parent_entry(2));
+        reg.queue.push(queued("c", 2));
+        assert!(reg.take_next(0, 1).is_none());
+        assert_eq!(reg.queued_total(), 1);
     }
 
     #[test]

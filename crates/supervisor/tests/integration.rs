@@ -3784,3 +3784,23 @@ async fn modeles_de_l_enfant_lies_a_la_politique() {
     assert!(set("x1").is_empty(), "accord retiré : la politique ne le rétablit pas");
     synco_ai_runtime::app::shutdown(&rt).await;
 }
+
+/// L'attente en file est bornée (durée d'un tour du parent) : sans place, l'enfant échoue proprement
+/// (`child_queue_timeout`) et n'est jamais lancé.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attente_en_file_bornee() {
+    let mut policy = lab_policy(json!({}), json!([{ "id": "openai", "modelId": "gpt-test" }]));
+    policy["runtime"]["limits"]["maxTurnDurationSecs"] = json!(2);
+    let (env, lab, cmds) = lab_env(policy, "", |_| {}).await;
+    for id in ["w1", "w2", "w3", "w4"] {
+        cmds.send(spawn_msg(id, ChildProfile::Analyst, "block", &[])).unwrap();
+    }
+    wait_ended(&lab, &["w4"]).await;
+    let e = ended(&lab, "w4").unwrap();
+    assert_eq!((e.kind.as_str(), code(&e)), ("failed", "failed"));
+    assert_eq!(e.fields["header"]["error"], "child_queue_timeout");
+    assert!(events_of(&lab, "w4").iter().any(|e| e.kind == "queued"));
+    assert!(!lab.lock().unwrap().children.contains_key("w4"), "jamais lancé");
+    assert_eq!(synco_ai_runtime::children::lock(&env.running.runtime).queued_total(), 0);
+    synco_ai_runtime::app::shutdown(&env.running.runtime).await;
+}

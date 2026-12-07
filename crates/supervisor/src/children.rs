@@ -1927,6 +1927,75 @@ mod tests {
         }
     }
 
+    /// Contrat worker ↔ superviseur (L17-sub-rt-2, hypothèse 2) : toute requête que la liste fermée **du worker
+    /// enfant** laisse partir (`api::ChildScope`) est admise ici ; l'enfant n'émet donc jamais une requête qui le
+    /// ferait tuer. Matrice : profils, relais `cdn`, fournisseur, ressources dans et hors des `refs`, formes voisines.
+    #[test]
+    fn le_worker_enfant_n_emet_jamais_une_route_tuee() {
+        use HttpMethod::{Get, Patch, Post, Put};
+        use synco_ai_runtime_worker::api::ChildScope;
+        let p = |rest: &str| format!("/api/runtime/v1/{rest}");
+        let routes: Vec<(HttpMethod, String)> = [
+            (Get, "conversations/sess1/tools"),
+            (Get, "conversations/sess1/tools?x=1"),
+            (Get, "conversations/autre/tools"),
+            (Post, "conversations/sess1/tools/rename_task/execute"),
+            (Post, "conversations/sess1/tools/delete_task/execute"),
+            (Post, "conversations/sess1/tools/rename_task/execute?x=1"),
+            (Get, "e2ee/threads/t1/messages"),
+            (Get, "e2ee/threads/t1/messages?limit=5&before=m1"),
+            (Get, "e2ee/threads/t2/messages"),
+            (Post, "e2ee/threads/t1/messages"),
+            (Get, "e2ee/messages/m1?limit=0"),
+            (Patch, "e2ee/messages/m1"),
+            (Post, "e2ee/files/f1/download"),
+            (Get, "e2ee/search-index/workspace/s1"),
+            (Get, "e2ee/search-index/workspace/s2"),
+            (Post, "tickets/llm"),
+            (Put, "conversations/sess1/transcript"),
+            (Get, "e2ee/members/keys"),
+            (Get, "e2ee/threads/t1//messages"),
+        ]
+        .into_iter()
+        .map(|(m, r)| (m, p(r)))
+        .collect();
+        let bodies: [&[u8]; 4] =
+            [b"", br#"{"leaseEpoch":1,"args":{}}"#, br#"{"leaseEpoch":1,"args":{},"plan":{}}"#, b"{}"];
+        for profile in [ChildProfile::Synco, ChildProfile::Web, ChildProfile::Analyst] {
+            for (cdn, provider) in [(true, "openai"), (false, "gateway")] {
+                for refs_list in [&["thread:t1", "space:s1"][..], &["space:s1"], &["thread:t1"], &[]] {
+                    let c = RouteCtx {
+                        provider: provider.into(),
+                        refs: refs(refs_list),
+                        cdn: cdn && profile == ChildProfile::Synco,
+                        ..ctx(profile)
+                    };
+                    let scope = ChildScope {
+                        session_id: S.into(),
+                        synco: profile == ChildProfile::Synco,
+                        threads: c.refs.threads.clone(),
+                        spaces: c.refs.spaces.clone(),
+                        cdn: c.cdn,
+                        gateway: provider == "gateway",
+                        tools: c.tools.keys().cloned().collect(),
+                    };
+                    for (m, path) in &routes {
+                        for body in bodies {
+                            if scope.check(*m, path, body).is_ok() {
+                                let body = (!body.is_empty()).then_some(body);
+                                assert_ne!(
+                                    route_verdict(*m, path, body, &c),
+                                    Verdict::Forbidden,
+                                    "{profile:?} cdn={cdn} {provider} refs={refs_list:?} {m:?} {path}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Invariant §8 : une `signed_request` d'enfant hors liste fermée (06 §4.4) est refusée.
     #[test]
     fn liste_fermee_des_routes() {

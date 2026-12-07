@@ -89,6 +89,8 @@ const CHILD_REQUESTS_PER_SEC: u32 = 5;
 const CHILD_REQUESTS_BURST: u32 = 20;
 /// Requêtes relayées en vol par enfant.
 const CHILD_IN_FLIGHT: usize = 2;
+/// Attente au plus pour remettre un évènement terminal (`done`, `failed`) au parent dont le canal est plein.
+const TERMINAL_SEND: Duration = Duration::from_secs(30);
 
 /// Outils jamais remis à un enfant (15 §2.4 règle 1) : profondeur 1, interactifs, propres au parent, d'appareil.
 pub const EXCLUDED_TOOLS: [&str; 12] = [
@@ -673,12 +675,28 @@ fn event(child_id: &str, kind: &str, fields: Value) -> ToWorker {
     }))
 }
 
+/// Évènement non terminal (`queued`, `started`, `delta`, `tool`, `usage`) : perdu si le canal du parent est plein.
 fn send_event(tx: &mpsc::Sender<ToWorker>, child_id: &str, kind: &str, fields: Value) {
     let _ = tx.try_send(event(child_id, kind, fields));
 }
 
-fn fail(tx: &mpsc::Sender<ToWorker>, child_id: &str, code: &str, header: Value) {
-    send_event(tx, child_id, "failed", json!({ "code": code, "header": header }));
+/// Évènement **terminal** (`done`, `failed`) : jamais perdu derrière un flot de `delta` ; il attend une place dans
+/// le canal du parent (au plus [`TERMINAL_SEND`], puis le parent est tenu pour absent). `false` s'il n'a pas pu
+/// être remis (parent parti ou bloqué).
+async fn send_terminal(tx: &mpsc::Sender<ToWorker>, child_id: &str, kind: &str, fields: Value) -> bool {
+    matches!(tokio::time::timeout(TERMINAL_SEND, tx.send(event(child_id, kind, fields))).await, Ok(Ok(())))
+}
+
+async fn fail(tx: &mpsc::Sender<ToWorker>, child_id: &str, code: &str, header: Value) {
+    if !send_terminal(tx, child_id, "failed", json!({ "code": code, "header": header })).await {
+        tracing::warn!(code = "child_event_lost", "évènement terminal d'un enfant non remis au parent");
+    }
+}
+
+/// [`fail`] depuis un contexte synchrone (verrou du registre tenu) : remis par une tâche, jamais perdu.
+fn fail_later(tx: &mpsc::Sender<ToWorker>, child_id: &str, code: &'static str, header: Value) {
+    let (tx, child_id) = (tx.clone(), child_id.to_owned());
+    tokio::spawn(async move { fail(&tx, &child_id, code, header).await });
 }
 
 /// `child_cancel` du parent : l'enfant lancé est tué, celui en file retiré (`cancelled`).
@@ -693,7 +711,7 @@ pub fn cancel(rt: &Arc<Runtime>, session: &str, epoch: u64, child_id: &str) {
     let before = reg.queue.len();
     reg.queue.retain(|q| !(q.key.session == session && q.child_id == child_id));
     if reg.queue.len() != before {
-        fail(&tx, child_id, "cancelled", json!({ "state": "cancelled" }));
+        fail_later(&tx, child_id, "cancelled", json!({ "state": "cancelled" }));
     }
 }
 
@@ -722,18 +740,18 @@ pub fn on_spawn(rt: &Arc<Runtime>, session: &str, epoch: u64, msg: ChildSpawnMsg
         let refs = match validate_spawn(&msg) {
             Ok(r) => r,
             Err(code) => {
-                fail(&tx, &msg.child_id, "failed", json!({ "state": "failed", "error": code }));
+                fail_later(&tx, &msg.child_id, "failed", json!({ "state": "failed", "error": code }));
                 return;
             }
         };
         if p.used.contains(&msg.child_id) {
-            fail(&tx, &msg.child_id, "failed", json!({ "state": "failed", "error": "invalid_child_spawn" }));
+            fail_later(&tx, &msg.child_id, "failed", json!({ "state": "failed", "error": "invalid_child_spawn" }));
             return;
         }
         // Politique `subagents` (bail) et `maxSubagentsPerTurn` (0 = désactivé), bornés par le runtime (G4).
         let cap = p.info.max_per_turn.min(MAX_PER_TURN);
         if !p.info.subagents_allowed || p.turn_count >= cap {
-            fail(&tx, &msg.child_id, "subagent_limit", json!({ "state": "failed" }));
+            fail_later(&tx, &msg.child_id, "subagent_limit", json!({ "state": "failed" }));
             return;
         }
         p.turn_count = p.turn_count.saturating_add(1);
@@ -746,23 +764,25 @@ pub fn on_spawn(rt: &Arc<Runtime>, session: &str, epoch: u64, msg: ChildSpawnMsg
     tokio::spawn(async move {
         let child_id = msg.child_id.clone();
         let prepared = prepare(&rt, &session, &info, &msg, refs).await;
-        {
+        let refused = {
             let mut reg = lock(&rt);
             let Some(p) = reg.live_mut(&session, epoch) else { return };
             p.preparing.remove(&child_id);
-            let prepared = match prepared {
-                Ok(p) => p,
-                Err(code) => {
-                    let header = json!({ "state": "failed", "profile": msg.profile.as_str() });
-                    fail(&info.tx, &child_id, code, header);
-                    return;
+            match prepared {
+                Ok(prepared) => {
+                    reg.queue.push(Queued {
+                        key: QueueKey { user: info.user_id.clone(), session: session.clone() },
+                        child_id: child_id.clone(),
+                        prepared: Box::new(prepared),
+                    });
+                    None
                 }
-            };
-            reg.queue.push(Queued {
-                key: QueueKey { user: info.user_id.clone(), session: session.clone() },
-                child_id: child_id.clone(),
-                prepared: Box::new(prepared),
-            });
+                Err(code) => Some(code),
+            }
+        };
+        if let Some(code) = refused {
+            fail(&info.tx, &child_id, code, json!({ "state": "failed", "profile": msg.profile.as_str() })).await;
+            return;
         }
         dispatch(&rt).await;
         // Encore en file (vérifié sous le verrou, avant qu'un `dispatch` ne l'en retire) : `queued` précède `started`.
@@ -1093,7 +1113,7 @@ async fn run_child(
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(code = e.0, "lancement d'un worker enfant impossible");
-            fail(&info.tx, &child_id, "failed", json!({ "state": "failed" }));
+            fail(&info.tx, &child_id, "failed", json!({ "state": "failed" })).await;
             child_finished(&rt, &session, info.epoch, &child_id).await;
             return;
         }
@@ -1235,9 +1255,11 @@ async fn run_child(
             if let Some(p) = proposals {
                 fields.insert("proposals".into(), p);
             }
-            send_event(&info.tx, &child_id, "done", Value::Object(fields));
+            if !send_terminal(&info.tx, &child_id, "done", Value::Object(fields)).await {
+                tracing::warn!(code = "child_event_lost", "résultat d'un enfant non remis au parent");
+            }
         }
-        (code, _) => fail(&info.tx, &child_id, code.unwrap_or("failed"), Value::Object(header)),
+        (code, _) => fail(&info.tx, &child_id, code.unwrap_or("failed"), Value::Object(header)).await,
     }
     child_finished(&rt, &session, info.epoch, &child_id).await;
 }
@@ -1756,6 +1778,32 @@ mod tests {
         assert!(!model_listed(Some(&policy), true, "gemini", "m"), "fournisseur non activé");
         assert!(!model_listed(Some(&policy), true, "personal:p1", "m"), "jamais un fournisseur personnel");
         assert!(!model_listed(None, true, "mistral", "small"));
+    }
+
+    /// Un flot de `delta` qui remplit le canal du parent ne fait jamais perdre `done` / `failed` : l'évènement
+    /// terminal attend une place (l'ancien `try_send` le perdait).
+    #[tokio::test]
+    async fn evenement_terminal_jamais_perdu() {
+        let (tx, mut rx) = mpsc::channel::<ToWorker>(4);
+        for _ in 0..10 {
+            send_event(&tx, "c1", "delta", json!({ "text": "x" }));
+        }
+        assert!(tx.try_send(event("c1", "done", json!({}))).is_err(), "canal plein : try_send perdrait `done`");
+        let reader = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut kinds = Vec::new();
+            while let Some(ToWorker::Json(SupervisorMsg::ChildEvent(e))) = rx.recv().await {
+                kinds.push(e.kind);
+                if kinds.len() == 6 {
+                    break;
+                }
+            }
+            kinds
+        });
+        assert!(send_terminal(&tx, "c1", "done", json!({ "result": "r" })).await);
+        fail(&tx, "c1", "failed", json!({})).await;
+        let kinds = reader.await.unwrap();
+        assert_eq!(kinds, ["delta", "delta", "delta", "delta", "done", "failed"]);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! - ensuite, une tâche **lectrice** distribue ce qui arrive : réponses `signed_request_response`
 //!   (réassemblées par `id`) aux requêtes en attente, trames de clés au [`KeyStore`], réponses
 //!   `created_key` à l'outil qui les attend, et le reste (`inbox`, `shutdown`,
-//!   `snapshot_request`) sur le canal [`Control`] de la boucle d'agent ;
+//!   `snapshot_request`, `child_event`) sur le canal [`Control`] de la boucle d'agent ;
 //! - une tâche **rédactrice** sérialise les trames sortantes.
 //!
 //! Aucune trame n'est journalisée ; les clés ne passent jamais en JSON.
@@ -37,6 +37,8 @@ pub enum Control {
     Shutdown(ShutdownMsg),
     /// Demande de `snapshot` (05 §3).
     Snapshot(String),
+    /// Évènement d'un sous-agent, pour le parent qui l'a lancé (06 §3.4, L17-sub-rt-2).
+    Child(pipe::ChildEventMsg),
 }
 
 /// Réponse relayée, réassemblée.
@@ -247,8 +249,12 @@ async fn reader<S: AsyncRead + Send>(mut rd: ReadHalf<S>, inner: Arc<Inner>, ctl
                     break;
                 }
             }
-            // Évènements d'enfants (L17-sub-rt) : consommés par `spawn_subagent` (lot L17-sub-rt-2) ; ignorés d'ici là.
-            SupervisorMsg::ChildEvent(_) => {}
+            // Évènements d'enfants (L17-sub-rt-2) : consommés par `spawn_subagent` dans la boucle du parent.
+            SupervisorMsg::ChildEvent(e) => {
+                if ctl.send(Control::Child(e)).await.is_err() {
+                    break;
+                }
+            }
             // `init` / `start` répétés : violation du protocole.
             SupervisorMsg::Init(_) | SupervisorMsg::Start(_) => break,
         }
@@ -280,13 +286,33 @@ impl Link {
         body: &[u8],
         with_auth: bool,
     ) -> Result<Relayed, LinkError> {
+        let n = self.inner.next.fetch_add(1, Ordering::Relaxed);
+        self.request_as(&format!("r{n}"), method, path, body, with_auth).await
+    }
+
+    /// [`Self::request`] avec un identifiant choisi par l'appelant : un sous-agent donne l'identifiant de l'appel
+    /// d'outil, que le superviseur reprend comme `toolCallId` dans l'en-tête de l'enfant (06 §3.4). Un identifiant
+    /// déjà en attente est refusé ([`LinkError::Closed`]) : jamais deux réponses mêlées.
+    pub async fn request_as(
+        &self,
+        id: &str,
+        method: HttpMethod,
+        path: &str,
+        body: &[u8],
+        with_auth: bool,
+    ) -> Result<Relayed, LinkError> {
         if self.is_closed() {
             return Err(LinkError::Closed);
         }
-        let n = self.inner.next.fetch_add(1, Ordering::Relaxed);
-        let id = format!("r{n}");
+        let id = id.to_owned();
         let (tx, rx) = oneshot::channel();
-        lock(&self.inner.pending).insert(id.clone(), tx);
+        {
+            let mut pending = lock(&self.inner.pending);
+            if pending.contains_key(&id) {
+                return Err(LinkError::Closed);
+            }
+            pending.insert(id.clone(), tx);
+        }
         for part in SignedRequest::split(&id, method, path, body, with_auth) {
             if self.send(WorkerMsg::SignedRequest(part)).await.is_err() {
                 lock(&self.inner.pending).remove(&id);

@@ -29,10 +29,12 @@ use synco_e2ee::{OsRandom, RandomSource, SymmetricKey};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
+mod child;
 mod compaction;
 mod plan_run;
 mod send_file;
 mod steps;
+mod subagent;
 
 use crate::api::{Api, ApiResponse, PREFIX};
 use crate::events::Emitter;
@@ -164,6 +166,10 @@ where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let Some((link, init, ctl)) = link::connect(io).await? else { return Ok(DoneReason::Shutdown) };
+    // Sous-agent (15 §2, 06 §3.4) : ni `CK`, ni historique, ni bail ; boucle courte de [`child`].
+    if init.role == Some(pipe::WorkerRole::Child) {
+        return Ok(child::run(link, init, ctl, llm_socket, opts).await);
+    }
     let Some(ck) = link.with_keys(|k| k.conv()) else {
         // Sans `CK`, rien ne peut être lu ni écrit : échec sans contenu.
         let api = Api::new(link.clone(), &init.session_id);
@@ -233,6 +239,10 @@ struct Agent {
     web_names: Option<Vec<String>>,
     /// Pas de nouvel essai de compactage tant que l'historique n'a pas atteint cette taille (échec ou coupe impossible).
     compaction_retry_at: usize,
+    /// Sous-agents lancés dans le tour (8 au plus, 15 §2.5).
+    subagents_in_turn: u64,
+    /// Tokens des sous-agents du tour, imputés au tour du parent (15 §6.8).
+    child_turn_tokens: u64,
 }
 
 impl Agent {
@@ -294,6 +304,8 @@ impl Agent {
             cdn_socket,
             web_names: None,
             compaction_retry_at: 0,
+            subagents_in_turn: 0,
+            child_turn_tokens: 0,
             init,
         }
     }
@@ -634,7 +646,7 @@ impl Agent {
         // le manifeste dit si l'outil est mutant, et seul `pendingToolCall` (arguments chiffrés sous
         // `CK`) autorise à relancer un appel mutant `accepted` (clé arrivée après `awaiting_key`).
         let mutating: std::collections::HashMap<String, bool> =
-            self.specs.iter().map(|s| (s.name.clone(), s.mutating)).collect();
+            self.specs.iter().map(|s| (s.name.clone(), s.mutating || s.may_mutate)).collect();
         let pending = self.pending.clone();
         let mut rerun = Vec::new();
         let mut closed: Vec<(String, String, Value)> = Vec::new();
@@ -867,6 +879,8 @@ impl Agent {
             Control::Inbox(items) => self.enqueue_ws(items),
             Control::Shutdown(s) => self.shutdown = Some(s),
             Control::Snapshot(id) => self.snapshot(&id).await?,
+            // Évènement d'un enfant hors de son attente (enfant déjà clos) : sans effet.
+            Control::Child(_) => {}
         }
         Ok(())
     }
@@ -1075,6 +1089,11 @@ impl Agent {
     /// fichier lu porte son identifiant : `file:<id>` (10 §4.3).
     fn untrusted_source(&self, call_id: &str) -> Option<String> {
         let call = self.messages.iter().flat_map(|m| m.tool_calls.iter()).find(|tc| tc.id == call_id)?;
+        if call.name == SPAWN_SUBAGENT {
+            // Un résumé d'un texte non fiable reste non fiable (15 §2.6), quel que soit le manifeste servi.
+            let result = self.messages.iter().find(|m| m.tool_call_id.as_deref() == Some(call_id));
+            return Some(subagent::untrusted_label(&call.arguments, result.and_then(|m| m.tool_result.as_ref())));
+        }
         let label = self.spec(&call.name)?.untrusted.as_deref()?;
         let file = (call.name == files::READ_FILE)
             .then(|| call.arguments.get("fileId").and_then(Value::as_str))
@@ -1159,6 +1178,8 @@ impl Agent {
 
     async fn turn(&mut self) -> Result<Flow, Stop> {
         self.counters.start_turn();
+        self.subagents_in_turn = 0;
+        self.child_turn_tokens = 0;
         let started = Instant::now();
         let mut steps = 0u64;
         let mut turn_tokens = 0u64;
@@ -1171,7 +1192,9 @@ impl Agent {
             if started.elapsed() >= Duration::from_secs(l.max_turn_duration_secs) {
                 break self.fail("turn_timeout").await?;
             }
-            if steps >= l.max_steps_per_turn || turn_tokens >= l.max_tokens_per_turn {
+            if steps >= l.max_steps_per_turn
+                || turn_tokens.saturating_add(self.child_turn_tokens) >= l.max_tokens_per_turn
+            {
                 break self.end_turn(Some("step_limit")).await?;
             }
             let a = self.absorb().await?;
@@ -1261,7 +1284,7 @@ impl Agent {
     /// Prompt système (15 §5.2) : blocs communs assemblés avec les **vraies** valeurs de la conversation (mandat du
     /// plan, outils réellement offerts). Un bloc n'est injecté que si ce qu'il décrit est offert : `steps` seulement
     /// si `update_steps` l'est, mode plan ou autonome seulement avec un mandat (jamais le plan « par défaut »).
-    /// Sous-agents refusés tant que le lot L17-sub-rt n'existe pas.
+    /// Bloc `subagents` seulement si `spawn_subagent` est offert (politique `subagents`, PC146).
     fn system_prompt(&self) -> Result<String, crate::prompt::PromptError> {
         use crate::prompt::{self, PromptInput, Regime, Role as PRole, ToolFormat};
         let mut skip: Vec<&str> = Vec::new();
@@ -1283,7 +1306,7 @@ impl Agent {
                 profile: None,
                 // Le bloc `find_tools` n'est donné que si l'outil est réellement offert au modèle.
                 has_deferred_tools: self.llm_tools.iter().any(|t| t.name == "find_tools"),
-                subagents_allowed: false,
+                subagents_allowed: self.subagents_offered(),
                 resources: 0,
                 dm_excerpts: 0,
                 memories_injected: 0,
@@ -1488,7 +1511,10 @@ impl Agent {
                     }
                     Some(LlmEvent::ToolCall(c)) => calls.push(c),
                     Some(LlmEvent::Usage(u)) => {
-                        self.em.usage(&message_id, &u).await?;
+                        // Le parent tourne toujours sur le modèle choisi par l'utilisateur, palier `main` (15 §6.4).
+                        let model = self.init.llm.model.clone();
+                        let origin = crate::events::UsageOrigin { model: Some(&model), tier: Some("main"), child_id: None };
+                        self.em.usage_of(&message_id, &u, &origin).await?;
                         usage = Some(u);
                     }
                     Some(LlmEvent::Done(r)) => finish = r,
@@ -1516,6 +1542,7 @@ impl Agent {
                         grace = Some(after(Instant::now(), Duration::from_millis(s.grace_ms)));
                     }
                     Some(Control::Snapshot(id)) => self.snapshot(&id).await?,
+                    Some(Control::Child(_)) => {}
                 },
                 _ = metrics.tick() => {
                     let _ = self.link.send(WorkerMsg::Metrics(Box::new(self.counters.m))).await;
@@ -1602,6 +1629,10 @@ impl Agent {
         if tc.name == crate::artifact::SEND_FILE {
             return self.send_file(idx, tc).await;
         }
+        // `spawn_subagent` (15 §2.2) : `auto` interne, hors plan et hors `toolPolicy`, s'il est au manifeste.
+        if tc.name == SPAWN_SUBAGENT && self.subagents_offered() {
+            return self.spawn_subagent(idx, tc).await;
+        }
         let spec = self.spec(&tc.name).cloned();
         match tools::decide(spec.as_ref(), &self.init.tool_policy) {
             Decision::Unknown => {
@@ -1687,6 +1718,13 @@ impl Agent {
     /// Exécute un appel déjà présent dans l'historique (accepté, automatique, ou repris).
     async fn execute_existing(&mut self, id: &str) -> Result<Flow, Stop> {
         let Some(tc) = self.find_call_mut(id).map(|t| t.clone()) else { return Ok(Flow::Continue) };
+        // Jamais relancé ni exécuté hors de [`Self::spawn_subagent`] (G6).
+        if tc.name == SPAWN_SUBAGENT {
+            let result = json!({ "error": "unknown_outcome", "note": UNKNOWN_OUTCOME_NOTE });
+            self.close_call(&tc.id, &tc.name, ToolStatus::Error, result).await?;
+            self.persist("running", None).await?;
+            return Ok(Flow::Continue);
+        }
         let Some(spec) = self.spec(&tc.name).cloned() else {
             self.close_call(
                 &tc.id,

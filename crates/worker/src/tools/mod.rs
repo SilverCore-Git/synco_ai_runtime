@@ -61,6 +61,9 @@ pub struct ToolSpec {
     pub untrusted: Option<String>,
     /// `yes` ou `device_only` ; absent d'un ancien manifeste (liste historique [`UNAVAILABLE_IN_RUNTIME`]).
     pub runtime: Option<String>,
+    /// `mayMutate` du manifeste (15 §2.2, `spawn_subagent`) : `auto`, hors plan, mais écriture anticipée et reprise
+    /// comme un outil mutant (`unknown_outcome`, jamais relancé). Absent = faux.
+    pub may_mutate: bool,
 }
 
 /// Outils `client` que le worker ne peut pas exécuter dans son bac à sable (pas de réseau hors du
@@ -114,6 +117,7 @@ pub fn parse_manifest(v: &Value) -> Vec<ToolSpec> {
                         sensitive_auto_allowed: t.get("sensitiveAutoAllowed").and_then(Value::as_bool).unwrap_or(false),
                         untrusted: text("untrusted"),
                         runtime: text("runtime"),
+                        may_mutate: t.get("mayMutate").and_then(Value::as_bool).unwrap_or(false),
                         name,
                         description: t.get("description").and_then(Value::as_str).unwrap_or_default().to_owned(),
                         category: t.get("category").and_then(Value::as_str).unwrap_or("server").to_owned(),
@@ -413,7 +417,13 @@ pub fn transport_failure(mutating: bool) -> Outcome {
 
 async fn execute_server(ctx: &ToolCtx<'_>, name: &str, mutating: bool, args: &Value) -> Outcome {
     let body = json!({ "leaseEpoch": ctx.lease_epoch, "args": args });
-    let r = match sent(ctx.api.conv(HttpMethod::Post, &format!("/tools/{name}/execute"), Some(&body)).await) {
+    server_outcome(ctx.api.conv(HttpMethod::Post, &format!("/tools/{name}/execute"), Some(&body)).await, mutating)
+}
+
+/// Issue d'un `POST …/tools/<name>/execute` (même lecture pour le parent et pour un sous-agent, qui envoie sa requête
+/// sous l'identifiant de l'appel d'outil).
+pub(crate) fn server_outcome(r: Result<crate::api::ApiResponse, crate::link::LinkError>, mutating: bool) -> Outcome {
+    let r = match sent(r) {
         Sent::Answered(r) => r,
         Sent::LocallyRefused => return error("tool_failed"),
         Sent::Unknown => return transport_failure(mutating),

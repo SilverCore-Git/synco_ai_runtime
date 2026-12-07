@@ -3705,3 +3705,29 @@ async fn accord_once_consomme_en_dernier() {
     env.api.with(|st| assert!(st.consumed_grants.is_empty(), "accord once intact : {:?}", st.consumed_grants));
     synco_ai_runtime::app::shutdown(&env.running.runtime).await;
 }
+
+/// `child_cancel` pendant la préparation (manifeste lent) : l'enfant finit `cancelled`, n'est jamais lancé, et son
+/// accord `once` n'est pas consommé.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn annulation_pendant_la_preparation() {
+    let providers = json!([{ "id": "openai", "modelId": "gpt-test" }, { "id": "mistral", "modelId": "mistral-large" }]);
+    let extra = "[llm.providers.mistral]\nbase_url = \"https://api.mistral.ai/v1\"\n";
+    let (env, lab, cmds) = lab_env(lab_policy(json!({}), providers), extra, |st| {
+        st.model_grants =
+            vec![json!({ "id": "g1", "provider": "mistral", "modelId": "mistral-large", "scope": "once" })];
+    })
+    .await;
+    let WorkerMsg::ChildSpawn(mut m) = spawn_msg("a1", ChildProfile::Synco, "final", &[]) else { panic!() };
+    m.model = Some(wire::ChildModel { provider: "mistral".into(), model_id: "mistral-large".into() });
+    cmds.send(WorkerMsg::ChildSpawn(m)).unwrap();
+    // Le manifeste répond en 400 ms : l'annulation arrive pendant la préparation.
+    cmds.send(WorkerMsg::ChildCancel(wire::ChildCancelMsg { child_id: "a1".into() })).unwrap();
+    wait_ended(&lab, &["a1"]).await;
+    let e = ended(&lab, "a1").unwrap();
+    assert_eq!((e.kind.as_str(), code(&e)), ("failed", "cancelled"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!lab.lock().unwrap().children.contains_key("a1"), "jamais lancé");
+    assert_eq!(synco_ai_runtime::children::lock(&env.running.runtime).queued_total(), 0);
+    env.api.with(|st| assert!(st.consumed_grants.is_empty(), "accord once intact"));
+    synco_ai_runtime::app::shutdown(&env.running.runtime).await;
+}

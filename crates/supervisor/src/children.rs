@@ -596,8 +596,8 @@ struct ParentEntry {
     used: HashSet<String>,
     /// Enfants lancés (ou en lancement).
     running: HashMap<String, RunningChild>,
-    /// Enfants en préparation (accord, manifeste).
-    preparing: HashSet<String>,
+    /// Enfants en préparation (accord, manifeste) ; `true` : `child_cancel` reçu pendant la préparation.
+    preparing: HashMap<String, bool>,
 }
 
 struct Queued {
@@ -665,7 +665,7 @@ pub fn register_parent(rt: &Runtime, session: &str, info: ParentInfo) {
         turn_count: 0,
         used: HashSet::new(),
         running: HashMap::new(),
-        preparing: HashSet::new(),
+        preparing: HashMap::new(),
     };
     lock(rt).parents.insert(session.to_owned(), entry);
 }
@@ -738,13 +738,18 @@ fn fail_later(tx: &mpsc::Sender<ToWorker>, child_id: &str, code: &'static str, h
     tokio::spawn(async move { fail(&tx, &child_id, code, header).await });
 }
 
-/// `child_cancel` du parent : l'enfant lancé est tué, celui en file retiré (`cancelled`).
+/// `child_cancel` du parent : l'enfant lancé est tué, celui en file retiré, celui en préparation marqué (il ne sera
+/// ni mis en file ni lancé, et aucun accord `once` ne sera consommé) ; tous finissent `cancelled`.
 pub fn cancel(rt: &Arc<Runtime>, session: &str, epoch: u64, child_id: &str) {
     let mut reg = lock(rt);
-    let Some(p) = reg.live(session, epoch) else { return };
+    let Some(p) = reg.live_mut(session, epoch) else { return };
     let tx = p.info.tx.clone();
     if let Some(c) = p.running.get(child_id) {
         let _ = c.kill.send(Some("cancelled"));
+        return;
+    }
+    if let Some(cancelled) = p.preparing.get_mut(child_id) {
+        *cancelled = true;
         return;
     }
     let before = reg.queue.len();
@@ -797,7 +802,7 @@ pub fn on_spawn(rt: &Arc<Runtime>, session: &str, epoch: u64, msg: ChildSpawnMsg
         }
         p.turn_count = p.turn_count.saturating_add(1);
         p.used.insert(msg.child_id.clone());
-        p.preparing.insert(msg.child_id.clone());
+        p.preparing.insert(msg.child_id.clone(), false);
         (Arc::clone(&p.info), refs)
     };
     let rt = Arc::clone(rt);
@@ -805,22 +810,29 @@ pub fn on_spawn(rt: &Arc<Runtime>, session: &str, epoch: u64, msg: ChildSpawnMsg
     tokio::spawn(async move {
         let child_id = msg.child_id.clone();
         let mut prepared = prepare(&rt, &session, &info, &msg, refs).await;
+        // `child_cancel` reçu pendant la préparation : vérifié avant de consommer quoi que ce soit.
+        let cancelled_now =
+            || lock(&rt).live(&session, epoch).map(|p| p.preparing.get(&child_id).copied().unwrap_or(false));
         // L'accord `once` n'est consommé qu'ici, une fois tous les contrôles passés, juste avant la mise en file.
         if let Ok(p) = &prepared
             && !p.consume.is_empty()
         {
-            if lock(&rt).live(&session, epoch).is_none() {
-                return;
-            }
-            if let Err(code) = consume_grant(&rt, &session, &info.auth_id, &p.consume).await {
-                prepared = Err(code);
+            match cancelled_now() {
+                None => return,
+                Some(true) => prepared = Err("cancelled"),
+                Some(false) => {
+                    if let Err(code) = consume_grant(&rt, &session, &info.auth_id, &p.consume).await {
+                        prepared = Err(code);
+                    }
+                }
             }
         }
         let refused = {
             let mut reg = lock(&rt);
             let Some(p) = reg.live_mut(&session, epoch) else { return };
-            p.preparing.remove(&child_id);
+            let cancelled = p.preparing.remove(&child_id).unwrap_or(false);
             match prepared {
+                _ if cancelled => Some("cancelled"),
                 Ok(prepared) => {
                     reg.queue.push(Queued {
                         key: QueueKey { user: info.user_id.clone(), session: session.clone() },
@@ -833,7 +845,8 @@ pub fn on_spawn(rt: &Arc<Runtime>, session: &str, epoch: u64, msg: ChildSpawnMsg
             }
         };
         if let Some(code) = refused {
-            fail(&info.tx, &child_id, code, json!({ "state": "failed", "profile": msg.profile.as_str() })).await;
+            let state = if code == "cancelled" { "cancelled" } else { "failed" };
+            fail(&info.tx, &child_id, code, json!({ "state": state, "profile": msg.profile.as_str() })).await;
             return;
         }
         dispatch(&rt).await;

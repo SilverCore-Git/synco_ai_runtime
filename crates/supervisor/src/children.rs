@@ -6,8 +6,8 @@
 //!
 //! - **clés** : `clés(parent) ∩ clés(refs)` lues dans la délégation du propriétaire, jamais `CK`, `MK` ni clé créée
 //!   (règle 2) ; aucune pour `web` et `analyst` ;
-//! - **outils** : `outils(parent) ∩ profil`, exclusions de la règle 1, seulement les outils non mutants et les
-//!   mutants de politique effective `auto` non sensibles (G1) ;
+//! - **outils** : `outils(parent) ∩ profil`, exclusions de la règle 1, seulement les outils de politique effective
+//!   `auto`, jamais un outil sensible (G1) ;
 //! - **règle des deux** (G2) : jamais à la fois une clé et le socket `web` ([`two_rule`]) ;
 //! - **routes** : liste fermée de 06 §4.4 ([`route_verdict`]), tout le reste tue l'enfant (`child_route_forbidden`) ;
 //!   les messages `sign_message`, `need_key`, `status`, `child_spawn`… et toute trame `0x02` aussi (`child_forbidden`) ;
@@ -208,15 +208,15 @@ pub fn child_key_ids(held: &[crate::vault::KeyId], profile: ChildProfile, refs: 
 pub struct ChildTool {
     /// Mutant (au manifeste) : compté dans les 10 outils `auto`.
     pub mutating: bool,
-    /// Politique effective (`auto` pour tout outil mutant remis).
+    /// Politique effective (toujours `auto`).
     pub policy: ToolPolicy,
 }
 
 /// `outils(enfant) ⊆ outils(parent) ∩ profil` (15 §2.4 règle 1, G1) depuis le manifeste servi au parent et la
-/// politique de l'org. `synco` : outils Synco hors exclusions et hors web, non interactifs, exécutables dans le
-/// runtime, non mutants ou mutants de politique effective `auto` (jamais `ask`, `deny` ni sensible) ; `web` :
-/// `web_search` / `web_fetch` s'ils sont au manifeste (`webAllowed`) et que le socket peut être monté ;
-/// `analyst` : aucun.
+/// politique de l'org. Quel que soit le profil, seulement des outils de politique effective **`auto`** (jamais
+/// `ask`, même non mutant, ni `deny`, ni sensible). `synco` : outils Synco hors exclusions et hors web, non
+/// interactifs, exécutables dans le runtime ; `web` : `web_search` / `web_fetch` en `auto` s'ils sont au manifeste
+/// (`webAllowed`) et que le socket peut être monté ; `analyst` : aucun.
 #[must_use]
 pub fn child_tools(
     specs: &[ToolSpec],
@@ -228,7 +228,10 @@ pub fn child_tools(
     for s in specs {
         let name = s.name.as_str();
         let eff = effective_policy(s, policy);
-        if eff == ToolPolicy::Deny || EXCLUDED_TOOLS.contains(&name) || s.interactive {
+        // Seulement les outils de politique effective `auto`, jamais un outil sensible (12 §4.1) : un outil `ask`
+        // (même non mutant, ou sensible ramené à `ask` par `effective_policy`) ou `deny` n'est jamais remis.
+        let sensitive = s.sensitive && !s.sensitive_auto_allowed;
+        if eff != ToolPolicy::Auto || sensitive || EXCLUDED_TOOLS.contains(&name) || s.interactive {
             continue;
         }
         let keep = match profile {
@@ -239,8 +242,7 @@ pub fn child_tools(
                     Some(r) => r != "device_only",
                     None => !synco_ai_runtime_worker::tools::UNAVAILABLE_IN_RUNTIME.contains(&name),
                 };
-                let acts_safely = !s.mutating || (eff == ToolPolicy::Auto && !s.sensitive);
-                !WEB_TOOLS.contains(&name) && in_runtime && acts_safely
+                !WEB_TOOLS.contains(&name) && in_runtime
             }
         };
         if keep {
@@ -1543,8 +1545,31 @@ mod tests {
         assert_eq!(synco["rename_task"], ChildTool { mutating: true, policy: ToolPolicy::Auto });
         let parent: HashSet<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         assert!(synco.keys().all(|n| parent.contains(n.as_str())), "sous-ensemble du manifeste du parent");
+        assert!(synco.values().all(|t| t.policy == ToolPolicy::Auto), "seulement des outils `auto`");
         let web = child_tools(&specs, &policy, ChildProfile::Web, true);
         assert_eq!(web.keys().map(String::as_str).collect::<Vec<_>>(), ["web_fetch", "web_search"]);
+        // Un outil non mutant en `ask` n'est jamais remis.
+        let mut ask = policy.clone();
+        ask.insert("list_spaces".into(), ToolPolicy::Ask);
+        assert!(!child_tools(&specs, &ask, ChildProfile::Synco, true).contains_key("list_spaces"), "lecture en ask");
+        // `web_search` en `ask` : exclu, seul `web_fetch` reste ; les deux en `ask` : aucun outil, pas de socket.
+        ask.insert("web_search".into(), ToolPolicy::Ask);
+        let web = child_tools(&specs, &ask, ChildProfile::Web, true);
+        assert_eq!(web.keys().map(String::as_str).collect::<Vec<_>>(), ["web_fetch"]);
+        ask.insert("web_fetch".into(), ToolPolicy::Ask);
+        assert!(child_tools(&specs, &ask, ChildProfile::Web, true).is_empty(), "web_search/web_fetch en ask : rien");
+        // Sensible sans exception (`sensitiveAutoAllowed`) : ramené à `ask`, jamais remis, même réglé `auto`.
+        let mut sens = specs.clone();
+        for s in &mut sens {
+            if s.name == "web_search" || s.name == "list_spaces" {
+                s.sensitive_auto_allowed = false;
+                s.sensitive = true;
+            }
+        }
+        let auto =
+            BTreeMap::from([("web_search".to_owned(), ToolPolicy::Auto), ("list_spaces".into(), ToolPolicy::Auto)]);
+        assert!(!child_tools(&sens, &auto, ChildProfile::Web, true).contains_key("web_search"));
+        assert!(!child_tools(&sens, &auto, ChildProfile::Synco, true).contains_key("list_spaces"));
         assert!(child_tools(&specs, &policy, ChildProfile::Web, false).is_empty(), "socket web non monté");
         assert!(child_tools(&specs, &policy, ChildProfile::Analyst, true).is_empty());
         for never in EXCLUDED_TOOLS {

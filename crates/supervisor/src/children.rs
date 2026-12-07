@@ -95,7 +95,9 @@ const CHILD_IN_FLIGHT: usize = 2;
 const TERMINAL_SEND: Duration = Duration::from_secs(30);
 
 /// Outils jamais remis à un enfant (15 §2.4 règle 1) : profondeur 1, interactifs, propres au parent, d'appareil.
-pub const EXCLUDED_TOOLS: [&str; 12] = [
+/// `find_tools` reste permis (15 §2.4 règle 1), sa réponse bornée au sous-ensemble de l'enfant
+/// ([`filter_found_tools`]).
+pub const EXCLUDED_TOOLS: [&str; 11] = [
     "spawn_subagent",
     "ask_question",
     "request_image_upload",
@@ -107,8 +109,9 @@ pub const EXCLUDED_TOOLS: [&str; 12] = [
     "create_file",
     "create_folder",
     "create_thread",
-    "find_tools",
 ];
+/// Recherche d'outils (L14 §6.2).
+pub const FIND_TOOLS: &str = "find_tools";
 /// Outils web (profil `web` seulement).
 pub const WEB_TOOLS: [&str; 2] = ["web_search", "web_fetch"];
 
@@ -390,6 +393,24 @@ pub fn filter_manifest(body: &[u8], tools: &BTreeMap<String, ChildTool>) -> Vec<
         _ => json!({ "tools": [] }),
     };
     out.to_string().into_bytes()
+}
+
+/// Réponse de `find_tools` servie à un enfant (`{ ok, data: { tools } }`) : seulement les outils qu'il a reçus (15 §2.4
+/// règle 1, « borné au sous-ensemble de l'enfant ») ; forme inattendue → aucun outil. Une erreur (`ok: false`) passe.
+#[must_use]
+pub fn filter_found_tools(body: &[u8], tools: &BTreeMap<String, ChildTool>) -> Vec<u8> {
+    let v = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+    if v.get("ok") == Some(&Value::Bool(false)) {
+        return body.to_vec();
+    }
+    let keep = |t: &&Value| t.get("name").and_then(Value::as_str).is_some_and(|n| tools.contains_key(n));
+    let list: Vec<Value> = v
+        .get("data")
+        .and_then(|d| d.get("tools"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter(keep).cloned().collect())
+        .unwrap_or_default();
+    json!({ "ok": true, "data": { "tools": list } }).to_string().into_bytes()
 }
 
 /// Réponse d'une lecture `ReadMessage` / `FileDownload` admise seulement si son salon ou son espace est couvert.
@@ -1620,6 +1641,9 @@ fn child_relay(run: &Arc<ChildRun>, req: SignedRequest) -> Result<(), &'static s
                         });
                     }
                     Verdict::Execute { name, mutating } => {
+                        if ok && name == FIND_TOOLS {
+                            out = filter_found_tools(&out, &run.ctx.tools);
+                        }
                         let state = if ok { "done" } else { "error" };
                         if *mutating {
                             record(&run.activity, |a| a.auto_actions.push((name.clone(), call_id.clone(), state)));
@@ -1796,6 +1820,7 @@ mod tests {
             tool("web_search", false, json!({ "sensitive": true, "sensitiveAutoAllowed": true })),
             tool("web_fetch", false, json!({ "sensitive": true, "sensitiveAutoAllowed": true })),
             tool("list_members", false, json!({})),
+            tool("find_tools", false, json!({ "defaultPolicy": "auto" })),
         ] }))
     }
 
@@ -1818,7 +1843,7 @@ mod tests {
         .collect();
         let synco = child_tools(&specs, &policy, ChildProfile::Synco, true);
         let names: Vec<&str> = synco.keys().map(String::as_str).collect();
-        assert_eq!(names, ["list_spaces", "read_thread_messages", "rename_task", "search_messages"]);
+        assert_eq!(names, ["find_tools", "list_spaces", "read_thread_messages", "rename_task", "search_messages"]);
         assert_eq!(synco["rename_task"], ChildTool { mutating: true, policy: ToolPolicy::Auto });
         let parent: HashSet<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         assert!(synco.keys().all(|n| parent.contains(n.as_str())), "sous-ensemble du manifeste du parent");
@@ -1972,6 +1997,19 @@ mod tests {
     #[test]
     fn reponses_filtrees() {
         let c = ctx(ChildProfile::Synco);
+        // `find_tools` (15 §2.4) : permis à l'enfant `synco`, réponse bornée à ses outils.
+        assert!(c.tools.contains_key(FIND_TOOLS));
+        assert!(!ctx(ChildProfile::Web).tools.contains_key(FIND_TOOLS), "profil web : outils web seulement");
+        let found = br#"{"ok":true,"data":{"tools":[{"name":"rename_task"},{"name":"create_task"},{"name":"spawn_subagent"},{"name":"list_spaces"}]}}"#;
+        let v: Value = serde_json::from_slice(&filter_found_tools(found, &c.tools)).unwrap();
+        assert_eq!(
+            v,
+            json!({ "ok": true, "data": { "tools": [{ "name": "rename_task" }, { "name": "list_spaces" }] } })
+        );
+        let odd: Value = serde_json::from_slice(&filter_found_tools(br#"{"tools":[{"name":"x"}]}"#, &c.tools)).unwrap();
+        assert_eq!(odd, json!({ "ok": true, "data": { "tools": [] } }));
+        let err = br#"{"ok":false,"status":400,"message":"m"}"#;
+        assert_eq!(filter_found_tools(err, &c.tools), err.to_vec());
         let m = br#"{"version":3,"tools":[{"name":"rename_task"},{"name":"create_task"},{"name":"spawn_subagent"}]}"#;
         let v: Value = serde_json::from_slice(&filter_manifest(m, &c.tools)).unwrap();
         assert_eq!(v, json!({ "version": 3, "tools": [{ "name": "rename_task" }] }));

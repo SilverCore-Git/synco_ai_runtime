@@ -1911,3 +1911,20 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   `cargo test --workspace` 599/0 ; `sandbox-host.sh` 14/0 + `aller_retour_avec_bac_a_sable` vert.
 - **Non vérifié** : un enfant réel lancé par le superviseur réel de bout en bout (les tests d'intégration du
   superviseur utilisent le bouchon ; le contrat est couvert des deux côtés séparément) ; appel réel à un fournisseur.
+
+### L17-sub-rt-2 (relecture de sécurité) — correctifs des sous-agents côté worker, 2026-12-07
+
+- **PC146 au renouvellement du bail** (`workers.rs`, `children.rs`) : une réponse 2xx de `POST …/lease` sans
+  `features.subagentsAllowed = true` (faux, absent, illisible) passe `ParentInfo.subagents_allowed` (désormais
+  `AtomicBool`) à faux, **définitivement** pour ce worker (`children::revoke_subagents`) : `child_spawn` refusé
+  `subagent_limit` même si le manifeste offre encore `spawn_subagent`, enfant déjà en file jamais lancé. L'API n'émet
+  `feature.revoked` que pour `web_access` : rien à brancher pour `subagents`. Tests :
+  `workers::tests::renouvellement_du_bail_sans_sous_agents`, `sous_agents_retires_au_renouvellement_du_bail`.
+- **AAD de la trame `subagent`** : `delta` sous `ws:subagent:<epoch>:<seq>`, `title` sous `subagent_title`
+  (`FieldName::WsSubagent`, `FieldName::SubagentTitle` de `synco-e2ee`), `toolCallId` comme `messageId` ; 05 §4 et
+  §5.3 mis à jour. Remplace la précision de l'entrée précédente. Pas de vecteur TS (aucun client ne lit la trame) :
+  L17-sub-app ajoute les deux noms de champ côté app.
+- **Test de `web_guard_refused`** : `enfant_web_garde_de_fuite_sur_la_tache_et_le_titre` (passage lu dans la tâche,
+  nom de membre dans le titre : aucun `child_spawn` ; tâche neutre : un seul).
+- Chaque test vérifié par mutation. `cargo test --workspace` 603/0 ; `sandbox-host.sh` 14/0 +
+  `aller_retour_avec_bac_a_sable` vert.

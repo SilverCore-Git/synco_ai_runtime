@@ -182,3 +182,50 @@ async fn historique_en_clair_jamais_repris_ni_execute() {
     let stored = api.with(|st| serde_json::to_string(&st.messages).unwrap());
     assert!(!stored.contains("CLAIR-INJECTE") && !stored.contains("CLAIR-ARGS"));
 }
+
+/// Invariant 15 §8 (G6, L17-sub-rt) : un `spawn_subagent` resté `executing` au plantage du parent reçoit
+/// `unknown_outcome` et n'est **jamais** relancé, même si le manifeste servi le dit non mutant.
+#[tokio::test]
+async fn spawn_subagent_executing_jamais_relance() {
+    let api = FakeApi::new();
+    let llm = FakeLlm::start();
+    let ck = ck();
+    let mut a = synco_ai_runtime_worker::transcript::Message::new(
+        "a1".into(),
+        synco_ai_runtime_worker::transcript::Role::Assistant,
+        "2026-11-20T10:00:00.000Z".into(),
+    );
+    a.tool_calls.push(synco_ai_runtime_worker::transcript::ToolCall {
+        id: "call_s".into(),
+        name: "spawn_subagent".into(),
+        arguments: json!({ "profile": "synco", "title": "t", "task": "x" }),
+        category: "server".into(),
+        mutating: false,
+        status: synco_ai_runtime_worker::transcript::ToolStatus::Executing,
+    });
+    let enc = synco_ai_runtime_worker::transcript::encode_messages(&ck, SID, &[a]).unwrap();
+    api.with(|st| {
+        st.messages = enc;
+        st.status = "running".into();
+        st.lease_epoch = 5;
+        // Pire cas : un manifeste qui le déclare non mutant (sans `mayMutate` lu).
+        let mut tools = manifest();
+        tools.as_array_mut().unwrap().push(json!({ "name": "spawn_subagent", "description": "d", "category": "server",
+            "mutating": false, "interactive": false, "parameters": { "type": "object" } }));
+        st.tools = tools;
+    });
+    llm.push(Script::ok(sse_text(&["Je vérifie l'état avant de relancer."], (10, 3))));
+    let (peer, _t) = spawn_worker(&api, &llm, init(5), default_keys(false));
+    assert_eq!(peer.wait_done().await, DoneReason::Idle);
+    api.with(|st| {
+        assert!(st.tool_runs.is_empty(), "spawn_subagent jamais relancé : {:?}", st.tool_runs);
+        assert!(
+            st.events.contains(&json!({ "type": "tool_unknown_outcome", "code": "spawn_subagent" })),
+            "{:?}",
+            st.events
+        );
+    });
+    let msgs = api.clear_messages();
+    assert_eq!(msgs[0]["toolCalls"][0]["status"], "error");
+    assert_eq!(msgs[1]["toolResult"]["error"], "unknown_outcome");
+}

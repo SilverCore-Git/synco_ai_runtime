@@ -221,6 +221,9 @@ pub struct LeaseFeatures {
     /// `isFeatureAllowed(web_access)` autorisé **et** activé (12 §11.2).
     #[serde(default)]
     pub web_allowed: bool,
+    /// `isFeatureAllowed(subagents)` (12 §11.1, PC146) : absent = refusé (fermé par défaut, L17-sub-rt).
+    #[serde(default)]
+    pub subagents_allowed: bool,
 }
 
 /// `GET /conversations/:sessionId` (seuls les champs que lit le superviseur).
@@ -286,6 +289,28 @@ impl PolicyProvider {
     }
 }
 
+/// `GET /conversations/:sessionId/model-grants` (07 §14, 15 §6.6) : accords non consommés de la conversation et
+/// accords `always` du propriétaire dans l'org. Lecture tolérante ; le superviseur recontrôle fournisseur et modèle.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ModelGrantsResponse {
+    /// Accords.
+    pub grants: Vec<ModelGrant>,
+}
+
+/// Un accord de modèle servi au runtime.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelGrant {
+    /// Identifiant (consommation d'un accord `once`).
+    pub id: String,
+    /// Fournisseur.
+    pub provider: String,
+    /// Modèle.
+    pub model_id: String,
+    /// `once`, `conversation`, `always`.
+    pub scope: String,
+}
+
 /// Plafonds de l'org (abaissables seulement, D6).
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -303,6 +328,9 @@ pub struct OrgLimits {
     /// Délai des attentes `awaiting_confirmation` et durée de vie d'un plan (09 §3) ; absent = 7 j.
     #[serde(default)]
     pub confirmation_timeout_secs: Option<u64>,
+    /// Enfants par tour (`maxSubagentsPerTurn`, 15 §2.5, 09 §2) : 0 = désactivé ; absent = 8 ; borné par le runtime.
+    #[serde(default)]
+    pub max_subagents_per_turn: Option<u64>,
 }
 
 /// Politique runtime de l'org.

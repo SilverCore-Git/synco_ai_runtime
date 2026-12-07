@@ -614,6 +614,10 @@ fn admit(ctx: &RouteCtx, body_len: usize) -> Result<(), &'static str> {
     {
         return Err("proxy_token_budget");
     }
+    // Compteurs partagés (15 §2.5, §6.8) : budget de la conversation (parent et enfants), quota d'un enfant.
+    for m in &ctx.route.meters {
+        m.admit(estimate)?;
+    }
     if !q.bucket.take(now) {
         return Err("proxy_rate_limited");
     }
@@ -630,6 +634,9 @@ fn charge(ctx: &RouteCtx, tokens: u64) {
     q.turn.tokens = q.turn.tokens.saturating_add(tokens);
     q.tokens_total = q.tokens_total.saturating_add(tokens);
     drop(q);
+    for m in &ctx.route.meters {
+        m.charge(tokens);
+    }
     let mut rt = lock(&ctx.proxy.runtime);
     rt.hour.tokens = rt.hour.tokens.saturating_add(tokens);
 }

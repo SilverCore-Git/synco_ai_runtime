@@ -87,6 +87,8 @@ fn init() -> Init {
         web: None,
         cdn_relay: false,
         delegation_id: None,
+        role: None,
+        child: None,
     }
 }
 
@@ -184,6 +186,7 @@ async fn mode_insecure_processus_separe() {
         llm: None,
         web: None,
         cdn: None,
+        child: false,
     };
     let args = synco_ai_runtime::sandbox::ChildArgs { payload: "worker".into(), ..Default::default() };
     let started = Instant::now();
@@ -349,6 +352,7 @@ async fn mandataire_llm_injecte_la_cle() {
             base_url: base.clone(),
             budget: LlmBudget::default(),
             allowed_models: vec!["m".to_owned()].into(),
+            meters: Vec::new(),
         })
     };
     let args = |m: &str, p: &str| vec![m.to_owned(), p.to_owned(), "Bearer forge-par-le-worker".to_owned()];
@@ -416,6 +420,7 @@ async fn proxy_web_joint_depuis_le_bac_a_sable() {
         base_url: "https://api.example.com/v1".into(),
         budget: LlmBudget::default(),
         allowed_models: Vec::new().into(),
+        meters: Vec::new(),
     });
     let case = |route: Option<WebRoute>| {
         let l = &l;
@@ -475,6 +480,7 @@ async fn relais_cdn_joint_depuis_le_bac_a_sable() {
         base_url: "https://api.example.com/v1".into(),
         budget: LlmBudget::default(),
         allowed_models: Vec::new().into(),
+        meters: Vec::new(),
     });
     let case = |route: Option<CdnRoute>| {
         let l = &l;
@@ -560,6 +566,7 @@ async fn vrai_worker_et_cout() {
         llm: None,
         web: None,
         cdn: None,
+        child: false,
     };
     let mut spawned = l.spawn(spec).await.unwrap();
     pipe::write_json(&mut spawned.io, &SupervisorMsg::Init(Box::new(init()))).await.unwrap();
@@ -581,6 +588,7 @@ async fn lancement_refuse_sans_reste() {
         base_url: "http://evil.example.com/v1".into(),
         budget: LlmBudget::default(),
         allowed_models: Vec::new().into(),
+        meters: Vec::new(),
     };
     let args = synco_ai_runtime::sandbox::ChildArgs { payload: "worker".into(), ..Default::default() };
     let err = l.spawn_child(args, &limits(), Some(route), vec![]).await.unwrap_err();
@@ -608,4 +616,49 @@ async fn descripteur_herite_refuse() {
     let args = synco_ai_runtime::sandbox::ChildArgs { payload: "probe".into(), ..Default::default() };
     let mut w = l.spawn_child(args, &limits(), None, vec![]).await.unwrap();
     assert_eq!(tokio::time::timeout(Duration::from_secs(10), w.process.wait()).await.unwrap(), WorkerExit::Exited(0));
+}
+
+/// L17-sub-rt (10 §5) : un worker **enfant** vit dans un cgroup frère `c-<n>-<pid>` (jamais sous celui du parent) aux
+/// plafonds serrés (256 Mio, 32 processus) ; son OOM ne tue ni son parent ni un témoin.
+#[tokio::test]
+#[ignore = "noyau : espaces de noms, cgroup délégué (tests/sandbox-host.sh)"]
+async fn oom_d_un_enfant_n_atteint_ni_le_parent_ni_un_temoin() {
+    use synco_ai_runtime::children::{CHILD_CPU_PERCENT, CHILD_MEMORY_BYTES, CHILD_PIDS};
+    let run = run_dir();
+    let l = launcher(&run, Mode::Sandboxed, no_proxy()).await;
+    let echo = || synco_ai_runtime::sandbox::ChildArgs { payload: "echo".into(), ..Default::default() };
+    let mut parent = l.spawn_child(echo(), &limits(), None, vec![]).await.unwrap();
+    let mut witness = l.spawn_child(echo(), &limits(), None, vec![]).await.unwrap();
+    ping(&mut parent.io).await;
+    ping(&mut witness.io).await;
+    let child_limits = ResourceLimits {
+        memory_max_bytes: CHILD_MEMORY_BYTES,
+        cpu_max_percent: CHILD_CPU_PERCENT,
+        pids_max: CHILD_PIDS,
+    };
+    let args = synco_ai_runtime::sandbox::ChildArgs {
+        payload: "selftest".into(),
+        test: Some("oom".into()),
+        test_args: vec!["2048".into()],
+        ..Default::default()
+    };
+    let mut child = l.spawn_routes(args, &child_limits, (None, None, None), vec![], true).await.unwrap();
+    let cg = child.process.cgroup_path().unwrap().to_owned();
+    let parent_cg = parent.process.cgroup_path().unwrap().to_owned();
+    assert!(cg.file_name().unwrap().to_str().unwrap().starts_with("c-"), "{cg:?}");
+    assert_eq!(cg.parent(), parent_cg.parent(), "cgroup frère, pas sous celui du parent");
+    let read = |f: &str| std::fs::read_to_string(cg.join(f)).unwrap().trim().to_owned();
+    assert_eq!(read("memory.max"), (256u64 << 20).to_string());
+    assert_eq!(read("pids.max"), "32");
+    assert_eq!(read("memory.swap.max"), "0");
+    let mut sink = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(120), child.io.read_to_end(&mut sink)).await;
+    let exit = tokio::time::timeout(Duration::from_secs(30), child.process.wait()).await.unwrap();
+    assert_eq!(exit, WorkerExit::Signaled(libc::SIGKILL), "OOM de l'enfant");
+    ping(&mut parent.io).await;
+    ping(&mut witness.io).await;
+    for mut w in [parent, witness] {
+        w.process.kill();
+        assert_eq!(w.process.wait().await, WorkerExit::Signaled(libc::SIGKILL));
+    }
 }

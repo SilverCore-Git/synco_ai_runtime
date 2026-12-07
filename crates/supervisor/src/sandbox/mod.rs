@@ -245,13 +245,27 @@ impl SandboxLauncher {
     /// est donné, que le relais est branché et qu'une route LLM existe.
     pub async fn spawn_child_with_routes(
         &self,
-        mut args: ChildArgs,
+        args: ChildArgs,
         limits: &ResourceLimits,
         llm: Option<LlmRoute>,
         web: Option<WebRoute>,
         cdn: Option<CdnRoute>,
         extra_without: Vec<Layer>,
     ) -> Result<RawWorker, LaunchError> {
+        self.spawn_routes(args, limits, (llm, web, cdn), extra_without, false).await
+    }
+
+    /// Comme [`Self::spawn_child_with_routes`] ; `child_worker` : worker enfant d'un sous-agent, dans un cgroup frère
+    /// `c-<n>-<pid>` (15 §2.3, 10 §5).
+    pub async fn spawn_routes(
+        &self,
+        mut args: ChildArgs,
+        limits: &ResourceLimits,
+        routes: (Option<LlmRoute>, Option<WebRoute>, Option<CdnRoute>),
+        extra_without: Vec<Layer>,
+        child_worker: bool,
+    ) -> Result<RawWorker, LaunchError> {
+        let (llm, web, cdn) = routes;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let name = format!("{id}-{}", std::process::id());
         let dir = self.run_dir.join(format!("w-{name}"));
@@ -325,7 +339,7 @@ impl SandboxLauncher {
             let _ = std::fs::remove_dir_all(dir);
         };
         let cgroup = match &self.cgroups {
-            Some(tree) => match tree.create(&name, limits) {
+            Some(tree) => match tree.create_for(&name, limits, child_worker) {
                 Ok(c) => Some(c),
                 Err(code) => {
                     abort_tasks(&proxy_task, &web_task, &cdn_task);
@@ -576,8 +590,8 @@ impl WorkerLauncher for SandboxLauncher {
     fn spawn(&self, spec: WorkerSpec) -> BoxFuture<'_, Result<SpawnedWorker, LaunchError>> {
         Box::pin(async move {
             let args = ChildArgs { payload: "worker".into(), ..ChildArgs::default() };
-            let w =
-                self.spawn_child_with_routes(args, &spec.resources, spec.llm, spec.web, spec.cdn, Vec::new()).await?;
+            let routes = (spec.llm, spec.web, spec.cdn);
+            let w = self.spawn_routes(args, &spec.resources, routes, Vec::new(), spec.child).await?;
             Ok(SpawnedWorker { io: Box::new(w.io), process: Box::new(w.process) })
         })
     }

@@ -81,7 +81,9 @@ pub async fn launch(rt: &Arc<Runtime>, session_id: &str) -> Result<(), &'static 
         if st.convs.get(session_id).is_some_and(|c| c.worker.is_active()) {
             return Err("already_running");
         }
-        if st.active_workers() >= rt.config.limits.max_workers {
+        // Les enfants occupent des places du plafond global (au plus la moitié, 15 §2.5).
+        if st.active_workers().saturating_add(crate::children::lock(rt).running_total()) >= rt.config.limits.max_workers
+        {
             return Err("runtime_full");
         }
         if st.active_workers_of(&auth.user_id) >= rt.config.limits.max_workers_per_user {
@@ -150,6 +152,7 @@ pub async fn launch(rt: &Arc<Runtime>, session_id: &str) -> Result<(), &'static 
         web: None,
         cdn: None,
         llm,
+        child: false,
     };
     // Ensemble de modèles partagé avec le mandataire : suit `llm-policy` tant que le worker vit (15 §6.7).
     let models = spec.llm.as_ref().map(|r| (r.provider.clone(), r.allowed_models.clone()));
@@ -177,6 +180,8 @@ pub async fn launch(rt: &Arc<Runtime>, session_id: &str) -> Result<(), &'static 
         }),
         ..spec
     };
+    // Route du parent (fournisseur, URL, compteur de la conversation) : reprise par ses enfants (15 §2.5, §6.7).
+    let parent_route = spec.llm.clone();
     let spawned = match rt.launcher.spawn(spec).await {
         Ok(s) => s,
         Err(e) => {
@@ -212,6 +217,25 @@ pub async fn launch(rt: &Arc<Runtime>, session_id: &str) -> Result<(), &'static 
             signed_messages: 0,
             signed_references: Default::default(),
         }));
+        // Sous-agents (15 §2.5) : politique `subagents` du bail, `maxSubagentsPerTurn` de l'org (absent = 8).
+        let max_per_turn = st.policy.as_ref().and_then(|p| p.runtime.limits.max_subagents_per_turn).unwrap_or(8);
+        crate::children::register_parent(
+            rt,
+            session_id,
+            crate::children::ParentInfo {
+                epoch: lease.lease_epoch,
+                user_id: user_id.clone(),
+                auth_id: auth_id.clone(),
+                tx: tx.clone(),
+                init: init.clone(),
+                route: parent_route,
+                subagents_allowed: lease.features.subagents_allowed,
+                web_allowed: lease.features.web_allowed,
+                granted_at,
+                cdn,
+                max_per_turn,
+            },
+        );
     }
     tracing::info!(code = "worker_launched", launcher = rt.launcher.name(), epoch = lease.lease_epoch, "worker lancé");
     let rt2 = Arc::clone(rt);
@@ -222,7 +246,7 @@ pub async fn launch(rt: &Arc<Runtime>, session_id: &str) -> Result<(), &'static 
     Ok(())
 }
 
-async fn writer(mut wr: WriteHalf<Box<dyn WorkerIo>>, mut rx: mpsc::Receiver<ToWorker>) {
+pub(crate) async fn writer(mut wr: WriteHalf<Box<dyn WorkerIo>>, mut rx: mpsc::Receiver<ToWorker>) {
     while let Some(msg) = rx.recv().await {
         let res = match msg {
             ToWorker::Json(m) => pipe::write_json(&mut wr, &m).await,
@@ -807,7 +831,7 @@ async fn drive(
                         done = true;
                     }
                     Ok(Incoming::Msg(m)) => {
-                        if let Err(code) = on_worker_msg(&rt, &run_id, &session, &user_id, &auth_id, &tx, m).await {
+                        if let Err(code) = on_worker_msg(&rt, &run_id, (&session, lease_epoch), &user_id, &auth_id, &tx, m).await {
                             // Incident de sécurité ou violation du protocole : le worker est tué.
                             tracing::error!(code, "worker tué (violation du protocole)");
                             rt.state.lock().await.alert(now_secs(), code);
@@ -851,6 +875,8 @@ async fn drive(
         }
     };
     writer_task.abort();
+    // 08 §5.1 règle 4 : aucun enfant ne survit à son parent (fin, plantage, perte du bail, arrêt).
+    crate::children::parent_gone(&rt, &session, lease_epoch).await;
     let clean = done && exit.is_clean();
     rt.history.end_run(&run_id, exit, !clean && !rt.is_shutting_down(), now_secs());
     {
@@ -870,7 +896,7 @@ async fn drive(
 }
 
 /// `init` → `ready` (≤ 10 s) → clés → `start`.
-async fn handshake(
+pub(crate) async fn handshake(
     rd: &mut ReadHalf<Box<dyn WorkerIo>>,
     tx: &mpsc::Sender<ToWorker>,
     init: pipe::Init,
@@ -895,7 +921,7 @@ async fn handshake(
 async fn on_worker_msg(
     rt: &Arc<Runtime>,
     run_id: &str,
-    session: &str,
+    (session, epoch): (&str, u64),
     user_id: &str,
     auth_id: &str,
     tx: &mpsc::Sender<ToWorker>,
@@ -946,6 +972,7 @@ async fn on_worker_msg(
         }
         WorkerMsg::Status(s) => {
             rt.history.on_status(run_id, &s.status, s.reason.as_deref(), now_secs());
+            crate::children::on_parent_status(rt, session, &s.status);
             let mut st = rt.state.lock().await;
             if let Some(conv) = st.convs.get_mut(session)
                 && s.status.len() <= 32
@@ -1012,6 +1039,10 @@ async fn on_worker_msg(
             }
         }
         WorkerMsg::Ready(_) => return Err("worker_unexpected_ready"),
+        // Sous-agents (15 §2, 06 §4) : seul un parent lance ou arrête un enfant ; il n'émet jamais de `child_output`.
+        WorkerMsg::ChildSpawn(m) => crate::children::on_spawn(rt, session, epoch, m),
+        WorkerMsg::ChildCancel(c) => crate::children::cancel(rt, session, epoch, &c.child_id),
+        WorkerMsg::ChildOutput(_) => return Err("worker_unexpected_child_output"),
         WorkerMsg::Done(_) => {}
     }
     Ok(())

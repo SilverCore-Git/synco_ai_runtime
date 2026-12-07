@@ -61,6 +61,7 @@ fn serve(proxy: &Arc<LlmProxy>, base: &str, budget: LlmBudget) -> Served {
         base_url: base.into(),
         budget,
         allowed_models: vec![MODEL.to_owned()].into(),
+        meters: Vec::new(),
     };
     let task = proxy.serve(listener, route).unwrap();
     Served { _dir: dir, socket, _task: task }
@@ -325,6 +326,7 @@ async fn ensemble_autorise_du_worker_et_liste_des_modeles() {
         base_url: base.clone(),
         budget: LlmBudget::default(),
         allowed_models: vec!["seul-autorise".to_owned()].into(),
+        meters: Vec::new(),
     };
     let _task = proxy.serve(listener, route).unwrap();
     // Le modèle principal du parent n'est pas dans l'ensemble de cet enfant.
@@ -348,6 +350,7 @@ async fn ensemble_vide_refuse_tout() {
         base_url: base,
         budget: LlmBudget::default(),
         allowed_models: Vec::new().into(),
+        meters: Vec::new(),
     };
     let _task = proxy.serve(listener, route).unwrap();
     assert!(simple(&socket, "POST", "/chat/completions", CHAT).await.contains("proxy_model_forbidden"));
@@ -369,6 +372,7 @@ async fn ensemble_autorise_mis_a_jour_en_cours_de_route() {
         base_url: base,
         budget: LlmBudget::default(),
         allowed_models: models.clone(),
+        meters: Vec::new(),
     };
     let _task = proxy.serve(listener, route).unwrap();
     let strong = r#"{"model":"m-strong"}"#;
@@ -423,6 +427,7 @@ fn serve_anthropic(base: &str, key: Option<&str>, budget: LlmBudget) -> (Served,
         base_url: base.into(),
         budget,
         allowed_models: vec![MODEL.to_owned()].into(),
+        meters: Vec::new(),
     };
     let task = proxy.serve(listener, route).unwrap();
     (Served { _dir: dir, socket, _task: task }, proxy)
@@ -511,6 +516,7 @@ async fn anthropic_hote_impose() {
             base_url: base.into(),
             budget: LlmBudget::default(),
             allowed_models: vec![MODEL.to_owned()].into(),
+            meters: Vec::new(),
         };
         assert!(proxy.serve(listener, route).is_err(), "{base}");
     }
@@ -560,4 +566,52 @@ async fn outils_serveur_et_champs_externes_refuses() {
     assert_eq!(*calls.lock().unwrap(), 0);
     let ok = r#"{"model":"m-main","max_tokens":4096,"tools":[{"type":"function","function":{"name":"x"}}]}"#;
     assert_eq!(status(&simple(&srv.socket, "POST", "/chat/completions", ok).await), "200");
+}
+
+/// Invariant 15 §8 (L17-sub-rt, G5) : les tokens d'un enfant sont imputés au budget du parent (compteur de la
+/// conversation partagé entre les routes), et le quota propre de l'enfant (100 000) l'arrête sans toucher au parent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn budget_partage_entre_parent_et_enfant() {
+    use synco_ai_runtime::launcher::TokenMeter;
+    let (base, calls) = provider(Some(400)).await;
+    let proxy = LlmProxy::new(BTreeMap::new(), Default::default()).unwrap();
+    // Budgets propres larges : seul le compteur partagé peut refuser.
+    let budget = LlmBudget { max_output_tokens_per_call: 10, ..LlmBudget::default() };
+    let conversation = TokenMeter::new("proxy_token_budget", 700, 700, 1_800);
+    let child_quota = TokenMeter::new("proxy_child_token_budget", 500, 500, 600);
+    let served = |meters: Vec<TokenMeter>| {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("llm.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let route = LlmRoute {
+            provider: "openai".into(),
+            base_url: base.clone(),
+            budget,
+            allowed_models: vec![MODEL.to_owned()].into(),
+            meters,
+        };
+        let task = proxy.serve(listener, route).unwrap();
+        Served { _dir: dir, socket, _task: task }
+    };
+    let parent = served(vec![conversation.clone()]);
+    let child = served(vec![conversation.clone(), child_quota.clone()]);
+    assert!(simple(&parent.socket, "POST", "/chat/completions", CHAT).await.starts_with("HTTP/1.1 200"));
+    assert!(simple(&child.socket, "POST", "/chat/completions", CHAT).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(conversation.total(), 800, "tokens de l'enfant imputés à la conversation du parent");
+    assert_eq!(child_quota.total(), 400);
+    // Le parent n'a dépensé que 400 tokens sur son budget propre, mais la conversation est épuisée.
+    let r = simple(&parent.socket, "POST", "/chat/completions", CHAT).await;
+    assert!(r.starts_with("HTTP/1.1 429") && r.contains("proxy_token_budget"), "{r}");
+    assert!(conversation.exhausted(), "le superviseur arrête les enfants de cette conversation");
+    let r = simple(&child.socket, "POST", "/chat/completions", CHAT).await;
+    assert!(r.starts_with("HTTP/1.1 429"), "{r}");
+    assert_eq!(*calls.lock().unwrap(), 2, "aucun appel au fournisseur une fois le budget épuisé");
+    // Quota propre d'un enfant : un second enfant de la même conversation, compteur neuf, est arrêté par le sien.
+    let other_conv = TokenMeter::new("proxy_token_budget", 100_000, 100_000, 1_800);
+    let small = TokenMeter::new("proxy_child_token_budget", 300, 300, 600);
+    let child2 = served(vec![other_conv.clone(), small.clone()]);
+    assert!(simple(&child2.socket, "POST", "/chat/completions", CHAT).await.starts_with("HTTP/1.1 200"));
+    let r = simple(&child2.socket, "POST", "/chat/completions", CHAT).await;
+    assert!(r.contains("proxy_child_token_budget"), "{r}");
+    assert!(small.exhausted() && !other_conv.exhausted());
 }

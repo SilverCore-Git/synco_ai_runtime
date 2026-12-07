@@ -1819,3 +1819,52 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   worker (`org_config.rs`, métadonnée `config` pour le refus au dépôt), vecteurs `org-config-kinds.json` et
   `secret-paste-cases.json`, copie du prompt. `cargo test --workspace` 494/0 (deux tests d'intégration du
   superviseur instables sous charge au premier passage, verts au second).
+### L17-sub-rt-1 — sous-agents, côté superviseur, 2026-12-02
+
+- **Protocole** (`pipe.rs`) : `child_spawn`, `child_cancel`, `child_output` (worker → superviseur), `child_event`
+  (superviseur → parent), `init.role` / `init.child` (`ChildInit` : profil, tâche, `refs`, plafonds, palier, modèles
+  autorisés). `tier` du parent refusé (désérialisation stricte). Le worker ignore encore `child_event` (L17-sub-rt-2).
+- **Superviseur** (`children.rs`, nouveau) : enfant = worker distinct, cgroup frère `c-<n>-<pid>` (256 Mio, 32
+  processus, 1 CPU) ; clés = délégation du propriétaire ∩ `thread:` / `space:` des `refs`, jamais `conv` ; outils =
+  manifeste du parent ∩ profil (exclusions de 15 §2.4, jamais `ask`, `deny` ni sensible) ; règle des deux vérifiée
+  au lancement (`child_two_rule`) ; liste fermée de 06 §4.4 (formes exactes seulement), enfant tué sinon
+  (`child_route_forbidden`, `child_forbidden`, incident journalisé) ; 10 outils `auto` mutants (`child_action_limit`) ;
+  3 simultanés par conversation, 8 par tour (`maxSubagentsPerTurn`), la moitié des places du runtime, file équitable
+  par utilisateur ; 600 s ; résultat 16 Kio, `proposals` ≤ 20 / 64 Kio ; en-tête neutre (profil, modèle, palier,
+  outils, actions `auto`, `refs` lues, tokens, état). Un enfant ne survit pas à son parent ; rien n'est relancé.
+- **Budget** (`launcher.rs` `TokenMeter`, `proxy.rs`) : compteur de tokens de la conversation partagé entre la route
+  du parent et celles de ses enfants, plus 100 000 par enfant (`proxy_child_token_budget`) ; compteur épuisé →
+  enfant arrêté (`budget_exceeded`).
+- **Modèle** : routeur du superviseur (`model_router`) sur les paliers du fournisseur de la conversation ; autre
+  fournisseur ou modèle seulement si l'accord est lu dans `GET …/model-grants` (filtre de l'API recontrôlé), `once`
+  consommé par `POST …/consume` ; sinon `model_grant_required` sans lancement ; hors liste de l'admin ou non configuré
+  dans le runtime → `model_not_allowed`. Route de l'enfant liée au seul modèle autorisé.
+- **Politique** : `features.subagentsAllowed` du bail (absent = refusé) et `runtime.limits.maxSubagentsPerTurn`
+  (`api.rs`, lecture tolérante). **L'API ne renvoie pas encore `subagentsAllowed`** : tant qu'elle ne le fait pas,
+  tout `child_spawn` reçoit `subagent_limit` (fermé par défaut, PC146).
+- **Écarts** : `POST /e2ee/files/:id/download` (06 §4.4 écrit `GET`, la route réelle est `POST`) ; un salon d'un
+  espace en `refs` n'est **pas** couvert (le superviseur ne connaît pas l'appartenance salon → espace) : seuls les
+  `thread:` explicites ouvrent `…/threads/:id/messages` et une clé de salon ; `GET /e2ee/messages/:id` et le ticket de
+  fichier sont admis puis filtrés sur la réponse (`threadId`, `workspaceId` dans les `refs`, sinon `403
+  key_not_delegated`) ; un enfant qui émet un `event` est tué (il n'a pas `CK`). Plafond `strong` non tenu ici
+  (mandataire, L17-model+byok).
+- **Worker** : `spawn_subagent` resté `executing` toujours repris en `unknown_outcome` (G6), quel que soit le manifeste.
+- **Tests** : unitaires `children::tests` (9), `tests/proxy.rs` (budget partagé), `tests/integration.rs` (7 : init,
+  clés, manifeste, liste fermée, outils `auto`, file et fin du parent, budget, accords, politique), `tests/crash.rs`
+  (G6), `tests/sandbox.rs` (hôte : OOM d'un enfant). Chaque invariant vérifié par mutation.
+
+### L17-sub-rt-1 (relecture de sécurité) — correctifs du superviseur des sous-agents, 2026-12-07
+
+- **Outils** : l'enfant ne reçoit que des outils de politique effective `auto`, jamais un outil sensible ; un outil
+  non mutant en `ask` et `web_search` / `web_fetch` en `ask` sont exclus ; le socket `web` n'est monté que si un
+  outil web `auto` reste. `find_tools` est permis au profil `synco` (15 §2.4), sa réponse filtrée aux outils remis.
+- **Évènements** : `done` / `failed` partent par `send().await` (borné à 30 s), jamais perdus derrière les `delta`.
+- **`usage`** : tiré du `TokenMeter` propre de l'enfant (comme `header.tokens`) ; les `metrics` déclarées ne servent
+  qu'à répartir entrée et sortie.
+- **Accords** : `once` consommé en dernier, juste avant la mise en file ; `child_cancel` pendant la préparation
+  marqué et vérifié avant toute consommation ; ensemble de modèles de l'enfant réaligné sur `llm-policy` à chaque
+  relecture, accord réutilisable relu dans l'API (relecture de la politique et toutes les 60 s), retrait définitif.
+- **File** : `Queued` porte l'époque du parent (entrée d'une autre époque jetée) ; attente bornée à la durée d'un
+  tour du parent (≤ 600 s), puis `failed` / `child_queue_timeout`.
+- **Compte par tour** : remis à zéro seulement à la fin réelle du tour (`idle`, `failed`, `cancelled`), jamais sur
+  `awaiting_*` (lecture stricte).

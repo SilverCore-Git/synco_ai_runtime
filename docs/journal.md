@@ -1868,3 +1868,46 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   tour du parent (≤ 600 s), puis `failed` / `child_queue_timeout`.
 - **Compte par tour** : remis à zéro seulement à la fin réelle du tour (`idle`, `failed`, `cancelled`), jamais sur
   `awaiting_*` (lecture stricte).
+
+### L17-sub-rt-2 — sous-agents, côté worker, 2026-12-07
+
+- **Enfant** (`crates/worker/src/agent/child.rs`, `role: "child"`) : boucle courte sans `CK`, historique ni bail ;
+  prompt d'enfant (`subagent_<profil>`), message de départ = tâche + `refs` (+ `input` enveloppé `untrusted`) ;
+  deltas par paquets de 2 Kio (`child_output delta`, jamais le raisonnement), **un seul** `child_output final`
+  (borné à `maxResultBytes`), `metrics` après chaque appel ; jamais `event`, `status`, `need_key`, `inbox_ack`,
+  `snapshot`, `sign_message`, trame `0x02` ni `child_spawn`. Fin d'étapes : résultat partiel + mention ; erreur du
+  fournisseur après nouveaux essais : pas de `final` (le superviseur rend `failed`).
+- **Défense en profondeur** : outils = manifeste ∩ politique remise `auto` ∩ politique effective `auto` (ni `ask`,
+  `deny`, sensible, interactif, d'appareil, exclu, `mayMutate`) → `tool_not_allowed_for_subagent` sans requête ;
+  liste fermée **avant l'envoi** (`api::ChildScope`, copie de `children::route_verdict`) : ressource hors `refs`
+  → `403 key_not_delegated` local (salon hors `refs`, `/e2ee/messages/:id` sans `thread:`, fichier sans `cdn` ni
+  `space:`, index d'un espace hors `refs`), autre route → `child_route_forbidden` local ; corps d'`execute`
+  exactement `{ leaseEpoch, args }`, une partie (sinon `child_body_too_large`), identifiant de la `signed_request`
+  = identifiant de l'appel d'outil (`Link::request_as`) ; 10 outils `auto` mutants (`child_action_limit`) ;
+  `find_tools` borné à ses outils.
+- **`propose_actions` de l'enfant** (profil `synco`, mandat présent) : validé par `plan::propose` (schéma ouvert
+  pour un `server.call` vers un outil qu'il n'a pas : il n'a pas le manifeste du parent), 20 actions au plus,
+  joint au `final` (`proposals`) ; rien n'est déposé.
+- **Parent** (`agent/subagent.rs`) : `spawn_subagent` offert seulement s'il est au manifeste (politique `subagents`,
+  filtrée par l'API) ; arguments stricts (`tools/agent/spawn.rs`, `tier` refusé), 8 par tour (`subagent_limit`),
+  profil `web` : garde de fuite sur la tâche (refus `web_guard_refused`, pas de confirmation) ; écriture anticipée
+  `executing` puis `child_spawn` ; `child_event` → trames `subagent` et `usage` (`childId`, `model`, `tier`,
+  tokens imputés au tour) ; résultat `{ childId, state, header, result, proposals? }` enveloppé
+  `<untrusted source="subagent:<profil>:<childId>">` ; `proposals` revalidées avec le manifeste, la politique et
+  les faits du parent (sinon `proposalsRejected`) ; « Arrêter » → `child_cancel` puis attente bornée (35 s) ;
+  `shutdown` → appel laissé `executing` (repris en `unknown_outcome`, G6). `usage` du parent : `model`, `tier: main`.
+- **Trame `subagent`, AAD** (précision de 05 §5.3) : `title` chiffré sous le champ `title`, `delta` sous
+  `ws:text:<epoch>:<seq>` de la trame, avec le **`toolCallId`** comme `messageId` de l'AAD (jamais celui d'un
+  message de l'historique : une trame détournée ne passe pas pour du texte de l'agent). À reprendre par L17-sub-app.
+- **Accords de modèle** : l'API rend `sessionId` / `userId` ; `usable_grants` les recompare (échec fermé : accord
+  sans `userId` refusé, `always` lié à une conversation refusé).
+- **Écarts** : le parent n'exécute qu'un appel d'outil par étape (comme avant) : ses enfants tournent **l'un après
+  l'autre**, le plafond de 3 simultanés n'est atteint que par plusieurs conversations ; `request_model_access`
+  n'est pas branché (un `model_grant_required` rend une erreur avec note, la carte reste à faire) ; fichiers touchés
+  hors §10 : `link.rs`, `api.rs`, `events.rs`, `tools/mod.rs` (`server_outcome`, `may_mutate`), `plan.rs` (test).
+- **Tests** : `tests/subagents.rs` (6 : hypothèses 1 à 5, trames, usage, enveloppe), unitaires `api::tests`,
+  `agent::child::tests`, `tools::agent::spawn::tests`, `children::tests::accords_de_modele` (portée),
+  `children::tests::le_worker_enfant_n_emet_jamais_une_route_tuee` ; chaque hypothèse vérifiée par mutation.
+  `cargo test --workspace` 599/0 ; `sandbox-host.sh` 14/0 + `aller_retour_avec_bac_a_sable` vert.
+- **Non vérifié** : un enfant réel lancé par le superviseur réel de bout en bout (les tests d'intégration du
+  superviseur utilisent le bouchon ; le contrat est couvert des deux côtés séparément) ; appel réel à un fournisseur.

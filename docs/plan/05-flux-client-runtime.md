@@ -163,6 +163,10 @@ autres ; émises par le worker **parent** (un enfant n'a pas `CK` et n'émet rie
 | `steps` | `messageId`, `toolCallId` (de `update_steps`), `done`, `total` (entiers, clair), `steps` (chiffré sous `CK` avec la **même AAD que les arguments** de l'appel `update_steps` (`tool_call_arguments:<toolCallId>`, `messageId` de la trame) ; le clair est ces arguments, la liste de 15 §1.3 est sous `steps`) | Liste d'étapes réécrite. `done`/`total` en clair ne quittent jamais le flux direct (l'API ne les voit pas, 15 §1.3) ; le dock affiche « étape 3/7 » sans déchiffrer |
 | `subagent` | `messageId`, `toolCallId` (du `spawn_subagent`), `childId`, `profile` (`synco` \| `web` \| `analyst`), `state` (`queued` \| `running` \| `done` \| `failed` \| `cancelled` \| `budget_exceeded` \| `timeout`), `model`, `tier` (`light` \| `main` \| `strong`), `title` (chiffré), `delta?` (chiffré), `actions?` (entier : outils `auto` exécutés), `tokens?` (entier) | État et flux direct d'un sous-agent (carte « Sous-tâche »). Le parent chiffre sous `CK` le texte reçu en clair de l'enfant par le superviseur (06 §3.4) ; rien n'est écrit dans l'historique avant le résultat (15 §2.6) |
 
+**Précisé par L17-sub-rt-2 (2026-12-07)** : dans `subagent`, `title` est chiffré sous le champ `title` et `delta`
+sous `ws:text:<epoch>:<seq>` de la trame, l'un et l'autre avec le **`toolCallId`** comme `messageId` de l'AAD (jamais
+l'identifiant d'un message de l'historique).
+
 `usage` gagne `model?` (chaîne ≤ 512), `tier?` (`light` \| `main` \| `strong`) et `childId?` (appel fait
 pour un enfant ; ses tokens sont imputés à la conversation, 15 §6.8). Champs absents (runtime ancien) :
 modèle de la conversation, palier `main`, parent.

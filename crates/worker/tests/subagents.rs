@@ -392,3 +392,49 @@ async fn parent_revalide_les_propositions_de_l_enfant() {
     // Rien n'est déposé : aucune ligne de plan, aucun outil exécuté par le parent.
     api.with(|st| assert!(st.plans.is_empty() && st.tool_runs.is_empty()));
 }
+
+/// Garde de fuite d'un enfant `web` (10 §4.4, 15 §2.3) : une tâche qui reprend un passage lu (ici `get_message`) ou
+/// un titre qui contient le nom d'un membre est refusée (`web_guard_refused`, sans confirmation) et ne produit aucun
+/// `child_spawn` ; une tâche neutre part (témoin).
+#[tokio::test]
+async fn enfant_web_garde_de_fuite_sur_la_tache_et_le_titre() {
+    let api = FakeApi::new();
+    let llm = FakeLlm::start();
+    let secret = "Le budget du projet Hélios est gelé jusqu'à la réunion du 12 mars.";
+    api.with(|st| {
+        let mut tools = manifest();
+        let list = tools.as_array_mut().unwrap();
+        list.push(spawn_spec());
+        list.push(json!({ "name": "get_message", "description": "Lire un message.", "category": "server",
+            "mutating": false, "interactive": false, "parameters": { "type": "object" }, "risk": "R0",
+            "defaultPolicy": "auto", "untrusted": "message" }));
+        st.tools = tools;
+        st.tool_data.insert("get_message".into(), json!({ "content": secret }));
+        st.web_names = Some(vec!["Claire Martin".into()]);
+    });
+    let passage = json!({ "profile": "web", "title": "Articles", "refs": [],
+        "task": "Trouve des articles : le budget du projet Hélios est gelé jusqu'à la réunion du 12 mars." });
+    let name =
+        json!({ "profile": "web", "title": "Profil de Claire Martin", "task": "Cherche la météo à Lyon.", "refs": [] });
+    let clean = json!({ "profile": "web", "title": "Météo", "task": "Cherche la météo à Lyon demain.", "refs": [] });
+    llm.push(Script::ok(sse_tool("x1", "get_message", &json!({}), (10, 3))));
+    llm.push(Script::ok(sse_tool("x2", "spawn_subagent", &passage, (10, 3))));
+    llm.push(Script::ok(sse_tool("x3", "spawn_subagent", &name, (10, 3))));
+    llm.push(Script::ok(sse_tool("x4", "spawn_subagent", &clean, (10, 3))));
+    llm.push(Script::ok(sse_text(&["Fini."], (10, 3))));
+    api.deposit_message("u1", "Lis le message puis cherche.");
+    let (peer, _task) = spawn_worker(&api, &llm, init(1), default_keys(false));
+    let spawn = wait_spawn(&peer).await;
+    assert_eq!(
+        (spawn.title.as_str(), spawn.task.as_str()),
+        ("Météo", "Cherche la météo à Lyon demain."),
+        "seule la tâche neutre part"
+    );
+    peer.send(child_event(&spawn.child_id, "done", json!({ "result": "Soleil.", "header": {} }))).await;
+    assert_eq!(peer.wait_done().await, DoneReason::Idle);
+    let spawns = peer.msgs().iter().filter(|m| matches!(m, WorkerMsg::ChildSpawn(_))).count();
+    assert_eq!(spawns, 1, "aucun child_spawn pour une tâche ou un titre qui fuit");
+    let last = llm.requests().last().unwrap().clone();
+    let refused = tool_contents(&last).iter().filter(|c| c.contains("web_guard_refused")).count();
+    assert_eq!(refused, 2, "{:?}", tool_contents(&last));
+}

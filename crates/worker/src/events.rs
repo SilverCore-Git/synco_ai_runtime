@@ -228,7 +228,8 @@ impl Emitter {
     /// Trame `subagent` (05 §5.3, 15 §2.7) : état et flux direct d'un sous-agent, sous l'appel `spawn_subagent`.
     /// `title` et `delta` sont chiffrés sous `CK` avec le `messageId` de l'AAD égal au **`toolCallId`** de l'appel
     /// (jamais celui d'un message de l'historique : une trame détournée ne peut pas passer pour du texte de l'agent) :
-    /// `title` sous le champ `title`, `delta` sous `ws:text:<epoch>:<seq>` de cette trame.
+    /// `title` sous le champ `subagent_title`, `delta` sous `ws:subagent:<epoch>:<seq>` de cette trame (champs dédiés :
+    /// ni un delta de `text`, ni le titre de la conversation ne peuvent passer pour eux, ni l'inverse).
     pub async fn subagent(&mut self, message_id: &str, f: &SubagentFrame<'_>) -> Result<(), EmitError> {
         let seq = self.next();
         let mut ev = json!({
@@ -241,10 +242,10 @@ impl Emitter {
             }
         }
         if let Some(t) = f.title {
-            crate::json_set(&mut ev, "title", json!(self.enc(f.tool_call_id, &FieldName::Title, t)?));
+            crate::json_set(&mut ev, "title", json!(self.enc(f.tool_call_id, &FieldName::SubagentTitle, t)?));
         }
         if let Some(d) = f.delta {
-            let field = FieldName::WsText { epoch: self.epoch, seq };
+            let field = FieldName::WsSubagent { epoch: self.epoch, seq };
             crate::json_set(&mut ev, "delta", json!(self.enc(f.tool_call_id, &field, d)?));
         }
         if let Some(a) = f.actions {

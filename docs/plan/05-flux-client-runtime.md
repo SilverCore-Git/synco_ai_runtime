@@ -83,6 +83,8 @@ champ propres, avec `epoch` et `seq`, pour qu'un delta ne puisse être ni rejou�
 |---|---|---|---|---|
 | `text` | `delta` | id du message assistant | `ws:text:<epoch>:<seq>` | texte |
 | `thinking` | `delta` | id du message assistant | `ws:thinking:<epoch>:<seq>` | texte |
+| `subagent` | `delta` | `toolCallId` du `spawn_subagent` | `ws:subagent:<epoch>:<seq>` | texte |
+| `subagent` | `title` | `toolCallId` du `spawn_subagent` | `subagent_title` | texte |
 | `tool_call` | `args` | id du message assistant | `tool_call_arguments:<toolCallId>` | JSON |
 | `tool_result` | `result` | id du message `tool` | `tool_result` | JSON |
 | `snapshot` | `state` | `__snapshot__` | `snapshot:<epoch>:<seq>` | JSON (§5.2) |
@@ -163,9 +165,11 @@ autres ; émises par le worker **parent** (un enfant n'a pas `CK` et n'émet rie
 | `steps` | `messageId`, `toolCallId` (de `update_steps`), `done`, `total` (entiers, clair), `steps` (chiffré sous `CK` avec la **même AAD que les arguments** de l'appel `update_steps` (`tool_call_arguments:<toolCallId>`, `messageId` de la trame) ; le clair est ces arguments, la liste de 15 §1.3 est sous `steps`) | Liste d'étapes réécrite. `done`/`total` en clair ne quittent jamais le flux direct (l'API ne les voit pas, 15 §1.3) ; le dock affiche « étape 3/7 » sans déchiffrer |
 | `subagent` | `messageId`, `toolCallId` (du `spawn_subagent`), `childId`, `profile` (`synco` \| `web` \| `analyst`), `state` (`queued` \| `running` \| `done` \| `failed` \| `cancelled` \| `budget_exceeded` \| `timeout`), `model`, `tier` (`light` \| `main` \| `strong`), `title` (chiffré), `delta?` (chiffré), `actions?` (entier : outils `auto` exécutés), `tokens?` (entier) | État et flux direct d'un sous-agent (carte « Sous-tâche »). Le parent chiffre sous `CK` le texte reçu en clair de l'enfant par le superviseur (06 §3.4) ; rien n'est écrit dans l'historique avant le résultat (15 §2.6) |
 
-**Précisé par L17-sub-rt-2 (2026-12-07)** : dans `subagent`, `title` est chiffré sous le champ `title` et `delta`
-sous `ws:text:<epoch>:<seq>` de la trame, l'un et l'autre avec le **`toolCallId`** comme `messageId` de l'AAD (jamais
-l'identifiant d'un message de l'historique).
+**Précisé par L17-sub-rt-2 (2026-12-07, champs dédiés après revue)** : dans `subagent`, `title` est chiffré sous le
+champ `subagent_title` et `delta` sous `ws:subagent:<epoch>:<seq>` de la trame, l'un et l'autre avec le
+**`toolCallId`** comme `messageId` de l'AAD (jamais l'identifiant d'un message de l'historique). Champs propres à cette
+trame : un delta de `subagent` ne se déchiffre ni comme un delta de `text` ni l'inverse, un titre de sous-tâche ni
+comme le titre de la conversation (§4).
 
 `usage` gagne `model?` (chaîne ≤ 512), `tier?` (`light` \| `main` \| `strong`) et `childId?` (appel fait
 pour un enfant ; ses tokens sont imputés à la conversation, 15 §6.8). Champs absents (runtime ancien) :

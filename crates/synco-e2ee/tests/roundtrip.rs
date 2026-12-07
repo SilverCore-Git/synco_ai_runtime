@@ -173,6 +173,15 @@ fn champs_de_conversation() {
         session::decrypt_field(&ck, "s1", "m1", "ws:text:2:43", &wire).unwrap_err(),
         Error::FieldAuthenticationFailed
     );
+    // Trame `subagent` (05 §5.3) : champs dédiés, jamais interchangeables avec ceux de `text` ou du titre.
+    let sub = session::encrypt_field(&ck, "s1", "call1", &FieldName::WsSubagent { epoch: 2, seq: 42 }, "x", &mut rng)
+        .unwrap();
+    assert_eq!(session::decrypt_field(&ck, "s1", "call1", "ws:subagent:2:42", &sub).unwrap(), "x");
+    assert!(session::decrypt_field(&ck, "s1", "call1", "ws:text:2:42", &sub).is_err());
+    assert!(session::decrypt_field(&ck, "s1", "m1", "ws:subagent:2:42", &wire).is_err());
+    let title = session::encrypt_field(&ck, "s1", "call1", &FieldName::SubagentTitle, "t", &mut rng).unwrap();
+    assert_eq!(session::decrypt_field(&ck, "s1", "call1", "subagent_title", &title).unwrap(), "t");
+    assert!(session::decrypt_field(&ck, "s1", "call1", "title", &title).is_err());
     assert_eq!(session::decrypt_field(&ck, "s1", "m1", "x", "en clair").unwrap_err(), Error::FieldUnknownVersion);
     assert_eq!(session::decrypt_field_if_encrypted(&ck, "s1", "m1", "x", "en clair").unwrap(), "en clair");
     assert_eq!(

@@ -90,6 +90,16 @@ pub enum FieldName {
     WebGuard,
     /// `attachments` : pièces jointes d'un message utilisateur (15 §3, 05 §6.2).
     Attachments,
+    /// `ws:subagent:<epoch>:<seq>` : `delta` de la trame `subagent` (05 §5.3) ; le `messageId` de l'AAD est le
+    /// `toolCallId` du `spawn_subagent`.
+    WsSubagent {
+        /// Époque du bail.
+        epoch: u64,
+        /// Numéro de séquence.
+        seq: u64,
+    },
+    /// `subagent_title` : `title` de la trame `subagent` (05 §5.3) ; le `messageId` de l'AAD est le `toolCallId`.
+    SubagentTitle,
 }
 
 impl FieldName {
@@ -112,6 +122,8 @@ impl FieldName {
             Self::Title => Ok("title".to_owned()),
             Self::WsText { epoch, seq } => counters("ws:text", *epoch, *seq),
             Self::WsThinking { epoch, seq } => counters("ws:thinking", *epoch, *seq),
+            Self::WsSubagent { epoch, seq } => counters("ws:subagent", *epoch, *seq),
+            Self::SubagentTitle => Ok("subagent_title".to_owned()),
             Self::Snapshot { epoch, seq } => counters("snapshot", *epoch, *seq),
             Self::ErrorDetail { epoch, seq } => counters("error", *epoch, *seq),
             Self::Answer(id) => {

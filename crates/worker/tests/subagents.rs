@@ -349,9 +349,12 @@ async fn parent_relaie_l_enfant_et_rend_un_resultat_non_fiable() {
     // Titre et delta chiffrés sous `CK`, AAD liée au `toolCallId` (jamais un `messageId` de l'historique).
     let k = ck();
     let title = subs.iter().find_map(|e| e["title"].as_str()).unwrap();
-    assert_eq!(session::decrypt_field(&k, SID, &call, "title", title).unwrap(), "Salon atlas");
+    assert_eq!(session::decrypt_field(&k, SID, &call, "subagent_title", title).unwrap(), "Salon atlas");
+    assert!(session::decrypt_field(&k, SID, &call, "title", title).is_err());
     let d = subs.iter().find(|e| e.get("delta").is_some()).unwrap();
-    let f = format!("ws:text:{}:{}", d["epoch"], d["seq"]);
+    let f = format!("ws:subagent:{}:{}", d["epoch"], d["seq"]);
+    let text_field = format!("ws:text:{}:{}", d["epoch"], d["seq"]);
+    assert!(session::decrypt_field(&k, SID, &call, &text_field, d["delta"].as_str().unwrap()).is_err());
     assert_eq!(session::decrypt_field(&k, SID, &call, &f, d["delta"].as_str().unwrap()).unwrap(), "lecture…");
     assert!(
         session::decrypt_field(&k, SID, d["messageId"].as_str().unwrap(), &f, d["delta"].as_str().unwrap()).is_err()

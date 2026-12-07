@@ -3792,15 +3792,18 @@ async fn attente_en_file_bornee() {
     let mut policy = lab_policy(json!({}), json!([{ "id": "openai", "modelId": "gpt-test" }]));
     policy["runtime"]["limits"]["maxTurnDurationSecs"] = json!(2);
     let (env, lab, cmds) = lab_env(policy, "", |_| {}).await;
-    for id in ["w1", "w2", "w3", "w4"] {
+    let ids = ["w1", "w2", "w3", "w4"];
+    for id in ids {
         cmds.send(spawn_msg(id, ChildProfile::Analyst, "block", &[])).unwrap();
     }
-    wait_ended(&lab, &["w4"]).await;
-    let e = ended(&lab, "w4").unwrap();
+    // Les préparations sont concurrentes : l'enfant mis en file n'est pas forcément le dernier demandé.
+    wait_until("un enfant expiré en file", || ids.iter().any(|c| ended(&lab, c).is_some())).await;
+    let late = *ids.iter().find(|c| ended(&lab, c).is_some()).unwrap();
+    let e = ended(&lab, late).unwrap();
     assert_eq!((e.kind.as_str(), code(&e)), ("failed", "failed"));
     assert_eq!(e.fields["header"]["error"], "child_queue_timeout");
-    assert!(events_of(&lab, "w4").iter().any(|e| e.kind == "queued"));
-    assert!(!lab.lock().unwrap().children.contains_key("w4"), "jamais lancé");
+    assert!(events_of(&lab, late).iter().any(|e| e.kind == "queued"));
+    assert!(!lab.lock().unwrap().children.contains_key(late), "jamais lancé");
     assert_eq!(synco_ai_runtime::children::lock(&env.running.runtime).queued_total(), 0);
     synco_ai_runtime::app::shutdown(&env.running.runtime).await;
 }

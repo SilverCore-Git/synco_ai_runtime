@@ -3048,6 +3048,8 @@ struct Lab {
     events: Vec<ChildEventMsg>,
     children: BTreeMap<String, ChildSeen>,
     cmds: Option<tokio::sync::mpsc::UnboundedReceiver<WorkerMsg>>,
+    /// Réponses relayées reçues par le parent : `(id, statut)` de la dernière partie.
+    parent_responses: Vec<(String, u16)>,
 }
 
 type SharedLab = Arc<std::sync::Mutex<Lab>>;
@@ -3132,8 +3134,12 @@ async fn parent_script(lab: &SharedLab, rd: &mut Rd, wr: &mut Wr) {
         tokio::select! {
             frame = wire::read_frame(rd) => match frame {
                 Ok(Frame::Json(j)) => {
-                    if let Ok(SupervisorMsg::ChildEvent(e)) = wire::decode_json::<SupervisorMsg>(&j) {
-                        lab.lock().unwrap().events.push(e);
+                    match wire::decode_json::<SupervisorMsg>(&j) {
+                        Ok(SupervisorMsg::ChildEvent(e)) => lab.lock().unwrap().events.push(e),
+                        Ok(SupervisorMsg::SignedRequestResponse(r)) if r.last => {
+                            lab.lock().unwrap().parent_responses.push((r.id, r.status));
+                        }
+                        _ => {}
                     }
                 }
                 Ok(Frame::Keys(_)) => {}
@@ -3681,6 +3687,46 @@ async fn sous_agents_fermes_sans_politique() {
     wait_ended(&lab, &["p1"]).await;
     assert_eq!(code(&ended(&lab, "p1").unwrap()), "subagent_limit");
     assert_eq!(lab.lock().unwrap().specs.len(), 1);
+    synco_ai_runtime::app::shutdown(&env.running.runtime).await;
+}
+
+/// PC146 : la politique `subagents` est relue à chaque renouvellement du bail. Un renouvellement qui ne rend plus
+/// `subagentsAllowed = true` ferme les sous-agents de ce worker, définitivement : un `child_spawn` ultérieur (le
+/// manifeste du parent offre encore `spawn_subagent`) est refusé proprement (`subagent_limit`), rien n'est lancé,
+/// même après un renouvellement qui le rendrait de nouveau.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sous_agents_retires_au_renouvellement_du_bail() {
+    let policy = lab_policy(json!({}), json!([{ "id": "openai", "modelId": "gpt-test" }]));
+    let (env, lab, cmds) = lab_env(policy, "", |_| {}).await;
+    // Avant : un enfant est bien lancé.
+    cmds.send(spawn_msg("r1", ChildProfile::Analyst, "final", &[])).unwrap();
+    wait_ended(&lab, &["r1"]).await;
+    assert_eq!(ended(&lab, "r1").unwrap().kind, "done");
+    let renew = |id: &str| {
+        let path = format!("/api/runtime/v1/conversations/{SESSION}/lease");
+        let body = json!({ "leaseEpoch": 1 }).to_string();
+        let mut parts = SignedRequest::split(id, HttpMethod::Post, &path, body.as_bytes(), true);
+        assert_eq!(parts.len(), 1);
+        WorkerMsg::SignedRequest(parts.remove(0))
+    };
+    let renewed = |id: &str| lab.lock().unwrap().parent_responses.iter().any(|(r, s)| r == id && *s == 200);
+    env.api.with(|st| st.lease_features = json!({ "webAllowed": false, "subagentsAllowed": false }));
+    cmds.send(renew("bail1")).unwrap();
+    wait_until("bail renouvelé", || renewed("bail1")).await;
+    cmds.send(spawn_msg("r2", ChildProfile::Analyst, "final", &[])).unwrap();
+    wait_ended(&lab, &["r2"]).await;
+    assert_eq!(code(&ended(&lab, "r2").unwrap()), "subagent_limit");
+    // Définitif pour ce worker : un renouvellement qui le rend de nouveau ne rouvre rien.
+    env.api.with(|st| st.lease_features = json!({ "webAllowed": false, "subagentsAllowed": true }));
+    cmds.send(renew("bail2")).unwrap();
+    wait_until("bail renouvelé", || renewed("bail2")).await;
+    cmds.send(spawn_msg("r3", ChildProfile::Analyst, "final", &[])).unwrap();
+    wait_ended(&lab, &["r3"]).await;
+    assert_eq!(code(&ended(&lab, "r3").unwrap()), "subagent_limit");
+    {
+        let l = lab.lock().unwrap();
+        assert!(l.children.contains_key("r1") && !l.children.contains_key("r2") && !l.children.contains_key("r3"));
+    }
     synco_ai_runtime::app::shutdown(&env.running.runtime).await;
 }
 

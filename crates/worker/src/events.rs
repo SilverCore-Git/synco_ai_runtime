@@ -12,6 +12,42 @@ use crate::link::{Link, LinkError};
 use crate::provider::Usage;
 use crate::transcript::ToolCall;
 
+/// Origine d'un `usage` (champs absents : modèle de la conversation, palier `main`, parent).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UsageOrigin<'a> {
+    /// Modèle appelé.
+    pub model: Option<&'a str>,
+    /// Palier (`light`, `main`, `strong`).
+    pub tier: Option<&'a str>,
+    /// Sous-agent qui a fait l'appel.
+    pub child_id: Option<&'a str>,
+}
+
+/// Contenu d'une trame `subagent`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SubagentFrame<'a> {
+    /// Appel `spawn_subagent`.
+    pub tool_call_id: &'a str,
+    /// Enfant.
+    pub child_id: &'a str,
+    /// `synco`, `web`, `analyst`.
+    pub profile: &'a str,
+    /// `queued`, `running`, `done`, `failed`, `cancelled`, `budget_exceeded`, `timeout`.
+    pub state: &'a str,
+    /// Modèle de l'enfant.
+    pub model: Option<&'a str>,
+    /// Palier de l'enfant.
+    pub tier: Option<&'a str>,
+    /// Titre (chiffré).
+    pub title: Option<&'a str>,
+    /// Texte produit (chiffré).
+    pub delta: Option<&'a str>,
+    /// Outils `auto` exécutés.
+    pub actions: Option<u64>,
+    /// Tokens.
+    pub tokens: Option<u64>,
+}
+
 /// Émetteur d'évènements d'une époque.
 pub struct Emitter {
     link: Link,
@@ -163,8 +199,19 @@ impl Emitter {
 
     /// Usage d'un appel au fournisseur.
     pub async fn usage(&mut self, message_id: &str, u: &Usage) -> Result<(), EmitError> {
+        self.usage_of(message_id, u, &UsageOrigin::default()).await
+    }
+
+    /// Usage avec son origine (05 §5.3, 15 §6.8) : `model`, `tier` et, pour un appel fait par un sous-agent,
+    /// `childId` (ses tokens restent imputés à la conversation).
+    pub async fn usage_of(&mut self, message_id: &str, u: &Usage, origin: &UsageOrigin<'_>) -> Result<(), EmitError> {
         let seq = self.next();
         let mut ev = json!({ "t": "usage", "messageId": message_id });
+        for (k, v) in [("model", origin.model), ("tier", origin.tier), ("childId", origin.child_id)] {
+            if let Some(v) = v.filter(|v| !v.is_empty() && v.len() <= 512) {
+                crate::json_set(&mut ev, k, json!(v));
+            }
+        }
         for (k, v) in [
             ("promptTokens", u.prompt_tokens),
             ("completionTokens", u.completion_tokens),
@@ -174,6 +221,38 @@ impl Emitter {
             if let Some(v) = v {
                 crate::json_set(&mut ev, k, json!(v));
             }
+        }
+        self.send(seq, ev).await
+    }
+
+    /// Trame `subagent` (05 §5.3, 15 §2.7) : état et flux direct d'un sous-agent, sous l'appel `spawn_subagent`.
+    /// `title` et `delta` sont chiffrés sous `CK` avec le `messageId` de l'AAD égal au **`toolCallId`** de l'appel
+    /// (jamais celui d'un message de l'historique : une trame détournée ne peut pas passer pour du texte de l'agent) :
+    /// `title` sous le champ `subagent_title`, `delta` sous `ws:subagent:<epoch>:<seq>` de cette trame (champs dédiés :
+    /// ni un delta de `text`, ni le titre de la conversation ne peuvent passer pour eux, ni l'inverse).
+    pub async fn subagent(&mut self, message_id: &str, f: &SubagentFrame<'_>) -> Result<(), EmitError> {
+        let seq = self.next();
+        let mut ev = json!({
+            "t": "subagent", "messageId": message_id, "toolCallId": f.tool_call_id, "childId": f.child_id,
+            "profile": f.profile, "state": f.state,
+        });
+        for (k, v) in [("model", f.model), ("tier", f.tier)] {
+            if let Some(v) = v.filter(|v| !v.is_empty() && v.len() <= 512) {
+                crate::json_set(&mut ev, k, json!(v));
+            }
+        }
+        if let Some(t) = f.title {
+            crate::json_set(&mut ev, "title", json!(self.enc(f.tool_call_id, &FieldName::SubagentTitle, t)?));
+        }
+        if let Some(d) = f.delta {
+            let field = FieldName::WsSubagent { epoch: self.epoch, seq };
+            crate::json_set(&mut ev, "delta", json!(self.enc(f.tool_call_id, &field, d)?));
+        }
+        if let Some(a) = f.actions {
+            crate::json_set(&mut ev, "actions", json!(a));
+        }
+        if let Some(t) = f.tokens {
+            crate::json_set(&mut ev, "tokens", json!(t));
         }
         self.send(seq, ev).await
     }

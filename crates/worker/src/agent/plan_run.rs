@@ -374,7 +374,7 @@ impl Agent {
     /// proposables (manifeste, politique non `deny`), salons délégués (clés reçues de la délégation
     /// courante) et, en mode autonome, messages visés par un `message.edit` écrits par l'agent autonome de
     /// ce même utilisateur vers ce runtime (en-tête `iv` du message, `authoredByRuntime` de l'API).
-    async fn executor_facts(&self, args: &Value, mode: PlanMode) -> synco_e2ee::plan::ExecutorFacts {
+    pub(super) async fn executor_facts(&self, args: &Value, mode: PlanMode) -> synco_e2ee::plan::ExecutorFacts {
         let available_tools = self
             .specs
             .iter()

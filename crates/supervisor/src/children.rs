@@ -552,13 +552,26 @@ pub fn pick_next(queue: &[QueueKey], running_of: &dyn Fn(&str) -> usize, last_us
 // ---------------------------------------------------------------------------
 
 /// Accords utilisables pour exactement `(provider, model)`, ceux qui ne se consomment pas d'abord. Le filtre de l'API
-/// n'est jamais cru : fournisseur et modèle sont recomparés ici.
+/// n'est jamais cru : fournisseur, modèle **et portée** sont recomparés ici (échec fermé) : propriétaire égal à
+/// `user` (absent = refusé), conversation égale à `session` pour `once` et `conversation`, aucune conversation pour
+/// `always` (accord de l'utilisateur dans l'org, PC151).
 #[must_use]
-pub fn usable_grants(resp: &ModelGrantsResponse, provider: &str, model: &str) -> Vec<(String, bool)> {
+pub fn usable_grants(
+    resp: &ModelGrantsResponse,
+    session: &str,
+    user: &str,
+    provider: &str,
+    model: &str,
+) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = resp
         .grants
         .iter()
         .filter(|g| g.provider == provider && g.model_id == model)
+        .filter(|g| g.user_id.as_deref() == Some(user))
+        .filter(|g| match g.scope.as_str() {
+            "always" => g.session_id.is_none(),
+            _ => g.session_id.as_deref() == Some(session),
+        })
         .filter(|g| matches!(g.scope.as_str(), "once" | "conversation" | "always"))
         .filter(|g| runtime_protocol::ids::is_identifier(&g.id))
         .map(|g| (g.id.clone(), g.scope == "once"))
@@ -632,11 +645,12 @@ impl ChildModels {
 
 /// L'accord réutilisable d'un enfant est-il encore servi par l'API (révocation par l'utilisateur, effacement par
 /// l'admin, PC151) ? Lecture stricte : une réponse illisible ou une erreur valent refus.
-async fn grant_served(rt: &Runtime, session: &str, auth_id: &str, m: &ChildModels) -> bool {
+async fn grant_served(rt: &Runtime, session: &str, info: (&str, &str), m: &ChildModels) -> bool {
+    let (user, auth_id) = info;
     let Some(model) = m.wanted.first() else { return false };
     match rt.api.signed(Method::Get, &conv_path(session, "/model-grants"), None, Some(auth_id)).await {
         Ok(r) if (200..300).contains(&r.status) => serde_json::from_slice::<ModelGrantsResponse>(&r.body)
-            .is_ok_and(|g| usable_grants(&g, &m.provider, model).iter().any(|(_, once)| !once)),
+            .is_ok_and(|g| usable_grants(&g, session, user, &m.provider, model).iter().any(|(_, once)| !once)),
         _ => false,
     }
 }
@@ -644,7 +658,7 @@ async fn grant_served(rt: &Runtime, session: &str, auth_id: &str, m: &ChildModel
 /// Aligne les modèles des enfants lancés ou en file sur la politique courante (`llm-policy`) et relit dans l'API
 /// leurs accords réutilisables (15 §6.6, §6.7, PC151). Appelé à chaque relecture de la politique.
 pub async fn sync_models(rt: &Arc<Runtime>) {
-    let mut recheck: Vec<(String, String, ChildModels)> = Vec::new();
+    let mut recheck: Vec<(String, String, String, ChildModels)> = Vec::new();
     {
         let st = rt.state.lock().await;
         let Some(policy) = st.policy.as_ref() else { return };
@@ -657,12 +671,12 @@ pub async fn sync_models(rt: &Arc<Runtime>) {
         for (session, info, m) in running.chain(queued) {
             m.sync(policy, rt.config.llm.providers.contains_key(&m.provider));
             if m.grant == Some(true) && !m.revoked() {
-                recheck.push((session.clone(), info.auth_id.clone(), m.clone()));
+                recheck.push((session.clone(), info.user_id.clone(), info.auth_id.clone(), m.clone()));
             }
         }
     }
-    for (session, auth_id, m) in recheck {
-        if !grant_served(rt, &session, &auth_id, &m).await {
+    for (session, user, auth_id, m) in recheck {
+        if !grant_served(rt, &session, (&user, &auth_id), &m).await {
             tracing::info!(code = "child_grant_revoked", "accord de modèle d'un enfant retiré");
             m.revoke();
         }
@@ -673,7 +687,7 @@ pub async fn sync_models(rt: &Arc<Runtime>) {
 // Registre
 // ---------------------------------------------------------------------------
 
-/// Ce que le superviseur sait d'un parent (fixé au lancement de son worker).
+/// Ce que le superviseur sait d'un parent (fixé au lancement de son worker, sauf `subagents_allowed`).
 #[derive(Debug)]
 pub struct ParentInfo {
     /// Époque du bail du parent.
@@ -688,8 +702,9 @@ pub struct ParentInfo {
     pub init: Init,
     /// Route LLM du parent (fournisseur, URL, budget, compteur de la conversation).
     pub route: Option<LlmRoute>,
-    /// Bail : `subagents` autorisé et activé (12 §11.1).
-    pub subagents_allowed: bool,
+    /// Bail : `subagents` autorisé et activé (12 §11.1). Passe à faux, **définitivement** pour ce worker, dès qu'un
+    /// renouvellement du bail ne le rend plus ([`revoke_subagents`]) ; relu à chaque usage (PC146).
+    pub subagents_allowed: std::sync::atomic::AtomicBool,
     /// Bail : `webAllowed`.
     pub web_allowed: bool,
     /// Instant de lecture des droits (avant le bail), pour les routes `web` / `cdn` des enfants.
@@ -698,6 +713,14 @@ pub struct ParentInfo {
     pub cdn: bool,
     /// `maxSubagentsPerTurn` de l'org, borné par [`MAX_PER_TURN`].
     pub max_per_turn: u64,
+}
+
+impl ParentInfo {
+    /// Politique `subagents` du dernier bail connu (PC146 : relue à chaque usage).
+    #[must_use]
+    pub fn subagents_allowed(&self) -> bool {
+        self.subagents_allowed.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 struct RunningChild {
@@ -793,6 +816,11 @@ impl Registry {
                 tracing::warn!(code = "child_stale_epoch", "enfant en file d'une autre époque du parent : jeté");
                 continue;
             };
+            // Politique `subagents` retirée depuis la demande (renouvellement du bail) : jamais lancé.
+            if !p.info.subagents_allowed() {
+                fail_later(&p.info.tx, &q.child_id, "subagent_limit", json!({ "state": "failed" }));
+                continue;
+            }
             let (kill_tx, kill_rx) = watch::channel(None);
             p.running.insert(q.child_id.clone(), RunningChild { kill: kill_tx, models: q.prepared.models.clone() });
             let info = Arc::clone(&p.info);
@@ -816,6 +844,16 @@ pub fn register_parent(rt: &Runtime, session: &str, info: ParentInfo) {
         preparing: HashMap::new(),
     };
     lock(rt).parents.insert(session.to_owned(), entry);
+}
+
+/// Renouvellement du bail du parent sans `features.subagentsAllowed = true` (PC146) : plus aucun `child_spawn` de ce
+/// worker n'est accepté ni lancé, même si le manifeste qu'il a reçu offre encore `spawn_subagent`. Définitif : un
+/// renouvellement ultérieur qui le rendrait de nouveau ne rouvre rien (seul un nouveau worker relit le bail).
+pub fn revoke_subagents(rt: &Runtime, session: &str, epoch: u64) {
+    if let Some(p) = lock(rt).live(session, epoch) {
+        p.info.subagents_allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+        tracing::info!(code = "subagents_withdrawn", "politique `subagents` retirée au renouvellement du bail");
+    }
 }
 
 /// Fin du parent (08 §5.1 règle 4) : ses enfants sont tués (`cgroup.kill`), sa file vidée ; aucun ne survit.
@@ -958,7 +996,7 @@ pub fn on_spawn(rt: &Arc<Runtime>, session: &str, epoch: u64, msg: ChildSpawnMsg
         }
         // Politique `subagents` (bail) et `maxSubagentsPerTurn` (0 = désactivé), bornés par le runtime (G4).
         let cap = p.info.max_per_turn.min(MAX_PER_TURN);
-        if !p.info.subagents_allowed || p.turn_count >= cap {
+        if !p.info.subagents_allowed() || p.turn_count >= cap {
             fail_later(&tx, &msg.child_id, "subagent_limit", json!({ "state": "failed" }));
             return;
         }
@@ -1109,7 +1147,7 @@ async fn resolve_model(
         }
         _ => return Err("model_grant_required"),
     };
-    let usable = usable_grants(&grants, &wanted.provider, &wanted.model_id);
+    let usable = usable_grants(&grants, session, &info.user_id, &wanted.provider, &wanted.model_id);
     if usable.is_empty() {
         return Err("model_grant_required");
     }
@@ -1470,10 +1508,15 @@ async fn run_child(
                 () = sleep_until_opt(deadline) => break End::Timeout,
                 () = wait_final => break End::Done,
                 _ = grant_tick.tick(), if regrant && !models.revoked() => {
-                    let (rt, session, auth_id, models) =
-                        (Arc::clone(&rt), session.clone(), info.auth_id.clone(), models.clone());
+                    let (rt, session, user, auth_id, models) = (
+                        Arc::clone(&rt),
+                        session.clone(),
+                        info.user_id.clone(),
+                        info.auth_id.clone(),
+                        models.clone(),
+                    );
                     tokio::spawn(async move {
-                        if !grant_served(&rt, &session, &auth_id, &models).await {
+                        if !grant_served(&rt, &session, (&user, &auth_id), &models).await {
                             tracing::info!(code = "child_grant_revoked", "accord de modèle d'un enfant retiré");
                             models.revoke();
                         }
@@ -1908,6 +1951,75 @@ mod tests {
         }
     }
 
+    /// Contrat worker ↔ superviseur (L17-sub-rt-2, hypothèse 2) : toute requête que la liste fermée **du worker
+    /// enfant** laisse partir (`api::ChildScope`) est admise ici ; l'enfant n'émet donc jamais une requête qui le
+    /// ferait tuer. Matrice : profils, relais `cdn`, fournisseur, ressources dans et hors des `refs`, formes voisines.
+    #[test]
+    fn le_worker_enfant_n_emet_jamais_une_route_tuee() {
+        use HttpMethod::{Get, Patch, Post, Put};
+        use synco_ai_runtime_worker::api::ChildScope;
+        let p = |rest: &str| format!("/api/runtime/v1/{rest}");
+        let routes: Vec<(HttpMethod, String)> = [
+            (Get, "conversations/sess1/tools"),
+            (Get, "conversations/sess1/tools?x=1"),
+            (Get, "conversations/autre/tools"),
+            (Post, "conversations/sess1/tools/rename_task/execute"),
+            (Post, "conversations/sess1/tools/delete_task/execute"),
+            (Post, "conversations/sess1/tools/rename_task/execute?x=1"),
+            (Get, "e2ee/threads/t1/messages"),
+            (Get, "e2ee/threads/t1/messages?limit=5&before=m1"),
+            (Get, "e2ee/threads/t2/messages"),
+            (Post, "e2ee/threads/t1/messages"),
+            (Get, "e2ee/messages/m1?limit=0"),
+            (Patch, "e2ee/messages/m1"),
+            (Post, "e2ee/files/f1/download"),
+            (Get, "e2ee/search-index/workspace/s1"),
+            (Get, "e2ee/search-index/workspace/s2"),
+            (Post, "tickets/llm"),
+            (Put, "conversations/sess1/transcript"),
+            (Get, "e2ee/members/keys"),
+            (Get, "e2ee/threads/t1//messages"),
+        ]
+        .into_iter()
+        .map(|(m, r)| (m, p(r)))
+        .collect();
+        let bodies: [&[u8]; 4] =
+            [b"", br#"{"leaseEpoch":1,"args":{}}"#, br#"{"leaseEpoch":1,"args":{},"plan":{}}"#, b"{}"];
+        for profile in [ChildProfile::Synco, ChildProfile::Web, ChildProfile::Analyst] {
+            for (cdn, provider) in [(true, "openai"), (false, "gateway")] {
+                for refs_list in [&["thread:t1", "space:s1"][..], &["space:s1"], &["thread:t1"], &[]] {
+                    let c = RouteCtx {
+                        provider: provider.into(),
+                        refs: refs(refs_list),
+                        cdn: cdn && profile == ChildProfile::Synco,
+                        ..ctx(profile)
+                    };
+                    let scope = ChildScope {
+                        session_id: S.into(),
+                        synco: profile == ChildProfile::Synco,
+                        threads: c.refs.threads.clone(),
+                        spaces: c.refs.spaces.clone(),
+                        cdn: c.cdn,
+                        gateway: provider == "gateway",
+                        tools: c.tools.keys().cloned().collect(),
+                    };
+                    for (m, path) in &routes {
+                        for body in bodies {
+                            if scope.check(*m, path, body).is_ok() {
+                                let body = (!body.is_empty()).then_some(body);
+                                assert_ne!(
+                                    route_verdict(*m, path, body, &c),
+                                    Verdict::Forbidden,
+                                    "{profile:?} cdn={cdn} {provider} refs={refs_list:?} {m:?} {path}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Invariant §8 : une `signed_request` d'enfant hors liste fermée (06 §4.4) est refusée.
     #[test]
     fn liste_fermee_des_routes() {
@@ -2059,18 +2171,33 @@ mod tests {
 
     #[test]
     fn accords_de_modele() {
+        let (u, s) = ("user1", S);
         let resp: ModelGrantsResponse = serde_json::from_value(json!({ "grants": [
-            { "id": "g1", "provider": "mistral", "modelId": "large", "scope": "once" },
-            { "id": "g2", "provider": "mistral", "modelId": "small", "scope": "always" },
-            { "id": "g3", "provider": "openai", "modelId": "large", "scope": "conversation" },
-            { "id": "g4", "provider": "mistral", "modelId": "large", "scope": "conversation" },
-            { "id": "g5", "provider": "mistral", "modelId": "large", "scope": "forever" },
-            { "id": "a|b", "provider": "mistral", "modelId": "large", "scope": "always" },
+            { "id": "g1", "provider": "mistral", "modelId": "large", "scope": "once", "sessionId": s, "userId": u },
+            { "id": "g2", "provider": "mistral", "modelId": "small", "scope": "always", "sessionId": null, "userId": u },
+            { "id": "g3", "provider": "openai", "modelId": "large", "scope": "conversation", "sessionId": s, "userId": u },
+            { "id": "g4", "provider": "mistral", "modelId": "large", "scope": "conversation", "sessionId": s, "userId": u },
+            { "id": "g5", "provider": "mistral", "modelId": "large", "scope": "forever", "sessionId": s, "userId": u },
+            { "id": "a|b", "provider": "mistral", "modelId": "large", "scope": "always", "userId": u },
         ] }))
         .unwrap();
         // Fournisseur ET modèle exacts ; accords réutilisables avant `once` ; portée inconnue ignorée.
-        assert_eq!(usable_grants(&resp, "mistral", "large"), vec![("g4".into(), false), ("g1".into(), true)]);
-        assert!(usable_grants(&resp, "mistral", "medium").is_empty());
+        assert_eq!(usable_grants(&resp, s, u, "mistral", "large"), vec![("g4".into(), false), ("g1".into(), true)]);
+        assert!(usable_grants(&resp, s, u, "mistral", "medium").is_empty());
+        // Portée recomparée, échec fermé (relecture L17-sub-rt-1) : jamais l'accord d'une autre conversation ou d'un
+        // autre utilisateur, ni un `always` lié à une conversation, ni un accord sans propriétaire (API ancienne).
+        let scoped: ModelGrantsResponse = serde_json::from_value(json!({ "grants": [
+            { "id": "o1", "provider": "mistral", "modelId": "large", "scope": "once", "sessionId": "autre", "userId": u },
+            { "id": "o2", "provider": "mistral", "modelId": "large", "scope": "conversation", "sessionId": s, "userId": "autre" },
+            { "id": "o3", "provider": "mistral", "modelId": "large", "scope": "always", "sessionId": s, "userId": u },
+            { "id": "o4", "provider": "mistral", "modelId": "large", "scope": "always", "sessionId": null },
+            { "id": "o5", "provider": "mistral", "modelId": "large", "scope": "conversation" },
+            { "id": "o6", "provider": "mistral", "modelId": "large", "scope": "once", "userId": u },
+            { "id": "ok", "provider": "mistral", "modelId": "large", "scope": "always", "userId": u },
+        ] }))
+        .unwrap();
+        assert_eq!(usable_grants(&scoped, s, u, "mistral", "large"), vec![("ok".into(), false)]);
+        assert_eq!(usable_grants(&scoped, s, "autre", "mistral", "large"), vec![("o2".into(), false)]);
         let policy: LlmPolicy = serde_json::from_value(json!({
             "orgId": "o", "defaultProvider": "openai", "reasoningEffort": "medium",
             "providers": [{ "id": "openai", "modelId": "m" }, { "id": "mistral", "modelId": "large", "lightModelId": "small" }],
@@ -2221,7 +2348,7 @@ mod tests {
                 tx,
                 init: test_init(),
                 route: None,
-                subagents_allowed: true,
+                subagents_allowed: true.into(),
                 web_allowed: false,
                 granted_at: Instant::now(),
                 cdn: false,

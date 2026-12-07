@@ -516,6 +516,7 @@ mod tests {
                 sensitive_auto_allowed: false,
                 untrusted: None,
                 runtime: Some("device_only".to_owned()),
+                may_mutate: false,
             })
             .collect();
         let facts = ExecutorFacts {

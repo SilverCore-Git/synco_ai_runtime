@@ -1852,3 +1852,19 @@ Un commit par point, chacun avec un test qui échoue sans lui.
 - **Tests** : unitaires `children::tests` (9), `tests/proxy.rs` (budget partagé), `tests/integration.rs` (7 : init,
   clés, manifeste, liste fermée, outils `auto`, file et fin du parent, budget, accords, politique), `tests/crash.rs`
   (G6), `tests/sandbox.rs` (hôte : OOM d'un enfant). Chaque invariant vérifié par mutation.
+
+### L17-sub-rt-1 (relecture de sécurité) — correctifs du superviseur des sous-agents, 2026-12-07
+
+- **Outils** : l'enfant ne reçoit que des outils de politique effective `auto`, jamais un outil sensible ; un outil
+  non mutant en `ask` et `web_search` / `web_fetch` en `ask` sont exclus ; le socket `web` n'est monté que si un
+  outil web `auto` reste. `find_tools` est permis au profil `synco` (15 §2.4), sa réponse filtrée aux outils remis.
+- **Évènements** : `done` / `failed` partent par `send().await` (borné à 30 s), jamais perdus derrière les `delta`.
+- **`usage`** : tiré du `TokenMeter` propre de l'enfant (comme `header.tokens`) ; les `metrics` déclarées ne servent
+  qu'à répartir entrée et sortie.
+- **Accords** : `once` consommé en dernier, juste avant la mise en file ; `child_cancel` pendant la préparation
+  marqué et vérifié avant toute consommation ; ensemble de modèles de l'enfant réaligné sur `llm-policy` à chaque
+  relecture, accord réutilisable relu dans l'API (relecture de la politique et toutes les 60 s), retrait définitif.
+- **File** : `Queued` porte l'époque du parent (entrée d'une autre époque jetée) ; attente bornée à la durée d'un
+  tour du parent (≤ 600 s), puis `failed` / `child_queue_timeout`.
+- **Compte par tour** : remis à zéro seulement à la fin réelle du tour (`idle`, `failed`, `cancelled`), jamais sur
+  `awaiting_*` (lecture stricte).

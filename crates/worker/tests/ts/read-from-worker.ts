@@ -21,6 +21,7 @@ const app = resolve(process.env.SYNCO_APP ?? join(here, '../../../../../synco_ap
 const fixture = JSON.parse(readFileSync(join(here, '../fixtures/transcript-from-worker.json'), 'utf8'));
 
 const crypto_ = await import(join(app, 'src/assets/utils/crypto.ts'));
+const memInj = await import(join(app, 'src/services/agent/memoryInjection.ts'));
 const rd = await import(join(app, 'src/assets/utils/runtimeDelegation.ts'));
 
 let failures = 0;
@@ -60,8 +61,8 @@ const ts = [
     extract(aiService, 'convertStoredMessagesToChatMessages'),
 ].join('\n\n');
 const js = new Bun.Transpiler({ loader: 'ts' }).transformSync(ts);
-const factory = new Function('decryptAiField', `${js}\nreturn { decryptGatewaySessionMessages, convertStoredMessagesToChatMessages };`);
-const { decryptGatewaySessionMessages, convertStoredMessagesToChatMessages } = factory(crypto_.decryptAiField);
+const factory = new Function('decryptAiField', 'stripInjectedMemory', `${js}\nreturn { decryptGatewaySessionMessages, convertStoredMessagesToChatMessages };`);
+const { decryptGatewaySessionMessages, convertStoredMessagesToChatMessages } = factory(crypto_.decryptAiField, memInj.stripInjectedMemory);
 
 const hexToBytes = (h: string) => Uint8Array.from(h.match(/../g)!.map((b) => parseInt(b, 16)));
 const ck = await crypto.subtle.importKey('raw', hexToBytes(fixture.ckHex), { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);

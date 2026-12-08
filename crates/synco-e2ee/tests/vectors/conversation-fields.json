@@ -474,6 +474,78 @@
       "expect": "field_invalid_utf8",
       "forged": true,
       "mode": "strict"
+    },
+    {
+      "name": "titre de sous-tâche (subagent_title, ck)",
+      "keyName": "ck",
+      "sessionId": "0f0e0d0c-0b0a-4908-8706-050403020100",
+      "messageId": "call_sub0000000000000001",
+      "fieldName": "subagent_title",
+      "value": "gcm1:kJCQkJCQkJCQkJCQbxEvB818vn5vPFeiasRyw5eEnI4jLAiZHiFBOcj5NBfw+BQFdNZ3",
+      "plaintext": "Résumer le salon atlas",
+      "ivHex": "909090909090909090909090",
+      "expect": "ok",
+      "mode": "strict"
+    },
+    {
+      "name": "delta de sous-tâche (ws:subagent, ck)",
+      "keyName": "ck",
+      "sessionId": "0f0e0d0c-0b0a-4908-8706-050403020100",
+      "messageId": "call_sub0000000000000001",
+      "fieldName": "ws:subagent:2:42",
+      "value": "gcm1:kZGRkZGRkZGRkZGRKwkv5zCQFRiwdOzQbhD2O0MBKjOyRXcfs2kuQu7UBd9/prqBnPi7",
+      "plaintext": "Lecture du salon… ✓",
+      "ivHex": "919191919191919191919191",
+      "expect": "ok",
+      "mode": "strict"
+    },
+    {
+      "name": "delta de sous-tâche rejoué avec un autre seq",
+      "keyName": "ck",
+      "sessionId": "0f0e0d0c-0b0a-4908-8706-050403020100",
+      "messageId": "call_sub0000000000000001",
+      "fieldName": "ws:subagent:2:43",
+      "value": "gcm1:kZGRkZGRkZGRkZGRKwkv5zCQFRiwdOzQbhD2O0MBKjOyRXcfs2kuQu7UBd9/prqBnPi7",
+      "plaintext": "Lecture du salon… ✓",
+      "ivHex": "919191919191919191919191",
+      "expect": "field_authentication_failed",
+      "mode": "strict"
+    },
+    {
+      "name": "delta de sous-tâche lu comme un delta de texte",
+      "keyName": "ck",
+      "sessionId": "0f0e0d0c-0b0a-4908-8706-050403020100",
+      "messageId": "call_sub0000000000000001",
+      "fieldName": "ws:text:2:42",
+      "value": "gcm1:kZGRkZGRkZGRkZGRKwkv5zCQFRiwdOzQbhD2O0MBKjOyRXcfs2kuQu7UBd9/prqBnPi7",
+      "plaintext": "Lecture du salon… ✓",
+      "ivHex": "919191919191919191919191",
+      "expect": "field_authentication_failed",
+      "mode": "strict"
+    },
+    {
+      "name": "delta de sous-tâche avec le messageId d’un message de l’historique",
+      "keyName": "ck",
+      "sessionId": "0f0e0d0c-0b0a-4908-8706-050403020100",
+      "messageId": "3c2b1a09-8f7e-4d6c-9b5a-493827161504",
+      "fieldName": "ws:subagent:2:42",
+      "value": "gcm1:kZGRkZGRkZGRkZGRKwkv5zCQFRiwdOzQbhD2O0MBKjOyRXcfs2kuQu7UBd9/prqBnPi7",
+      "plaintext": "Lecture du salon… ✓",
+      "ivHex": "919191919191919191919191",
+      "expect": "field_authentication_failed",
+      "mode": "strict"
+    },
+    {
+      "name": "titre de sous-tâche lu comme le titre de la session",
+      "keyName": "ck",
+      "sessionId": "0f0e0d0c-0b0a-4908-8706-050403020100",
+      "messageId": "call_sub0000000000000001",
+      "fieldName": "title",
+      "value": "gcm1:kJCQkJCQkJCQkJCQbxEvB818vn5vPFeiasRyw5eEnI4jLAiZHiFBOcj5NBfw+BQFdNZ3",
+      "plaintext": "Résumer le salon atlas",
+      "ivHex": "909090909090909090909090",
+      "expect": "field_authentication_failed",
+      "mode": "strict"
     }
   ]
 }

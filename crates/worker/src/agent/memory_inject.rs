@@ -11,17 +11,18 @@ use crate::memory;
 use crate::transcript::Role;
 
 impl Agent {
-    /// Accorde les souvenirs gardés à la `MK` détenue, et les relit si besoin (une fois par version de `MK`).
+    /// Accorde les souvenirs gardés à la `MK` détenue, et les relit si besoin (nouvelle version de `MK`, ou dernière
+    /// lecture plus vieille que [`memory::TTL`]).
     pub(super) async fn refresh_memory(&mut self) {
         let mk = self.link.with_keys(|k| k.memory());
-        if !self.memory.reconcile(mk.as_ref().map(|(v, _)| *v)) {
+        if !self.memory.reconcile(mk.as_ref().map(|(v, _)| *v), std::time::Instant::now()) {
             return;
         }
         let Some(mk) = mk else { return };
         let f = memory::fetch(&self.api, &mk, &self.init.org_id, &self.init.user_id).await;
         let count = f.memories.len();
-        // Refus de l'API ou lecture impossible : aucune relecture avant un changement de `MK`.
-        self.memory.set(mk.0, if f.unavailable { Vec::new() } else { f.memories });
+        // Refus de l'API ou lecture impossible : rien d'injecté, relecture après le TTL (jamais définitif).
+        self.memory.set(mk.0, if f.unavailable { Vec::new() } else { f.memories }, std::time::Instant::now());
         let _ = self
             .link
             .send(log(

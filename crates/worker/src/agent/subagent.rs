@@ -225,6 +225,9 @@ impl Agent {
     pub(super) async fn resume_after_model_access(&mut self, call: &str, answer: &str) -> Result<Flow, Stop> {
         let decision = serde_json::from_str::<Value>(answer)
             .map_or(model_access::Decision::Refuse, |v| model_access::parse_answer(&v));
+        if !self.awaits_model_access(call) {
+            return Ok(Flow::Continue);
+        }
         let Some(tc) = self.find_call_mut(call).map(|t| t.clone()) else { return Ok(Flow::Continue) };
         let mid = self.assistant_of(call).unwrap_or_default();
         let Ok(mut args) = spawn::validate(&tc.arguments) else {
@@ -239,6 +242,23 @@ impl Agent {
             }
         };
         self.launch(&mid, tc, args, mode).await
+    }
+
+    /// G6 : une réponse de carte d'accord ne relance qu'un `spawn_subagent` **réellement** en attente. L'attente
+    /// (`pendingToolCall` : identifiant, nom, `interactive` en clair) et le dépôt `answer:{tcid}` sont servis par
+    /// l'API : un serveur pourrait viser un appel déjà terminé et rejouer une ancienne réponse chiffrée. Exige un appel
+    /// `spawn_subagent` au statut `pending` et **aucun** message `tool` pour lui ; sinon `stale_decision`.
+    pub(super) fn awaits_model_access(&self, call: &str) -> bool {
+        // Tout message qui porte ce `tool_call_id` (un résultat `tool`, quel que soit le rôle servi) clôt l'appel.
+        let answered = self.messages.iter().any(|m| m.tool_call_id.as_deref() == Some(call));
+        let pending = self
+            .messages
+            .iter()
+            .rev()
+            .flat_map(|m| m.tool_calls.iter())
+            .find(|tc| tc.id == call)
+            .is_some_and(|tc| tc.name == spawn::SPAWN_SUBAGENT && tc.status == ToolStatus::Pending);
+        pending && !answered
     }
 
     async fn refuse_spawn(&mut self, tc: &ToolCall, result: Value) -> Result<Flow, Stop> {

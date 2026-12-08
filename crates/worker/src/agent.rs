@@ -1041,6 +1041,10 @@ impl Agent {
             }
             // Carte d'accord d'un autre fournisseur ou modèle (PC156) : bloc ajouté, la sous-tâche repart ici.
             "answer" if p.interactive && p.name == tools::agent::model_access::REQUEST_MODEL_ACCESS => {
+                // G6 : attente servie en clair ; seul un `spawn_subagent` encore en attente, sans résultat, repart.
+                if !self.awaits_model_access(&p.id) {
+                    return Ok(None);
+                }
                 let value = frame.get("value").and_then(Value::as_str).unwrap_or_default();
                 let field = format!("answer:{tcid}");
                 let Ok(answer) =

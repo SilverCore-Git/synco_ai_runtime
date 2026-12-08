@@ -25,17 +25,31 @@ use super::{Agent, Flow, Stop, after, uuid};
 use crate::events::{SubagentFrame, UsageOrigin};
 use crate::link::Control;
 use crate::provider::Usage;
+use crate::tools::agent::model_access;
 use crate::tools::agent::spawn::{self, SpawnArgs};
 use crate::tools::web;
-use crate::transcript::{ToolCall, ToolStatus};
+use crate::transcript::{PendingToolCall, ToolCall, ToolStatus};
+
+/// Façon de lancer l'enfant d'un appel `spawn_subagent`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    /// Sans `model` : jamais de carte.
+    Plain,
+    /// Premier lancement avec `model` : `model_grant_required` ouvre la carte d'accord.
+    AskOnGrant,
+    /// Après l'accord de l'utilisateur : `model` conservé, pas de seconde carte.
+    Granted,
+    /// Après refus : fournisseur de la conversation, résultat marqué `modelFallback: "refused"`.
+    Refused,
+}
 
 /// Attente au plus après `child_cancel` (le superviseur tue l'enfant et rend `cancelled`).
 const CANCEL_WAIT: Duration = Duration::from_secs(35);
 /// Marge au-delà des plafonds du superviseur (file ≤ 600 s, enfant ≤ 600 s) avant de tenir l'enfant pour perdu.
 const SPAWN_MARGIN: Duration = Duration::from_secs(60);
-/// Note jointe à un refus de modèle (15 §6.6) : le parent peut relancer sans `model`.
-const GRANT_NOTE: &str = "L'autre fournisseur ou modèle demandé exige l'accord de l'utilisateur, absent : relance la \
-                          sous-tâche sans 'model' (modèle de la conversation), ou demande à l'utilisateur.";
+/// Note jointe à un refus de modèle (15 §6.6) qui subsiste après la carte (accord non lu, modèle hors liste).
+const GRANT_NOTE: &str = "L'autre fournisseur ou modèle demandé n'est pas utilisable (accord de l'utilisateur absent ou \
+                          modèle hors liste) : relance la sous-tâche sans 'model' (modèle de la conversation).";
 /// Note jointe au refus de plafond.
 const LIMIT_NOTE: &str = "Limite de sous-agents atteinte (ou sous-agents désactivés) : continue seul.";
 
@@ -55,6 +69,9 @@ fn child_id() -> String {
 /// Ce que le parent sait de l'enfant pendant qu'il tourne.
 #[derive(Default)]
 struct Live {
+    /// `model_grant_required` ouvre la carte `request_model_access` (PC156) au lieu d'un échec : vrai au premier
+    /// lancement d'une sous-tâche qui demande `model`, jamais après l'accord ni au repli (pas de boucle).
+    ask_access: bool,
     model: Option<String>,
     tier: Option<String>,
     actions: u64,
@@ -105,8 +122,18 @@ impl Agent {
             return self.refuse_spawn(&tc, json!({ "error": "web_guard_refused", "note": "La tâche contient des données de l'organisation : fais cette recherche toi-même, l'utilisateur la confirmera." })).await;
         }
         self.subagents_in_turn = self.subagents_in_turn.saturating_add(1);
-        let cid = child_id();
         let mid = self.messages.get(idx).map(|m| m.id.clone()).unwrap_or_default();
+        let mode = if args.model.is_some() { Launch::AskOnGrant } else { Launch::Plain };
+        self.launch(&mid, tc, args, mode).await
+    }
+
+    /// Lance (ou relance, après la réponse de la carte) l'enfant de l'appel `tc`. L'enfant d'un premier lancement
+    /// refusé pour `model_grant_required` n'a **jamais démarré** : le relancer après la décision de l'utilisateur
+    /// n'est pas la relance d'un outil mutant à l'issue inconnue (G6), et chaque lancement reste une écriture
+    /// anticipée. Aucune autre relance automatique.
+    async fn launch(&mut self, mid: &str, tc: ToolCall, args: SpawnArgs, mode: Launch) -> Result<Flow, Stop> {
+        let cid = child_id();
+        let mid = mid.to_owned();
         // Écriture anticipée (08 §5.1 règle 1) : `executing` enregistré avant `child_spawn`.
         if let Some(t) = self.find_call_mut(&tc.id) {
             t.status = ToolStatus::Executing;
@@ -136,15 +163,82 @@ impl Agent {
             model: args.model.clone(),
         };
         self.link.send(WorkerMsg::ChildSpawn(msg)).await?;
-        let outcome = self.await_child(&mid, &tc, &cid, &args).await?;
-        let Some((status, result)) = outcome else {
+        let outcome = self.await_child(&mid, &tc, &cid, &args, mode == Launch::AskOnGrant).await?;
+        let Some((status, mut result)) = outcome else {
             // Arrêt du worker : l'appel reste `executing`, repris en `unknown_outcome` par le prochain worker.
             self.persist("running", None).await?;
             return Ok(Flow::Shutdown);
         };
+        if status == ToolStatus::Pending {
+            return self.ask_model_access(&mid, &tc, &args).await;
+        }
+        if mode == Launch::Refused {
+            crate::json_set(&mut result, "modelFallback", json!("refused"));
+        }
         self.close_call(&tc.id, &tc.name, status, result).await?;
         self.persist("running", None).await?;
         Ok(Flow::Continue)
+    }
+
+    /// Carte `request_model_access` (15 §6.6.3, PC140, PC156) : le parent présente la demande à l'utilisateur au lieu
+    /// de rendre une erreur. Le worker s'arrête (P3) ; l'appel `spawn_subagent` reste en attente (`pending`, sans
+    /// résultat), l'attente porte son identifiant. L'**appareil** écrit l'accord par la route utilisateur puis dépose
+    /// la réponse ; le runtime ne crée jamais d'accord. Le mode autonome ne dispense pas de la carte.
+    async fn ask_model_access(&mut self, mid: &str, tc: &ToolCall, args: &SpawnArgs) -> Result<Flow, Stop> {
+        let Some(model) = &args.model else { return Ok(Flow::Continue) };
+        let req = model_access::ModelAccessRequest {
+            provider: model.provider.clone(),
+            model_id: model.model_id.clone(),
+            title: args.title.chars().take(model_access::MAX_TITLE_CHARS).collect(),
+        };
+        let card = model_access::card(&req);
+        if let Some(t) = self.find_call_mut(&tc.id) {
+            t.status = ToolStatus::Pending;
+        }
+        self.pending = Some(PendingToolCall {
+            id: tc.id.clone(),
+            name: model_access::REQUEST_MODEL_ACCESS.to_owned(),
+            args: card.clone(),
+            category: "client".to_owned(),
+            mutating: false,
+            interactive: true,
+            plan_id: None,
+            guard: None,
+        });
+        let shown = ToolCall {
+            id: tc.id.clone(),
+            name: model_access::REQUEST_MODEL_ACCESS.to_owned(),
+            arguments: card,
+            category: "client".to_owned(),
+            mutating: false,
+            status: ToolStatus::Pending,
+        };
+        self.em.tool_call(mid, &shown, true).await?;
+        self.persist("awaiting_user", None).await?;
+        self.push("AI_AWAITING_USER").await;
+        Ok(Flow::Awaiting)
+    }
+
+    /// Réponse de la carte (`answer`, valeur `{"choice": …}`) : accord écrit par l'appareil → relance avec `model`
+    /// (le superviseur relit l'accord dans l'API) ; refus, valeur illisible → repli sur le fournisseur de la
+    /// conversation (`modelFallback: "refused"`, 15 §6.6.4).
+    pub(super) async fn resume_after_model_access(&mut self, call: &str, answer: &str) -> Result<Flow, Stop> {
+        let decision = serde_json::from_str::<Value>(answer)
+            .map_or(model_access::Decision::Refuse, |v| model_access::parse_answer(&v));
+        let Some(tc) = self.find_call_mut(call).map(|t| t.clone()) else { return Ok(Flow::Continue) };
+        let mid = self.assistant_of(call).unwrap_or_default();
+        let Ok(mut args) = spawn::validate(&tc.arguments) else {
+            self.close_call(&tc.id, &tc.name, ToolStatus::Error, json!({ "error": spawn::INVALID })).await?;
+            return Ok(Flow::Continue);
+        };
+        let mode = match decision {
+            model_access::Decision::Allow(_) => Launch::Granted,
+            model_access::Decision::Refuse => {
+                args.model = None;
+                Launch::Refused
+            }
+        };
+        self.launch(&mid, tc, args, mode).await
     }
 
     async fn refuse_spawn(&mut self, tc: &ToolCall, result: Value) -> Result<Flow, Stop> {
@@ -173,12 +267,13 @@ impl Agent {
         tc: &ToolCall,
         cid: &str,
         args: &SpawnArgs,
+        ask_access: bool,
     ) -> Result<Option<(ToolStatus, Value)>, Stop> {
         let turn = Duration::from_secs(self.init.limits.max_turn_duration_secs.clamp(1, 600));
         let mut deadline =
             after(Instant::now(), turn.saturating_add(Duration::from_secs(600)).saturating_add(SPAWN_MARGIN));
         let mut cancelled = false;
-        let mut live = Live::default();
+        let mut live = Live { ask_access, ..Live::default() };
         loop {
             let c = tokio::select! {
                 c = self.ctl.recv() => c,
@@ -319,6 +414,10 @@ impl Agent {
             }
             "failed" => {
                 let code = text("code").unwrap_or_else(|| "failed".to_owned());
+                if code == "model_grant_required" && live.ask_access {
+                    // Pas d'échec : la carte d'accord (PC156). Marqueur `Pending`, repris par `launch`.
+                    return Ok(Some((ToolStatus::Pending, Value::Null)));
+                }
                 let state = state_of(&code);
                 let mut result = json!({
                     "childId": cid,

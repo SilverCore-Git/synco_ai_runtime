@@ -1999,6 +1999,7 @@ mod tests {
             (Get, "e2ee/search-index/workspace/s2"),
             (Post, "tickets/llm"),
             (Put, "conversations/sess1/transcript"),
+            (Get, "conversations/sess1/memory"),
             (Get, "e2ee/members/keys"),
             (Get, "e2ee/threads/t1//messages"),
         ]
@@ -2085,6 +2086,10 @@ mod tests {
             (Post, p(&format!("conversations/{S}/artifacts")), Some(b"{}")),
             (Get, p(&format!("conversations/{S}/model-grants")), None),
             (Post, p(&format!("conversations/{S}/memory")), Some(b"{}")),
+            // Mémoire de l'agent (15 §8) : la LECTURE des souvenirs est réservée au worker parent.
+            (Get, p(&format!("conversations/{S}/memory")), None),
+            (Get, p(&format!("conversations/{S}/memory?cursor=3a4b5c6d-7e8f-4a1b-9c2d-3e4f5a6b7c8d")), None),
+            (Get, p("conversations/autre/memory"), None),
             (Post, p("delegations/d1/entries"), Some(b"{}")),
             (Post, p("e2ee/threads"), Some(b"{}")),
             (Post, p("e2ee/threads/t1/messages"), Some(b"{}")),

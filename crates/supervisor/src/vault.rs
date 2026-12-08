@@ -115,6 +115,8 @@ impl OpenDelegation {
             Ok(EntryKind::Thread) => Some(KeyKind::Thread),
             Ok(EntryKind::Space) => Some(KeyKind::Space),
             Ok(EntryKind::Conv) => Some(KeyKind::Conv),
+            // `MK` : `ref` = `userId` du délégant, `mkVersion` ≥ 1 (03 §2). Tout autre `ref` est inutilisable.
+            Ok(EntryKind::Memory) if reference == self.ctx.user_id && version >= 1 => Some(KeyKind::Memory),
             _ => None,
         };
         match (opened, parsed) {
@@ -319,6 +321,14 @@ impl Vault {
                 .filter(|(id, _)| matches!(id.kind, KeyKind::Thread | KeyKind::Space))
                 .filter_map(|(id, k)| to_entry(id, k)),
         );
+        // `MK` du propriétaire (15 §4.4) : la version courante seulement, au worker parent seulement.
+        out.extend(
+            d.keys
+                .iter()
+                .filter(|(id, _)| id.kind == KeyKind::Memory && id.reference == owner_id)
+                .max_by_key(|(id, _)| id.version)
+                .and_then(|(id, k)| to_entry(id, k)),
+        );
         Some(out)
     }
 
@@ -327,7 +337,7 @@ impl Vault {
     pub fn org_keys(&self, owner_id: &str, ids: &[KeyId], now: u64) -> Vec<KeyEntry> {
         let Some(d) = self.by_user.get(owner_id).filter(|d| d.ctx.exp > now) else { return vec![] };
         ids.iter()
-            .filter(|id| matches!(id.kind, KeyKind::Thread | KeyKind::Space))
+            .filter(|id| matches!(id.kind, KeyKind::Thread | KeyKind::Space | KeyKind::Memory))
             .filter_map(|id| d.keys.get(id).and_then(|k| to_entry(id, k)))
             .collect()
     }
@@ -660,5 +670,48 @@ mod tests {
         assert!(vault.expire(8_999).is_empty());
         assert_eq!(vault.expire(9_000), vec!["a".to_owned()]);
         assert!(vault.get("a").is_none());
+    }
+
+    /// `MK` (15 §4.4) : la `ref` est le `userId` du délégant ; seule la version courante va au worker parent ;
+    /// jamais à la conversation d'un autre utilisateur.
+    #[test]
+    fn cle_de_memoire_du_delegant_seulement_version_courante() {
+        let f = fixture();
+        let user = EcSigningKey::generate(&mut OsRandom).unwrap();
+        let c = ctx("a", "d1", 1_000, 1_000 + 86_400);
+        let (wrap, sig, entries) = delegate(
+            &f,
+            &user,
+            &c,
+            &[("conv", "convA", [9; 32]), ("memory", "a", [0x6d; 32]), ("memory", "b", [0x6e; 32])],
+        );
+        let mut d =
+            OpenDelegation::accept(&me(&f), 1_100, c.clone(), &user.public_key().unwrap(), &wrap, &sig).unwrap();
+        for (kind, r, ct) in &entries {
+            let id = d.add_entry(kind, r, 1, ct);
+            // `ref` d'un autre utilisateur : entrée inutilisable, comptée, jamais gardée.
+            assert_eq!(id.is_some(), r != "b", "{kind}:{r}");
+        }
+        assert_eq!(d.entries_rejected(), 1);
+        let mut vault = Vault::default();
+        vault.install(d);
+        let keys = vault.keys_for_conversation("a", "convA", 1_100).unwrap();
+        let mem: Vec<_> = keys.iter().filter(|k| k.kind == KeyKind::Memory).collect();
+        assert_eq!(mem.len(), 1);
+        assert_eq!((mem[0].reference.as_str(), mem[0].version, mem[0].key.as_slice()), ("a", 1, &[0x6d; 32][..]));
+        // Pas de `MK` pour un utilisateur sans entrée `memory`.
+        let c2 = ctx("c", "d2", 1_000, 1_000 + 86_400);
+        let (w, s, e) = delegate(&f, &user, &c2, &[("conv", "convC", [8; 32])]);
+        let mut d2 = OpenDelegation::accept(&me(&f), 1_100, c2, &user.public_key().unwrap(), &w, &s).unwrap();
+        for (kind, r, ct) in &e {
+            assert!(d2.add_entry(kind, r, 1, ct).is_some());
+        }
+        vault.install(d2);
+        let k2 = vault.keys_for_conversation("c", "convC", 1_100).unwrap();
+        assert!(!k2.iter().any(|k| k.kind == KeyKind::Memory));
+        assert!(!k2.iter().any(|k| k.key.as_slice() == [0x6d; 32]), "MK de A jamais donnée à C");
+        // Synchro vers un worker en cours : `MK` ajoutée ou retirée suit comme thread et space.
+        let id = KeyId { kind: KeyKind::Memory, reference: "a".into(), version: 1 };
+        assert_eq!(vault.org_keys("a", &[id], 1_100).len(), 1);
     }
 }

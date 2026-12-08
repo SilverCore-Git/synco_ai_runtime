@@ -204,7 +204,7 @@ pub fn child_key_ids(held: &[crate::vault::KeyId], profile: ChildProfile, refs: 
         .filter(|k| match k.kind {
             KeyKind::Thread => refs.threads.contains(&k.reference),
             KeyKind::Space => refs.spaces.contains(&k.reference),
-            KeyKind::Conv | KeyKind::LlmCredential => false,
+            KeyKind::Conv | KeyKind::Memory | KeyKind::LlmCredential => false,
         })
         .cloned()
         .collect()
@@ -1781,6 +1781,28 @@ mod tests {
 
     fn kid(kind: KeyKind, r: &str, v: u64) -> KeyId {
         KeyId { kind, reference: r.into(), version: v }
+    }
+
+    /// Invariant §8 (L17-mem-rt) : un enfant ne reçoit jamais `MK`, même d'un profil `synco` avec des `refs`, et même
+    /// si une `MK` du propriétaire figure parmi les clés détenues. Échoue si `child_key_ids` laisse passer `Memory`.
+    #[test]
+    fn un_enfant_ne_recoit_jamais_mk() {
+        let held = vec![
+            kid(KeyKind::Memory, "u1", 1),
+            kid(KeyKind::Memory, "u1", 2),
+            kid(KeyKind::Thread, "t1", 1),
+            kid(KeyKind::Space, "s1", 1),
+        ];
+        // `memory:u1` demandé en ressource : refusé à la validation ou sans effet sur les clés remises.
+        let r = refs(&["thread:t1", "space:s1"]);
+        for p in [ChildProfile::Synco, ChildProfile::Web, ChildProfile::Analyst] {
+            let got = child_key_ids(&held, p, &r);
+            assert!(!got.iter().any(|k| k.kind == KeyKind::Memory), "{p:?} : MK remise à un enfant");
+        }
+        // Même avec `memory:u1` parmi les `refs` : aucune `MK`, les `thread` et `space` des `refs` restent remis.
+        let r2 = refs(&["thread:t1", "space:s1", "memory:u1"]);
+        let got = child_key_ids(&held, ChildProfile::Synco, &r2);
+        assert_eq!(got, vec![kid(KeyKind::Thread, "t1", 1), kid(KeyKind::Space, "s1", 1)]);
     }
 
     #[test]

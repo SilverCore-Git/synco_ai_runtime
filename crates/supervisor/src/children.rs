@@ -713,9 +713,32 @@ pub struct ParentInfo {
     pub cdn: bool,
     /// `maxSubagentsPerTurn` de l'org, borné par [`MAX_PER_TURN`].
     pub max_per_turn: u64,
+    /// `maxStrongTokensPerTurn` de l'org (15 §6.8) ; `u64::MAX` = aucun plafond (API ancienne).
+    pub max_strong_tokens: u64,
+    /// Tokens des enfants du palier `strong` dans le tour en cours, d'après le compteur du mandataire (`usage`).
+    /// Remis à zéro à la fin réelle du tour ([`Registry::on_status`]).
+    pub strong_used: std::sync::atomic::AtomicU64,
 }
 
 impl ParentInfo {
+    /// Tokens restants sous le plafond `strong` du tour (0 : atteint, le routeur redescend à `main`).
+    #[must_use]
+    pub fn strong_tokens_left(&self) -> u64 {
+        self.max_strong_tokens.saturating_sub(self.strong_used.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Impute au tour les tokens d'un enfant : seuls ceux du palier `strong` comptent.
+    pub fn note_child_usage(&self, tier: Option<Tier>, prompt: u64, completion: u64) {
+        if tier == Some(Tier::Strong) {
+            let n = prompt.saturating_add(completion);
+            let _ = self.strong_used.fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |v| Some(v.saturating_add(n)),
+            );
+        }
+    }
+
     /// Politique `subagents` du dernier bail connu (PC146 : relue à chaque usage).
     #[must_use]
     pub fn subagents_allowed(&self) -> bool {
@@ -891,6 +914,7 @@ impl Registry {
             && !queued
         {
             p.turn_count = 0;
+            p.info.strong_used.store(0, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
@@ -1175,6 +1199,34 @@ async fn consume_grant(rt: &Arc<Runtime>, session: &str, auth_id: &str, once: &[
     Err("model_grant_required")
 }
 
+/// Palier et modèle d'un enfant (15 §6.4) : le routeur du worker, avec le plafond `strong` **du tour** tenu par le
+/// superviseur d'après les `usage` des enfants ([`ParentInfo::strong_tokens_left`]) ; atteint, `strong` devient `main`.
+fn route_child(
+    info: &ParentInfo,
+    models: &TierModels,
+    profile: ChildProfile,
+    difficulty: Difficulty,
+    context_tokens: u64,
+    main_effort: pipe::ReasoningEffort,
+) -> model_router::Route {
+    model_router::route(
+        &RouteInput {
+            usage: Usage::Child,
+            profile: Some(match profile {
+                ChildProfile::Synco => Profile::Synco,
+                ChildProfile::Web => Profile::Web,
+                ChildProfile::Analyst => Profile::Analyst,
+            }),
+            difficulty,
+            context_tokens,
+            strong_tokens_left: info.strong_tokens_left(),
+            models,
+            main_effort,
+        },
+        &|_| None,
+    )
+}
+
 /// Décide tout ce qu'un enfant reçoit (15 §2.4, §6.4, §6.6, §6.7 ; 06 §3.4 ; 10 §5).
 async fn prepare(
     rt: &Arc<Runtime>,
@@ -1198,23 +1250,7 @@ async fn prepare(
     let context =
         u64::try_from(msg.task.len().saturating_add(msg.input.as_ref().map_or(0, String::len)) / 4).unwrap_or(u64::MAX);
     let routed = tier_models.as_ref().map(|models| {
-        let r = model_router::route(
-            &RouteInput {
-                usage: Usage::Child,
-                profile: Some(match profile {
-                    ChildProfile::Synco => Profile::Synco,
-                    ChildProfile::Web => Profile::Web,
-                    ChildProfile::Analyst => Profile::Analyst,
-                }),
-                difficulty: Difficulty::parse(msg.difficulty.as_deref()),
-                context_tokens: context,
-                // Le plafond `strong` (`maxStrongTokensPerTurn`) est tenu au mandataire (L17-model+byok).
-                strong_tokens_left: u64::MAX,
-                models,
-                main_effort,
-            },
-            &|_| None,
-        );
+        let r = route_child(info, models, profile, Difficulty::parse(msg.difficulty.as_deref()), context, main_effort);
         (r, models.clone())
     });
     // 2. Autre fournisseur ou modèle : seulement avec une autorisation lue dans l'API.
@@ -1240,8 +1276,13 @@ async fn prepare(
                 let (r, models) = routed.ok_or("model_not_allowed")?;
                 // `{ palier choisi } ∪ { paliers supérieurs }` (repli 15 §6.9), dédoublonné.
                 let mut allowed: Vec<String> = Vec::new();
+                let strong_capped = info.strong_tokens_left() == 0;
                 for t in [Tier::Light, Tier::Main, Tier::Strong].into_iter().filter(|t| *t >= r.tier) {
                     let m = models.model(t).to_owned();
+                    // Plafond `strong` atteint : le repli ne remonte pas au palier le plus cher.
+                    if t == Tier::Strong && strong_capped && m != r.model {
+                        continue;
+                    }
                     if !allowed.contains(&m) {
                         allowed.push(m);
                     }
@@ -1547,6 +1588,7 @@ async fn run_child(
                     }
                     if let Some((p, c)) = child_meter.and_then(|m| usage.next(m)) {
                         billed = (billed.0.saturating_add(p), billed.1.saturating_add(c));
+                        info.note_child_usage(tier, p, c);
                         send_event(&info.tx, &child_id, "usage", usage_event(p, c));
                     }
                 }
@@ -1555,6 +1597,7 @@ async fn run_child(
         // Derniers tokens facturés, signalés avant l'évènement terminal.
         if let Some((p, c)) = meters.last().and_then(|m| usage.next(m)) {
             billed = (billed.0.saturating_add(p), billed.1.saturating_add(c));
+            info.note_child_usage(tier, p, c);
             send_event(&info.tx, &child_id, "usage", usage_event(p, c));
         }
     } else {
@@ -2409,6 +2452,8 @@ mod tests {
                 granted_at: Instant::now(),
                 cdn: false,
                 max_per_turn: MAX_PER_TURN,
+                max_strong_tokens: u64::MAX,
+                strong_used: std::sync::atomic::AtomicU64::new(0),
             }),
             turn_count: 0,
             used: HashSet::new(),
@@ -2509,5 +2554,67 @@ mod tests {
         let big = json!([{ "x": "y".repeat(MAX_PROPOSALS_BYTES) }]);
         assert_eq!(bound_proposals(&big), None);
         assert_eq!(bound_proposals(&json!("texte")), None);
+    }
+    fn strong_models() -> TierModels {
+        TierModels { light: "l".into(), main: "m".into(), strong: "s".into() }
+    }
+
+    fn capped(max: u64) -> ParentInfo {
+        let mut info = Arc::try_unwrap(parent_entry(1).info).ok().unwrap();
+        info.max_strong_tokens = max;
+        info
+    }
+
+    /// D4 : le plafond `strong` du tour est tenu par le superviseur, nourri par les `usage` des enfants ; atteint,
+    /// `strong` redescend à `main` (15 §6.8). Échoue si `prepare` repasse `u64::MAX` au routeur.
+    #[test]
+    fn plafond_strong_du_tour_tenu_par_le_superviseur() {
+        let info = capped(1_000);
+        let models = strong_models();
+        let high = |info: &ParentInfo| {
+            route_child(info, &models, ChildProfile::Synco, Difficulty::High, 10, pipe::ReasoningEffort::Medium)
+        };
+        assert_eq!(high(&info).tier, Tier::Strong);
+        // Seuls les tokens du palier `strong` comptent.
+        info.note_child_usage(Some(Tier::Main), 5_000, 5_000);
+        info.note_child_usage(None, 5_000, 5_000);
+        assert_eq!(info.strong_tokens_left(), 1_000);
+        info.note_child_usage(Some(Tier::Strong), 600, 300);
+        assert_eq!(info.strong_tokens_left(), 100);
+        assert_eq!(high(&info).tier, Tier::Strong, "il reste de la place");
+        info.note_child_usage(Some(Tier::Strong), 80, 40);
+        assert_eq!(info.strong_tokens_left(), 0);
+        let r = high(&info);
+        assert_eq!((r.tier, r.model.as_str()), (Tier::Main, "m"), "plafond atteint : main, sans erreur");
+    }
+
+    /// Champ absent (API ancienne) : aucun plafond, comportement d'avant.
+    #[test]
+    fn sans_plafond_servi_strong_reste_disponible() {
+        let info = capped(u64::MAX);
+        info.note_child_usage(Some(Tier::Strong), 50_000_000, 50_000_000);
+        assert!(info.strong_tokens_left() > 0);
+        let r = route_child(
+            &info,
+            &strong_models(),
+            ChildProfile::Synco,
+            Difficulty::High,
+            10,
+            pipe::ReasoningEffort::Medium,
+        );
+        assert_eq!(r.tier, Tier::Strong);
+    }
+
+    /// Le compteur du tour repart de zéro à la fin réelle du tour, pas avant.
+    #[test]
+    fn le_compteur_strong_repart_a_zero_a_la_fin_du_tour() {
+        let mut reg = Registry::default();
+        reg.parents.insert("s1".into(), parent_entry(1));
+        let info = Arc::clone(&reg.parents["s1"].info);
+        info.note_child_usage(Some(Tier::Strong), 70, 30);
+        reg.on_status("s1", "running");
+        assert_eq!(info.strong_used.load(std::sync::atomic::Ordering::SeqCst), 100, "tour en cours");
+        reg.on_status("s1", "idle");
+        assert_eq!(info.strong_used.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

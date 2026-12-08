@@ -315,6 +315,10 @@ pub struct Rendered {
     pub text: String,
     /// Ressources comptées dans la limite de la conversation (références retenues + extrait).
     pub refs: usize,
+    /// Dont extraits de MP retenus (0 ou 1) : `refs - excerpts` fiches de ressources.
+    pub excerpts: usize,
+    /// Les fiches seulement (sans l'extrait ni la mention d'écart) : ce que voit le résumeur de compactage.
+    pub cards: String,
 }
 
 fn label(v: Option<&Value>) -> Option<String> {
@@ -396,6 +400,8 @@ pub fn render_attachments(plain: &str, refs_before: usize) -> Option<Rendered> {
     let mut room = MAX_REFS_PER_CONVERSATION.saturating_sub(refs_before);
     let mut used = 0usize;
     let mut sections: Vec<String> = Vec::new();
+    let mut cards = String::new();
+    let mut excerpts = 0usize;
     let mut dropped = 0usize;
     if let Some(list) = doc.get("contextRefs").and_then(Value::as_array) {
         let mut lines = Vec::new();
@@ -419,10 +425,11 @@ pub fn render_attachments(plain: &str, refs_before: usize) -> Option<Rendered> {
             lines.push(line);
         }
         if !lines.is_empty() {
-            sections.push(format!(
+            cards = format!(
                 "[Ressources jointes par l'utilisateur à ce message : des références, pas des copies. Lis-les avec read_resource, cherche dedans avec search_in_resource ; ses droits sont relus à chaque lecture.]\n{}",
                 lines.join("\n")
-            ));
+            );
+            sections.push(cards.clone());
         }
     }
     if let Some(x) = doc.get("dmExcerpt").filter(|x| !x.is_null()) {
@@ -432,6 +439,7 @@ pub fn render_attachments(plain: &str, refs_before: usize) -> Option<Rendered> {
             match render_excerpt(x) {
                 Ok(t) => {
                     used = used.saturating_add(1);
+                    excerpts = 1;
                     sections.push(t);
                 }
                 Err(why) => sections.push(format!(
@@ -444,7 +452,7 @@ pub fn render_attachments(plain: &str, refs_before: usize) -> Option<Rendered> {
     if dropped > 0 {
         sections.push(format!("[{dropped} pièce(s) jointe(s) écartée(s) : type non lisible ou limite de 5 par message et 20 par conversation atteinte.]"));
     }
-    (!sections.is_empty()).then(|| Rendered { text: sections.join("\n\n"), refs: used })
+    (!sections.is_empty()).then(|| Rendered { text: sections.join("\n\n"), refs: used, excerpts, cards })
 }
 
 /// Texte d'un message utilisateur **pour le modèle** : le texte, suivi des pièces jointes rendues
@@ -462,19 +470,28 @@ pub fn user_content_for_llm(
     sealed_attachments: Option<&Value>,
     refs: &mut usize,
 ) -> String {
-    let Some(sealed) = sealed_attachments.and_then(Value::as_str).filter(|s| s.starts_with("gcm1:")) else {
-        return text.to_owned();
-    };
-    let Ok(plain) = synco_e2ee::session::decrypt_field(ck, session_id, message_id, "attachments", sealed) else {
-        return text.to_owned();
-    };
-    match render_attachments(&plain, *refs) {
-        Some(r) => {
-            *refs = refs.saturating_add(r.refs);
-            if text.is_empty() { r.text } else { format!("{text}\n\n{}", r.text) }
-        }
+    match rendered_attachments(ck, session_id, message_id, sealed_attachments, refs) {
+        Some(r) if text.is_empty() => r.text,
+        Some(r) => format!("{text}\n\n{}", r.text),
         None => text.to_owned(),
     }
+}
+
+/// Pièces jointes déchiffrées et rendues d'un message (même règles que [`user_content_for_llm`], qui y ajoute le
+/// texte) : `None` si rien n'est joint ou si le scellé est illisible. `refs` est incrémenté des ressources retenues.
+#[must_use]
+pub fn rendered_attachments(
+    ck: &synco_e2ee::SymmetricKey,
+    session_id: &str,
+    message_id: &str,
+    sealed_attachments: Option<&Value>,
+    refs: &mut usize,
+) -> Option<Rendered> {
+    let sealed = sealed_attachments.and_then(Value::as_str).filter(|s| s.starts_with("gcm1:"))?;
+    let plain = synco_e2ee::session::decrypt_field(ck, session_id, message_id, "attachments", sealed).ok()?;
+    let r = render_attachments(&plain, *refs)?;
+    *refs = refs.saturating_add(r.refs);
+    Some(r)
 }
 
 #[cfg(test)]

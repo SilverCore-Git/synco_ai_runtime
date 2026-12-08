@@ -44,7 +44,7 @@ Date : ______  Runtime (commit) : ______  API : ______  App : ______  Fournisseu
 
 - [ ] Réglages IA → onglet « Mémoire » → ajouter « Réponds-moi en tableaux ». → Souvenir listé avec sa date d'expiration (dans 1 an).
 - [ ] **MK écrite par l'app, lue par le worker** : nouvelle conversation **de fond**, demander une comparaison. → Réponse en tableau ; mention « 1 souvenir utilisé ».
-- [ ] Demander « retiens que mon équipe est #ops ». → Attendu par la spec : une carte « Retenir ». Aujourd'hui l'outil `propose_memory` n'existe pas (défaut D1) : noter ce que fait l'agent.
+- [ ] Demander « retiens que mon équipe est #ops ». → Attendu : une carte « Retenir » (outil `propose_memory`, ajouté par L17-fix) ; cliquer écrit le souvenir, ne pas cliquer n'écrit rien. Vérifier aussi que, mémoire éteinte ou politique fermée, l'agent n'appelle pas l'outil.
 - [ ] Éteindre « Utiliser ma mémoire ». Attendre 1 minute, nouvelle conversation de fond. → Plus de tableau imposé, aucune mention de souvenir.
 - [ ] **Régime server avec mémoire** : rallumer, conversation **non** de fond avec OpenAI/Mistral/Gemini. → Réponse en tableau ; recharger la conversation : le bloc mémoire n'apparaît nulle part dans l'historique.
 - [ ] « Tout effacer ». → Liste vide ; la conversation suivante n'utilise plus rien.

@@ -22,6 +22,8 @@ pub enum EntryKindName {
     Space,
     /// Clé de conversation.
     Conv,
+    /// Clé de mémoire `MK`.
+    Memory,
 }
 
 /// Entrée retirée d'une délégation.

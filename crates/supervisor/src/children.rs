@@ -204,7 +204,7 @@ pub fn child_key_ids(held: &[crate::vault::KeyId], profile: ChildProfile, refs: 
         .filter(|k| match k.kind {
             KeyKind::Thread => refs.threads.contains(&k.reference),
             KeyKind::Space => refs.spaces.contains(&k.reference),
-            KeyKind::Conv | KeyKind::LlmCredential => false,
+            KeyKind::Conv | KeyKind::Memory | KeyKind::LlmCredential => false,
         })
         .cloned()
         .collect()
@@ -1812,6 +1812,28 @@ mod tests {
         KeyId { kind, reference: r.into(), version: v }
     }
 
+    /// Invariant §8 (L17-mem-rt) : un enfant ne reçoit jamais `MK`, même d'un profil `synco` avec des `refs`, et même
+    /// si une `MK` du propriétaire figure parmi les clés détenues. Échoue si `child_key_ids` laisse passer `Memory`.
+    #[test]
+    fn un_enfant_ne_recoit_jamais_mk() {
+        let held = vec![
+            kid(KeyKind::Memory, "u1", 1),
+            kid(KeyKind::Memory, "u1", 2),
+            kid(KeyKind::Thread, "t1", 1),
+            kid(KeyKind::Space, "s1", 1),
+        ];
+        // `memory:u1` demandé en ressource : refusé à la validation ou sans effet sur les clés remises.
+        let r = refs(&["thread:t1", "space:s1"]);
+        for p in [ChildProfile::Synco, ChildProfile::Web, ChildProfile::Analyst] {
+            let got = child_key_ids(&held, p, &r);
+            assert!(!got.iter().any(|k| k.kind == KeyKind::Memory), "{p:?} : MK remise à un enfant");
+        }
+        // Même avec `memory:u1` parmi les `refs` : aucune `MK`, les `thread` et `space` des `refs` restent remis.
+        let r2 = refs(&["thread:t1", "space:s1", "memory:u1"]);
+        let got = child_key_ids(&held, ChildProfile::Synco, &r2);
+        assert_eq!(got, vec![kid(KeyKind::Thread, "t1", 1), kid(KeyKind::Space, "s1", 1)]);
+    }
+
     #[test]
     fn demande_controlee() {
         assert!(validate_spawn(&spawn(ChildProfile::Synco, &["thread:t1", "space:s1", "file:f1"])).is_ok());
@@ -2006,6 +2028,7 @@ mod tests {
             (Get, "e2ee/search-index/workspace/s2"),
             (Post, "tickets/llm"),
             (Put, "conversations/sess1/transcript"),
+            (Get, "conversations/sess1/memory"),
             (Get, "e2ee/members/keys"),
             (Get, "e2ee/threads/t1//messages"),
         ]
@@ -2092,6 +2115,10 @@ mod tests {
             (Post, p(&format!("conversations/{S}/artifacts")), Some(b"{}")),
             (Get, p(&format!("conversations/{S}/model-grants")), None),
             (Post, p(&format!("conversations/{S}/memory")), Some(b"{}")),
+            // Mémoire de l'agent (15 §8) : la LECTURE des souvenirs est réservée au worker parent.
+            (Get, p(&format!("conversations/{S}/memory")), None),
+            (Get, p(&format!("conversations/{S}/memory?cursor=3a4b5c6d-7e8f-4a1b-9c2d-3e4f5a6b7c8d")), None),
+            (Get, p("conversations/autre/memory"), None),
             (Post, p("delegations/d1/entries"), Some(b"{}")),
             (Post, p("e2ee/threads"), Some(b"{}")),
             (Post, p("e2ee/threads/t1/messages"), Some(b"{}")),

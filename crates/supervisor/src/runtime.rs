@@ -412,7 +412,7 @@ impl Runtime {
             let adds = st.vault.org_keys(user, added, now_secs());
             let removes: Vec<KeyEntry> = removed
                 .iter()
-                .filter(|k| matches!(k.kind, KeyKind::Thread | KeyKind::Space))
+                .filter(|k| matches!(k.kind, KeyKind::Thread | KeyKind::Space | KeyKind::Memory))
                 .filter_map(|k| {
                     Some(KeyEntry {
                         kind: k.kind,
@@ -530,6 +530,7 @@ impl Runtime {
                             EntryKindName::Thread => KeyKind::Thread,
                             EntryKindName::Space => KeyKind::Space,
                             EntryKindName::Conv => KeyKind::Conv,
+                            EntryKindName::Memory => KeyKind::Memory,
                         },
                         reference: e.reference.clone(),
                         version: e.version,

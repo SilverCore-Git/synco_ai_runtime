@@ -472,4 +472,59 @@ mod tests {
         assert!(r.lines("u1").join("\n").contains("created_threads.rejected"));
         assert!(forget_user(dir.path(), Some(&keys), "u1", false).unwrap().rejected_files.is_empty());
     }
+
+    /// L17-mem-rt (15 §4.6) : la mémoire de l'agent ne laisse **aucune trace sur disque** : une entrée de
+    /// délégation `memory` (`MK`) n'existe qu'en mémoire (coffre), donc ni le répertoire d'état ni ce que
+    /// `forget-user` réécrit ne contiennent `MK` (en octets, hexadécimal ou base64) ; l'effacement de la personne
+    /// ne dépend d'aucun fichier de souvenir. Le coffre, lui, efface `MK` avec la délégation de la personne
+    /// (révocation, départ de l'org). Échoue si `MK` était écrite dans un des fichiers d'état.
+    #[test]
+    fn la_cle_de_memoire_ne_touche_jamais_le_disque_et_part_avec_la_delegation() {
+        use crate::vault::{OpenDelegation, Vault};
+        use runtime_protocol::pipe::KeyKind;
+        use synco_e2ee::delegation::{self, DelegationContext, DelegationKey, EntryKind, RuntimeSelf, Scope};
+        use synco_e2ee::ec::{EcSigningKey, EcdhSecret};
+        use synco_e2ee::{OsRandom, SymmetricKey};
+
+        let mk = [0x6d_u8; 32];
+        let keys = crate::keys::generate().unwrap();
+        let dir = setup(&keys);
+        let kex = EcdhSecret::generate(&mut OsRandom).unwrap();
+        let fpr = "ab".repeat(32);
+        let me = RuntimeSelf { runtime_id: "rt1", org_id: "org1", fpr_hex: &fpr, kex: &kex, max_lifetime_secs: 86_400 };
+        let ctx = DelegationContext {
+            user_id: "u1".into(),
+            org_id: "org1".into(),
+            runtime_id: "rt1".into(),
+            delegation_id: "d1".into(),
+            scope: Scope::Org,
+            iat: 1_000,
+            exp: 2_000,
+        };
+        let user = EcSigningKey::generate(&mut OsRandom).unwrap();
+        let dk = DelegationKey::generate(&mut OsRandom).unwrap();
+        let wrap = delegation::seal_delegation(&ctx, &kex.public_key().unwrap(), &dk, &mut OsRandom).unwrap();
+        let sig = delegation::sign_mandate(&user, &ctx, &fpr, &wrap).unwrap();
+        let ct =
+            delegation::seal_entry(&dk, &ctx, EntryKind::Memory, "u1", 1, &SymmetricKey::from_bytes(mk), &mut OsRandom)
+                .unwrap();
+        let mut d = OpenDelegation::accept(&me, 1_100, ctx, &user.public_key().unwrap(), &wrap, &sig).unwrap();
+        assert!(d.add_entry("memory", "u1", 1, &ct).is_some());
+        let mut vault = Vault::default();
+        vault.install(d);
+        assert!(vault.get("u1").unwrap().key_ids().iter().any(|k| k.kind == KeyKind::Memory));
+
+        let needles: Vec<Vec<u8>> =
+            vec![mk.to_vec(), "6d".repeat(32).into_bytes(), synco_e2ee::encoding::b64(&mk).into_bytes()];
+        let leaks = |dir: &Path| snapshot(dir).values().filter(|b| needles.iter().any(|n| contains(b, n))).count();
+        assert_eq!(leaks(dir.path()), 0, "MK sur disque avant l'effacement");
+        let before = residue(dir.path(), &keys, "u1");
+        assert!(before > 0);
+        forget_user(dir.path(), Some(&keys), "u1", false).unwrap();
+        assert_eq!(leaks(dir.path()), 0, "MK sur disque après l'effacement");
+        assert_eq!(residue(dir.path(), &keys, "u1"), 0);
+        // La délégation de la personne retirée (révocation) emporte `MK`.
+        assert!(vault.remove_user("u1"));
+        assert!(vault.keys_for_conversation("u1", "s", 1_100).is_none());
+    }
 }

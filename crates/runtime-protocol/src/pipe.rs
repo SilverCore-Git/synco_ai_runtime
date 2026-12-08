@@ -156,6 +156,8 @@ pub enum KeyKind {
     Space,
     /// Secret d'un fournisseur LLM (D1 : configuré dans le runtime).
     LlmCredential,
+    /// Clé de mémoire `MK` de l'utilisateur (15 §4.4) : worker parent seulement, jamais un enfant.
+    Memory,
 }
 
 impl KeyKind {
@@ -164,6 +166,7 @@ impl KeyKind {
             Self::Conv => 0x01,
             Self::Thread => 0x02,
             Self::Space => 0x03,
+            Self::Memory => 0x04,
             Self::LlmCredential => 0x10,
         }
     }
@@ -173,6 +176,7 @@ impl KeyKind {
             0x01 => Some(Self::Conv),
             0x02 => Some(Self::Thread),
             0x03 => Some(Self::Space),
+            0x04 => Some(Self::Memory),
             0x10 => Some(Self::LlmCredential),
             _ => None,
         }
@@ -185,6 +189,7 @@ impl KeyKind {
             Self::Conv => "conv",
             Self::Thread => "thread",
             Self::Space => "space",
+            Self::Memory => "memory",
             Self::LlmCredential => "llm_credential",
         }
     }
@@ -196,6 +201,7 @@ impl KeyKind {
             "conv" => Some(Self::Conv),
             "thread" => Some(Self::Thread),
             "space" => Some(Self::Space),
+            "memory" => Some(Self::Memory),
             "llm_credential" => Some(Self::LlmCredential),
             _ => None,
         }
@@ -1325,8 +1331,20 @@ mod tests {
         assert!(KeyFrame::decode(&extra).is_err(), "octets en trop");
         assert!(KeyFrame::decode(&ok[..ok.len() - 1]).is_err(), "tronquée");
         let mut bad_kind = ok.to_vec();
-        bad_kind[3] = 0x04;
+        bad_kind[3] = 0x7f;
         assert!(KeyFrame::decode(&bad_kind).is_err(), "genre de clé inconnu");
+    }
+
+    /// `MK` (L17-mem-rt) : genre `0x04`, 32 octets, aller-retour ; jamais admise comme annonce d'un worker.
+    #[test]
+    fn cle_de_memoire() {
+        let f = KeyFrame { op: KeyOp::Add, entries: vec![entry(KeyKind::Memory, "u1", &[7; 32])] };
+        let back = KeyFrame::decode(&f.encode().unwrap()[..]).unwrap();
+        assert_eq!(back.entries[0].kind, KeyKind::Memory);
+        assert_eq!(KeyKind::parse("memory"), Some(KeyKind::Memory));
+        assert_eq!(KeyKind::Memory.as_str(), "memory");
+        assert!(KeyFrame { op: KeyOp::Add, entries: vec![entry(KeyKind::Memory, "u1", &[7; 31])] }.encode().is_err());
+        assert!(!f.is_created_thread_key(), "un worker ne peut pas annoncer une MK");
     }
 
     #[test]

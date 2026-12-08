@@ -1936,3 +1936,46 @@ Un commit par point, chacun avec un test qui échoue sans lui.
 - Vérifié : `cargo fmt --check`, `clippy --workspace -D warnings`, `cargo test --workspace`, `sandbox-host.sh`, `read-from-worker.ts` OK.
 - **Revue de sécurité, G6** : la réponse d'une carte d'accord ne relance l'enfant que si l'appel visé est un `spawn_subagent` au statut `pending` sans aucun message `tool` (`Agent::awaits_model_access`, contrôlé dans `decision` et dans `resume_after_model_access`). Sinon : `stale_decision`, aucun `child_spawn`. L'attente (`pendingToolCall`) est servie en clair et la réponse chiffrée peut être rejouée : un serveur ne peut plus relancer une sous-tâche terminée. Test : `reponse_rejouee_sur_un_appel_termine_ne_relance_pas_l_enfant` (accord et refus), vérifié par mutation.
 - **Accord absent au lancement (15 §6.6.4)** : après « Autoriser », un `model_grant_required` au lancement (accord retiré, `once` déjà consommé) ne rend plus d'erreur `GRANT_NOTE` : l'enfant, qui n'a jamais démarré, repart une seule fois sur le fournisseur de la conversation, résultat `modelFallback: "refused"` (valeur unique du plan, lecture stricte : pas de nouvelle valeur), sans seconde carte. Test : `accord_absent_au_lancement_replie_sur_le_fournisseur_de_la_conversation`, vérifié par mutation.
+### L17-mem-rt (mémoire de l'agent côté runtime) — 2026-12-08
+
+- **`kind` `memory`** : `EntryKind::Memory` (`synco-e2ee`), `KeyKind::Memory` (genre `0x04`, 32 octets) et
+  `EntryKindName::Memory` (`runtime-protocol`) ; `vault.rs` n'accepte l'entrée que si `ref` = `userId` du délégant et
+  `version ≥ 1` (sinon comptée `entry_unusable`, comme avant pour un `kind` inconnu : un runtime ancien ignore la
+  mémoire sans casser). `keys_for_conversation` ajoute la `MK` de la **version courante** au worker parent ;
+  `org_keys` et les retraits la synchronisent vers un worker en cours.
+- **Worker** : `keys.rs` (`KeyStore::memory`, version la plus haute, effacée à `clear`) ; `memory.rs` : AAD
+  `aimem:<orgId>:<userId>:<entryId>:memory` (`decrypt_field` refuse `:` dans `sessionId`, donc `primitives::open`
+  direct), lecture `GET …/memory` (3 pages au plus, une ligne d'une autre `mkVersion` ou illisible est ignorée),
+  sélection lexicale (tout si ≤ 2 000 jetons estimés, sinon 20 au plus par recoupement de mots, accents et pluriel
+  simple repliés, égalités au plus récent, puis budget), bloc `[MÉMOIRE DE L'UTILISATEUR]` + enveloppe
+  `<untrusted source="memory">`. Injection : `agent/memory_inject.rs` (bloc disjoint) ; `agent.rs` : un champ, un
+  appel avant chaque appel au modèle, le bloc ajouté à la suite du prompt, `memories_injected` renseigné (bloc
+  `memory` du prompt). Cache en mémoire seulement, oublié si `MK` change ou disparaît (« Tout effacer »).
+- **Enfant** : `child_key_ids` ne remet jamais `Memory` (test `un_enfant_ne_recoit_jamais_mk`) ; la route `…/memory`
+  reste hors de la liste fermée de l'enfant (test existant).
+- **`forget-user`** : le coffre est en mémoire seulement, aucun fichier d'état ne porte `MK` ; test
+  `la_cle_de_memoire_ne_touche_jamais_le_disque_et_part_avec_la_delegation` (octets, hex, base64 absents avant et
+  après ; retrait du coffre).
+- **Vecteurs `memory-envelope.json`** rejoués en Rust : `envelopeCases` (`verify_key_envelope`), `entryCases`
+  (`memory::decrypt_entry`), `delegationEntry` et `delegationCases` (`synco-e2ee/tests/memory_entry.rs`).
+- **Écarts** : `KeyKind`/`EntryKindName`/`EntryKind` touchent `runtime-protocol` et `synco-e2ee` (hors liste du §10,
+  strictement nécessaire) ; `tests/common/mod.rs` reçoit un champ et une route `GET …/memory` ; l'interrupteur
+  « Utiliser ma mémoire » n'a pas de route côté runtime (`MK` absente de la délégation = rien injecté) ; `expiresAt`
+  n'est pas contrôlé par le worker (la purge est celle de l'API). `propose_memory` n'est pas un outil du worker
+  (absent du manifeste, hors périmètre).
+- **Tests** : `cargo test --workspace` 625/0 ; clippy `-D warnings` et `fmt --check` propres ; `sandbox-host.sh`
+  14/0 + `aller_retour_avec_bac_a_sable` vert ; trois mutations (`child_key_ids`, enveloppe `untrusted`, `ref` de
+  l'entrée) détectées.
+
+### L17-mem-fix (relecture crypto et sécurité de la mémoire, côté runtime) — 2026-12-08
+
+- **Relecture à 60 s** (`memory::TTL`, comme l'app) : `Cache::reconcile(version, now)` relit quand `MK` change **ou**
+  quand la dernière lecture, réussie ou refusée, a plus de 60 s. Un refus transitoire de l'API n'est plus définitif ;
+  l'interrupteur « Utiliser ma mémoire » du compte (PC160, refus `feature_not_allowed` côté API) est suivi dans la
+  minute. Test `relecture_apres_le_ttl_meme_apres_un_refus`.
+- **Format unique du bloc** : `memory::flatten_text` aplatit tout Cc (dont U+0085), U+2028, U+2029 et les marques
+  bidi (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069) ; seules les espaces U+0020 de bord sont ôtées (le
+  `trim` de Rust et celui de JS diffèrent). Vecteurs `docs/plan/vectors/memory-inject.json` générés par synco_app
+  (`scripts/e2ee-vectors/memory-inject.ts`), rejoués ici (`vecteurs_du_bloc_injecte`) et par synco_api.
+- **Enfant** : `GET …/conversations/:id/memory` (avec ou sans curseur, autre conversation) ajouté aux routes
+  interdites du test de `route_verdict`, et à la matrice du contrat worker enfant ↔ superviseur.

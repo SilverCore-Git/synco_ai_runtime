@@ -31,6 +31,7 @@ use tokio::sync::mpsc;
 
 mod child;
 mod compaction;
+mod memory_inject;
 mod plan_run;
 mod send_file;
 mod steps;
@@ -243,6 +244,8 @@ struct Agent {
     subagents_in_turn: u64,
     /// Tokens des sous-agents du tour, imputés au tour du parent (15 §6.8).
     child_turn_tokens: u64,
+    /// Souvenirs de l'utilisateur lus avec `MK` (15 §4), en mémoire seulement (L17-mem-rt).
+    memory: crate::memory::Cache,
 }
 
 impl Agent {
@@ -306,6 +309,7 @@ impl Agent {
             compaction_retry_at: 0,
             subagents_in_turn: 0,
             child_turn_tokens: 0,
+            memory: crate::memory::Cache::default(),
             init,
         }
     }
@@ -1312,7 +1316,8 @@ impl Agent {
         if mode.is_none() {
             skip.push("plan_mode");
         }
-        prompt::assemble_without(
+        let memory = self.memory_block();
+        let assembled = prompt::assemble_without(
             &PromptInput {
                 role: PRole::Parent,
                 regime: Regime::Runtime,
@@ -1325,10 +1330,15 @@ impl Agent {
                 subagents_allowed: self.subagents_offered(),
                 resources: 0,
                 dm_excerpts: 0,
-                memories_injected: 0,
+                memories_injected: memory.as_ref().map_or(0, |(_, n)| *n),
             },
             &skip,
-        )
+        )?;
+        // Souvenirs : bloc donné comme une donnée (enveloppe `untrusted`), à la suite du prompt (15 §4.3).
+        Ok(match memory {
+            Some((block, _)) => format!("{assembled}\n\n{block}"),
+            None => assembled,
+        })
     }
 
     /// Historique au format du fournisseur : le dernier résumé de compactage remplace les tours anciens
@@ -1425,6 +1435,7 @@ impl Agent {
         let mut auth_retry = false;
         loop {
             let bearer = self.gateway_ticket(auth_retry).await?;
+            self.refresh_memory().await;
             if self.not_configured {
                 return Ok(Step { tokens: 0, end: StepEnd::Error(LlmError::NotConfigured) });
             }

@@ -1423,6 +1423,18 @@ async fn run_child(
         }
     };
     let crate::launcher::SpawnedWorker { io, mut process } = spawned;
+    // Dashboard (15 §2.7) : le worker de l'enfant est une sous-session ; identifiants, profil, palier, ressources et
+    // tokens seulement, jamais le titre ni le contenu.
+    let history_run = rt.history.begin_child_run(
+        &session,
+        &info.user_id,
+        (&ctx.provider, &model),
+        &crate::dashboard::history::ChildTag::new(&child_id, ctx.profile.as_str(), tier_name),
+        now_secs(),
+    );
+    let mono = Instant::now();
+    let mut sampler = tokio::time::interval(Duration::from_secs(5));
+    let mut billed = (0u64, 0u64);
     let (mut rd, wr) = tokio::io::split(io);
     let (tx, rx) = mpsc::channel::<ToWorker>(64);
     let writer = tokio::spawn(crate::workers::writer(wr, rx));
@@ -1522,12 +1534,19 @@ async fn run_child(
                         }
                     });
                 }
+                _ = sampler.tick() => {
+                    if let Some(u) = process.usage() {
+                        let ms = u64::try_from(mono.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        rt.history.on_sample(&history_run, u, now_secs(), ms);
+                    }
+                }
                 _ = tick.tick() => {
                     // G5 : budget de la conversation ou quota de l'enfant épuisé → l'enfant est arrêté.
                     if meters.iter().any(TokenMeter::exhausted) {
                         break End::Budget;
                     }
                     if let Some((p, c)) = child_meter.and_then(|m| usage.next(m)) {
+                        billed = (billed.0.saturating_add(p), billed.1.saturating_add(c));
                         send_event(&info.tx, &child_id, "usage", usage_event(p, c));
                     }
                 }
@@ -1535,15 +1554,25 @@ async fn run_child(
         };
         // Derniers tokens facturés, signalés avant l'évènement terminal.
         if let Some((p, c)) = meters.last().and_then(|m| usage.next(m)) {
+            billed = (billed.0.saturating_add(p), billed.1.saturating_add(c));
             send_event(&info.tx, &child_id, "usage", usage_event(p, c));
         }
     } else {
         tracing::warn!(code = "child_handshake_failed", "le worker enfant n'a pas démarré");
     }
     // Arrêt : tout enfant non terminé proprement est tué (`cgroup.kill` pour le bac à sable).
+    if let Some(u) = process.usage() {
+        let ms = u64::try_from(mono.elapsed().as_millis()).unwrap_or(u64::MAX);
+        rt.history.on_sample(&history_run, u, now_secs(), ms);
+    }
     process.kill();
-    let _ = tokio::time::timeout(Duration::from_secs(5), process.wait()).await;
+    let exit = tokio::time::timeout(Duration::from_secs(5), process.wait())
+        .await
+        .unwrap_or(crate::launcher::WorkerExit::Unknown);
     writer.abort();
+    rt.history.on_child_tokens(&history_run, billed.0, billed.1, now_secs());
+    // Un enfant est toujours tué en fin de course : « fin anormale » = refus du protocole ou échec du lancement.
+    rt.history.end_run(&history_run, exit, !started || matches!(end, End::Forbidden(_)), now_secs());
     if let End::Forbidden(code) = end {
         tracing::error!(code, "worker enfant tué (hors liste fermée)");
         rt.state.lock().await.alert(now_secs(), code);

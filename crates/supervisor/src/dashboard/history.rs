@@ -213,6 +213,37 @@ pub enum Entry {
     },
 }
 
+/// Profil d'un enfant (liste fermée de 15 §2.4) ; toute autre valeur devient `?`.
+fn clean_profile(s: &str) -> String {
+    if matches!(s, "synco" | "web" | "analyst") { s.to_owned() } else { "?".to_owned() }
+}
+
+/// Palier d'un enfant (`granted` : modèle d'un accord de l'utilisateur, 15 §6.6) ; toute autre valeur devient `?`.
+fn clean_tier(s: &str) -> String {
+    if matches!(s, "light" | "main" | "strong" | "granted") { s.to_owned() } else { "?".to_owned() }
+}
+
+/// Ce qui fait d'une exécution une **sous-session** (15 §2.7) : un worker enfant. Identifiant, profil et palier
+/// seulement (listes fermées) ; jamais le titre ni le contenu de la sous-tâche (P9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildTag {
+    /// Identifiant de l'enfant (12 caractères `[a-z0-9]`).
+    pub child_id: String,
+    /// `synco`, `web`, `analyst`.
+    pub profile: String,
+    /// `light`, `main`, `strong`, `granted`.
+    pub tier: String,
+}
+
+impl ChildTag {
+    /// Valeurs nettoyées (listes fermées).
+    #[must_use]
+    pub fn new(child_id: &str, profile: &str, tier: &str) -> Self {
+        Self { child_id: clean_id(child_id), profile: clean_profile(profile), tier: clean_tier(tier) }
+    }
+}
+
 /// Une exécution de worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -250,6 +281,9 @@ pub struct Run {
     /// Interrompue par un arrêt du superviseur (point de reprise sans fin).
     #[serde(default)]
     pub interrupted: bool,
+    /// Worker d'un sous-agent (sous-session) ; absent d'un worker de conversation et des anciens fichiers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<ChildTag>,
     /// Compteurs.
     pub totals: Totals,
     /// Consommation.
@@ -274,6 +308,9 @@ impl Run {
         self.reason = self.reason.as_deref().map(clean_reason);
         self.done_reason = self.done_reason.as_deref().map(clean_done);
         self.exit = self.exit.as_deref().map(clean_exit);
+        if let Some(c) = &mut self.child {
+            *c = ChildTag::new(&c.child_id, &c.profile, &c.tier);
+        }
         self.timeline.truncate(MAX_TIMELINE);
         for e in &mut self.timeline {
             match e {
@@ -307,6 +344,7 @@ impl Run {
             exit: self.exit.clone(),
             crashed: self.crashed,
             interrupted: self.interrupted,
+            child: self.child.clone(),
             totals: self.totals,
             res: self.res,
             by_day: self.by_day.clone(),
@@ -555,6 +593,7 @@ impl History {
             exit: None,
             crashed: false,
             interrupted: false,
+            child: None,
             totals: Totals::default(),
             res: Resources::default(),
             by_day: BTreeMap::new(),
@@ -566,6 +605,32 @@ impl History {
         g.runs.insert(run_id.clone(), run);
         g.trim();
         run_id
+    }
+
+    /// Début d'une **sous-session** : le worker d'un enfant (15 §2.7). Même exécution qu'une conversation, marquée
+    /// `child` ; les listes et totaux de session ne la comptent pas (voir `query`).
+    pub fn begin_child_run(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        (provider, model): (&str, &str),
+        tag: &ChildTag,
+        now: u64,
+    ) -> String {
+        let run_id = self.begin_run(session_id, user_id, provider, model, now);
+        if let Some(run) = lock(&self.inner).runs.get_mut(&run_id) {
+            run.child = Some(ChildTag::new(&tag.child_id, &tag.profile, &tag.tier));
+        }
+        run_id
+    }
+
+    /// Tokens facturés à une sous-session (compteur du mandataire du superviseur).
+    pub fn on_child_tokens(&self, run_id: &str, prompt: u64, completion: u64, now: u64) {
+        let mut g = lock(&self.inner);
+        let Some(run) = g.runs.get_mut(run_id) else { return };
+        run.totals.prompt = run.totals.prompt.max(prompt);
+        run.totals.completion = run.totals.completion.max(completion);
+        run.updated = now;
     }
 
     /// Changement d'état annoncé par le worker (liste fermée).

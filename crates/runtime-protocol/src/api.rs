@@ -337,6 +337,10 @@ pub struct OrgLimits {
     /// Enfants par tour (`maxSubagentsPerTurn`, 15 §2.5, 09 §2) : 0 = désactivé ; absent = 8 ; borné par le runtime.
     #[serde(default)]
     pub max_subagents_per_turn: Option<u64>,
+    /// Tokens du palier `strong` par tour (`maxStrongTokensPerTurn`, 15 §6.8, 09 §2) : atteint, `strong` redescend à
+    /// `main` ; absent (API ancienne) = aucun plafond, comme avant.
+    #[serde(default)]
+    pub max_strong_tokens_per_turn: Option<u64>,
 }
 
 /// Politique runtime de l'org.
@@ -404,5 +408,13 @@ mod tests {
     fn champs_inconnus_ignores_par_un_runtime_ancien_ou_nouveau() {
         let p = provider(r#"{"id":"openai","modelId":"m","futur":true,"gatewayUrl":"https://g.example.com"}"#);
         assert_eq!(p.gateway_url.as_deref(), Some("https://g.example.com"));
+    }
+    #[test]
+    fn plafond_strong_servi_et_absent_tolere() {
+        let base = r#""maxStepsPerTurn":1,"maxTokensPerConversation":1,"maxTokensPerTurn":1,"maxTurnDurationSecs":1,"maxOutputTokensPerCall":1"#;
+        let with: OrgLimits = serde_json::from_str(&format!("{{{base},\"maxStrongTokensPerTurn\":20000}}")).unwrap();
+        assert_eq!(with.max_strong_tokens_per_turn, Some(20_000));
+        let old: OrgLimits = serde_json::from_str(&format!("{{{base}}}")).unwrap();
+        assert_eq!(old.max_strong_tokens_per_turn, None, "API ancienne : aucun plafond");
     }
 }

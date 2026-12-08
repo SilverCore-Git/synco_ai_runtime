@@ -219,6 +219,9 @@ pub async fn launch(rt: &Arc<Runtime>, session_id: &str) -> Result<(), &'static 
         }));
         // Sous-agents (15 §2.5) : politique `subagents` du bail, `maxSubagentsPerTurn` de l'org (absent = 8).
         let max_per_turn = st.policy.as_ref().and_then(|p| p.runtime.limits.max_subagents_per_turn).unwrap_or(8);
+        // Plafond du palier `strong` par tour (15 §6.8) : absent = aucun plafond (API ancienne, comportement d'avant).
+        let max_strong_tokens =
+            st.policy.as_ref().and_then(|p| p.runtime.limits.max_strong_tokens_per_turn).unwrap_or(u64::MAX);
         crate::children::register_parent(
             rt,
             session_id,
@@ -234,6 +237,8 @@ pub async fn launch(rt: &Arc<Runtime>, session_id: &str) -> Result<(), &'static 
                 granted_at,
                 cdn,
                 max_per_turn,
+                max_strong_tokens,
+                strong_used: std::sync::atomic::AtomicU64::new(0),
             },
         );
     }

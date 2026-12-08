@@ -524,6 +524,8 @@ pub enum EntryKind {
     Space,
     /// Clé de conversation `CK`.
     Conv,
+    /// Clé de mémoire `MK` de l'utilisateur dans l'org (15 §4.4 ; `ref` = `userId` du délégant).
+    Memory,
 }
 
 impl EntryKind {
@@ -534,6 +536,7 @@ impl EntryKind {
             Self::Thread => "thread",
             Self::Space => "space",
             Self::Conv => "conv",
+            Self::Memory => "memory",
         }
     }
 
@@ -543,6 +546,7 @@ impl EntryKind {
             "thread" => Ok(Self::Thread),
             "space" => Ok(Self::Space),
             "conv" => Ok(Self::Conv),
+            "memory" => Ok(Self::Memory),
             _ => Err(Error::EntryUnusable),
         }
     }

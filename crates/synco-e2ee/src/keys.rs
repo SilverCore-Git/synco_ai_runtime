@@ -39,6 +39,13 @@ pub fn conversation_context_v2(org_id: &str, session_id: &str) -> Result<String>
     Ok(format!("aiconv:{org_id}:{session_id}"))
 }
 
+/// Contexte `aimem:<orgId>:<userId>` de la clé de mémoire `MK` (15 §4.4, `memory-envelope.json`).
+pub fn memory_context(org_id: &str, user_id: &str) -> Result<String> {
+    check_id(org_id)?;
+    check_id(user_id)?;
+    Ok(format!("aimem:{org_id}:{user_id}"))
+}
+
 /// `keyCommitment` : `b64(SHA-256(utf8("synco-key-commit-v1|" ctx "|" version "|") ‖ clé))`.
 #[must_use]
 pub fn key_commitment(raw_key: &[u8], ctx: &str, version: u64) -> String {

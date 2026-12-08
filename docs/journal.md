@@ -1979,3 +1979,63 @@ Un commit par point, chacun avec un test qui échoue sans lui.
   (`scripts/e2ee-vectors/memory-inject.ts`), rejoués ici (`vecteurs_du_bloc_injecte`) et par synco_api.
 - **Enfant** : `GET …/conversations/:id/memory` (avec ou sans curseur, autre conversation) ajouté aux routes
   interdites du test de `route_verdict`, et à la matrice du contrat worker enfant ↔ superviseur.
+
+### L17-recette (revue d'ensemble et checklist de recette) — 2026-12-08
+
+Périmètre (PC161) : revue de ce que les revues par sous-lot ne voyaient pas, et [`recette-l17.md`](recette-l17.md).
+Mesure du §6.4 reportée à la recette manuelle (protocole au §10 de la checklist). Lecture seule hors de ces deux fichiers.
+
+**Défauts trouvés**
+
+- **D1 IMPORTANT** — `propose_memory` n'est déclaré nulle part : ni au manifeste de l'API (`src/services/ai/tools/*.ts`),
+  ni dans le worker, ni dans `clientAgent.ts`. La carte « Retenir » de l'app (`resultRegistry.ts:11`) ne peut jamais
+  apparaître ; le bloc `memory` du prompt (`blocks.ts:117`) invite à appeler un outil absent. Aucun sous-lot ne
+  l'avait dans ses fichiers (L17-mem-rt l'a noté « hors périmètre »). Piste : outil interne `auto` hors plan, résultat
+  `{ status: "proposed" }`, dans les trois régimes, offert seulement si `agent_memory` est ouverte et l'interrupteur
+  allumé ; revoir la condition du bloc `memory` (I4 de la revue L17-prompt).
+- **D2 BLOQUANT pour la recette** — aucune carte d'admin pour les politiques `subagents` et `agent_memory`
+  (synco_app `AISecuritySettings.vue:83-84`, liste `FEATURES` ; le commentaire renvoie à L17-sub-app et L17-mem-app,
+  qui ne l'ont pas fait). Fermées par défaut (PC146), elles ne s'ouvrent que par un plan `org.ai.policy.update` ou par
+  l'API. Piste : ajouter les deux à `FEATURES` (les textes existent dans `FeaturePolicyCard.vue:103-114`).
+- **D3 IMPORTANT** — blocs `resources` et `dm_excerpt` jamais assemblés : `resources: 0, dm_excerpts: 0` en dur
+  (worker `agent.rs:1331-1332`, API `aiTurnRunner.ts:38-39`, app `clientAgentPrompt.ts:75-76`). L'agent ne reçoit ni
+  la consigne « lis à la demande avec `read_resource` » ni les règles de l'extrait de MP (ne pas le recopier
+  ailleurs). Les vecteurs `prompt-cases.json` passent car ils ne testent que l'assembleur. Piste : compter les
+  ressources et extraits du transcript (`refs` de `chat_messages`) avant `system_prompt`.
+- **D4 IMPORTANT** — `maxStrongTokensPerTurn` n'est appliqué nulle part : le superviseur passe
+  `strong_tokens_left: u64::MAX` au routeur d'enfant en renvoyant au mandataire (`children.rs:1211-1212`), qui ne le
+  tient pas ; `OrgLimits` (`runtime-protocol/src/api.rs:323`) n'a pas le champ et l'API ne le sert pas. Le test
+  `plafond_strong_atteint_main` ne couvre que la fonction pure. Piste : compteur `strong` par tour au superviseur
+  (alimenté par `usage` du mandataire), servi par `llm-policy`, passé au routeur.
+- **D5 IMPORTANT** — compactage × pièces jointes (interaction signalée sans test à l'intégration de L17-res) :
+  `summary_input` (`history.rs:338`) ne voit que `m.content`, donc les fiches et l'extrait des messages résumés
+  disparaissent du contexte (refs perdues, mais toujours comptées dans les 20) ; un message gardé est tronqué à
+  4 000 caractères **après** rendu des pièces jointes (`agent.rs:1378`), ce qui coupe les fiches et l'enveloppe ;
+  `message_chars` (`history.rs:216`) ignore les pièces jointes (64 Kio d'extrait non comptés dans le seuil). Piste :
+  rendre les pièces jointes dans `summary_input` (fiches seulement, pas l'extrait), tronquer le texte avant d'ajouter
+  les fiches, compter leur taille ; test d'interaction dans `steps_compaction.rs`.
+- **mineur** — `maxSubagentsPerTurn = 0` : l'API cache `spawn_subagent` seulement selon la politique
+  (`runtimeInternal/conversations.ts:192`) ; l'outil et le bloc `subagents` restent offerts, le superviseur refuse
+  chaque lancement (`children.rs:998`). Le §5.2 demande la condition « > 0 ».
+- **mineur** — paliers hors runtime (§6.10) : aucun usage de `lightModelId` dans l'app ni dans le régime `server`,
+  vecteurs `model-routing.json` rejoués en Rust seulement ; le compactage du worker utilise toujours le modèle
+  principal (limite connue, §4.1).
+- **mineur** — ressources et extrait de MP seulement en régime `runtime` (`OrgAI.vue:356`, `v-if="isRuntime"`) alors
+  que le §3.6 prévoit le même parcours en `client` et `server`.
+
+**Interactions vérifiées sans défaut** : sous-agent × mémoire (`MK` jamais remise, route `…/memory` interdite à
+l'enfant, bloc mémoire absent du prompt enfant) ; sous-agent × ressources (clés = délégation ∩ `refs`, lectures de
+fichier filtrées par espace) ; sous-agent × configuration (`change_org_settings` `device_only` exclu, `org.*` seulement
+dans `proposals`, revalidées par le parent, plan validé par l'utilisateur) ; mémoire × régime server (`memoryContext`
+borné, aplati, enveloppé, jamais persisté) ; accord de modèle × fournisseurs perso (`isModelListed` sur l'`aiConfig`
+de l'org, `llm-policy` sans `personal`, test dédié) ; PC146 de bout en bout côté serveur (`DEFAULT_MODE` `none`,
+`subagentsAllowed` au bail et relu au renouvellement, entrée `memory` refusée, lecture runtime refusée, injection et
+carte de l'app conditionnées).
+
+**Invariants du §8** : tous ont un test, sauf deux couverts partiellement : plafond `strong` → `main` (fonction pure
+seulement, D4) ; « runtime sans support du `kind` `memory` reste fonctionnel » (code relu : `add_entry` compte un
+genre inconnu comme inutilisable ; aucun test contre un ancien runtime). Détail dans le compte rendu à l'orchestrateur.
+
+**Non vérifié de bout en bout** (dans la checklist) : vrai enfant lancé par le vrai superviseur, carte d'accord réelle
+et repli, `MK` écrite par l'app puis lue par le worker, régime server avec mémoire, captures en page complète (OrgAI et
+dock), mesure du §6.4. Rien n'a été exécuté dans ce lot (lecture seule).

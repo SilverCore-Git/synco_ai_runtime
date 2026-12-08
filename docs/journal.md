@@ -2039,3 +2039,31 @@ genre inconnu comme inutilisable ; aucun test contre un ancien runtime). Détail
 **Non vérifié de bout en bout** (dans la checklist) : vrai enfant lancé par le vrai superviseur, carte d'accord réelle
 et repli, `MK` écrite par l'app puis lue par le worker, régime server avec mémoire, captures en page complète (OrgAI et
 dock), mesure du §6.4. Rien n'a été exécuté dans ce lot (lecture seule).
+
+### L17-fix (corrections de la revue d'ensemble L17) — 2026-12-08
+
+Branche `syncoai/L17-fix` (trois dépôts). Défauts D1, D3, D4, D5 et le mineur `maxSubagentsPerTurn = 0` ; D2 est dans l'app.
+
+- **D1 `propose_memory`** : déclaré par l'API (`tools/agent.ts`, `category: client`, `auto`, hors plan, 500 caractères et
+  catégorie fermée), exécuté seul par le worker (`tools/agent/memory.rs` : valide, répond `{ "status": "proposed" }`,
+  aucun aller-retour vers l'API, rien d'écrit : seule la carte « Retenir », au clic, écrit, PC134). Offert seulement si
+  la politique `agent_memory` est ouverte ET l'interrupteur du compte allumé (PC160) : filtre du manifeste du runtime,
+  de `toolsForTurn` (régime server) et de `clientAgent.ts` (client). Un enfant ne l'a jamais (`CHILD_EXCLUDED` et
+  `EXCLUDED_TOOLS`, test `outils_de_l_enfant`). Bloc `memory` : nouveau champ d'entrée `memoryOffered` (facultatif,
+  absent = faux) ; le bloc suit l'offre de l'outil ou des souvenirs injectés. Vecteurs : deux cas ajoutés, texte du
+  bloc légèrement précisé (« s'il y en a »), empreinte régénérée par `bun run ai:prompt`.
+- **D3** : le worker compte les pièces jointes du transcript (`Agent::user_attachments`, `Rendered.excerpts`) avant
+  `system_prompt` : `resources` = fiches retenues, `dm_excerpts` = extraits retenus. L'API (`countAttachments`) et l'app
+  comptent de même mais, hors régime `runtime`, rien ne porte encore de pièce jointe (§3.6, hors périmètre) : les
+  compteurs y valent 0 tant que ce parcours n'existe pas.
+- **D4** : l'API sert `maxSubagentsPerTurn` (0 admis) et `maxStrongTokensPerTurn` (`OrgRuntimeLimits`, défauts 8 et
+  100 000, jamais relevés). `OrgLimits.max_strong_tokens_per_turn` (absent = aucun plafond, comme avant). Le superviseur
+  tient `ParentInfo.strong_used`, alimenté par les `usage` des enfants du palier `strong`, remis à zéro à la fin réelle
+  du tour ; `route_child` le passe au routeur : atteint, `strong` devient `main`, et le repli n'autorise plus `strong`.
+- **D5** : `history::Attachments` (fiches et taille, rendues par l'appelant : l'historique reste pur). `summary_input`
+  ajoute les fiches des messages résumés (jamais l'extrait), `message_chars` compte les pièces jointes, `chat_messages`
+  tronque le texte à 4 000 avant d'ajouter fiches et enveloppe.
+- **Mineur** : `subagentsAllowed` (bail et manifeste) exige `maxSubagentsPerTurn > 0` : plus d'outil ni de bloc à 0.
+- **Tests** : `cargo test --workspace` 644/0 (13 ignorés), clippy `-D warnings` et `fmt --check` propres,
+  `sandbox-host.sh` 14/0 + `aller_retour_avec_bac_a_sable`, `read-from-worker.ts` OK.
+- **Non fait** (hors périmètre) : paliers hors runtime (§6.10) ; ressources et extrait de MP en client et en server (§3.6).

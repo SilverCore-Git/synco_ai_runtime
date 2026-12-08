@@ -80,6 +80,9 @@ pub struct PromptInput {
     pub dm_excerpts: usize,
     /// Nombre de souvenirs injectés.
     pub memories_injected: usize,
+    /// `propose_memory` est offert (politique `agent_memory` ouverte et interrupteur du compte allumé) : le bloc
+    /// `memory` l'accompagne même sans souvenir encore.
+    pub memory_offered: bool,
 }
 
 /// Échec d'assemblage.
@@ -209,7 +212,7 @@ pub fn select_blocks(i: &PromptInput) -> Result<Vec<String>, PromptError> {
         if i.dm_excerpts > 0 {
             on.push("dm_excerpt");
         }
-        if i.memories_injected > 0 {
+        if i.memory_offered || i.memories_injected > 0 {
             on.push("memory");
         }
     }
@@ -296,6 +299,7 @@ mod tests {
             resources: n("resources"),
             dm_excerpts: n("dmExcerpts"),
             memories_injected: n("memoriesInjected"),
+            memory_offered: v.get("memoryOffered").and_then(Value::as_bool).unwrap_or(false),
         })
     }
 
@@ -351,6 +355,7 @@ mod tests {
                 resources: 0,
                 dm_excerpts: 0,
                 memories_injected: 0,
+                memory_offered: false,
             })
             .unwrap();
             assert!(p.contains("[CONFIDENTIALITE]") && p.contains("[MODE PLAN]"));

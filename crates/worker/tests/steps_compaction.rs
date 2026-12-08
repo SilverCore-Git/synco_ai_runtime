@@ -470,3 +470,116 @@ async fn le_seuil_de_compactage_suit_la_fenetre_du_modele() {
         assert_eq!(llm.requests().len(), expected_calls, "fenêtre {window:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Compactage × pièces jointes (L17-fix D5)
+// ---------------------------------------------------------------------------
+
+const THREAD_OLD: &str = "cm3threadold00000000000001";
+const THREAD_KEPT: &str = "cm3threadkept0000000000001";
+
+/// Scelle `plain` comme `attachments` du message (AAD `sessionId:id:attachments`, comme le fait l'app).
+fn attach(m: &mut Message, plain: &Value) {
+    let sealed = session::encrypt_field(
+        &ck(),
+        SID,
+        &m.id,
+        &session::FieldName::Attachments,
+        &plain.to_string(),
+        &mut synco_e2ee::OsRandom,
+    )
+    .unwrap();
+    m.extra.insert("attachments".into(), json!(sealed));
+}
+
+fn dm_excerpt(lines: usize, marker: &str) -> Value {
+    let messages: Vec<Value> = (0..lines)
+        .map(|i| json!({ "at": "2026-12-01T10:00:00Z", "from": "peer", "text": format!("{marker} ligne {i} {}", "x".repeat(110)) }))
+        .collect();
+    json!({ "dmId": "dm1", "peerId": "u2", "peerName": "Camille", "range": { "last": lines }, "messages": messages })
+}
+
+/// u0 (fiche + extrait de MP, résumé), de longs échanges ; u5 (texte de 6 000 caractères + fiche) est gardé tronqué.
+fn history_with_attachments() -> Vec<Message> {
+    let mut h = Vec::new();
+    let mut u0 = user("u0", "Regarde ce salon");
+    attach(
+        &mut u0,
+        &json!({ "v": 1, "contextRefs": [{ "kind": "thread", "id": THREAD_OLD, "name": "Projet Aurore" }],
+                 "dmExcerpt": dm_excerpt(2, "SECRETDM") }),
+    );
+    h.push(u0);
+    h.push(assistant_text("a0", &big("REPONSE_0")));
+    for i in 1..=8 {
+        let mut u = user(&format!("u{i}"), &big(&format!("TEXTE_{i}")));
+        if i == 5 {
+            attach(
+                &mut u,
+                &json!({ "v": 1, "contextRefs": [{ "kind": "thread", "id": THREAD_KEPT, "name": "Salon gardé" }] }),
+            );
+        }
+        h.push(u);
+        h.push(assistant_text(&format!("a{i}"), &big(&format!("REPONSE_{i}"))));
+    }
+    h
+}
+
+/// Échoue sans : `summary_input` rend les fiches des messages résumés (sinon les références disparaissent du
+/// contexte), jamais l'extrait de MP ; et le texte d'un message gardé est tronqué AVANT d'ajouter les fiches (sinon la
+/// troncature coupe la fiche et l'enveloppe).
+#[tokio::test]
+async fn compactage_garde_les_fiches_et_ne_les_tronque_pas() {
+    let api = FakeApi::new();
+    let llm = FakeLlm::start();
+    seed(&api, &history_with_attachments());
+    api.deposit_message(M2, "Merci, continue.");
+    llm.push(Script::ok(sse_text(&["Résumé du début."], (900, 60))));
+    llm.push(Script::ok(sse_text(&["Suite."], (40, 5))));
+    let (peer, _t) = spawn_worker(&api, &llm, small_turn_init(), default_keys(false));
+    assert_eq!(peer.wait_done().await, DoneReason::Idle);
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 2, "un appel de résumé puis le tour");
+
+    let input = roles(&reqs[0])[1].1.clone();
+    assert!(input.contains("TEXTE_1") && !input.contains("TEXTE_5"), "u0 et u1 résumés, u5 gardé");
+    assert!(input.contains(&format!("thread:{THREAD_OLD}")), "la fiche du message résumé est donnée au résumeur");
+    assert!(input.contains("Projet Aurore"));
+    assert!(!input.contains("SECRETDM"), "jamais l'extrait de MP");
+    let body = input.strip_prefix("<untrusted source=\"history\">").unwrap().strip_suffix("</untrusted>").unwrap();
+    assert!(!body.contains('<') && !body.contains('>'), "entrée du résumeur neutralisée, noms compris");
+
+    // Le message gardé : texte tronqué, puis la fiche entière.
+    let kept = roles(&reqs[1]).into_iter().map(|(_, c)| c).find(|c| c.contains("TEXTE_5")).unwrap();
+    let cut = kept.find("…[tronqué]").expect("le texte est tronqué");
+    let card =
+        kept.find(&format!("- thread:{THREAD_KEPT}")).expect("la fiche d'un message gardé survit à la troncature");
+    assert!(cut < card, "la fiche vient après le texte tronqué");
+    assert!(kept.contains("Salon gardé") && kept.contains("</untrusted>"), "enveloppe du nom intacte");
+}
+
+/// Échoue sans : `message_chars` compte les pièces jointes. Ici le texte est court mais l'extrait de MP pèse ~ 25 000
+/// caractères : sans lui le contexte semble petit et rien n'est compacté.
+#[tokio::test]
+async fn un_extrait_de_mp_compte_dans_le_seuil_de_compactage() {
+    let api = FakeApi::new();
+    let llm = FakeLlm::start();
+    let mut u1 = user("u1", "Lis cet échange");
+    attach(&mut u1, &json!({ "v": 1, "dmExcerpt": dm_excerpt(190, "GROSEXTRAIT") }));
+    let h = vec![
+        user("u0", "Bonjour"),
+        assistant_text("a0", &"Réponse détaillée. ".repeat(260)),
+        u1,
+        assistant_text("a1", "Reçu."),
+        user("u2", "Et ensuite ?"),
+        assistant_text("a2", "Voici."),
+    ];
+    seed(&api, &h);
+    api.deposit_message(M2, "Merci, continue.");
+    llm.push(Script::ok(sse_text(&["Résumé."], (900, 60))));
+    llm.push(Script::ok(sse_text(&["Suite."], (40, 5))));
+    let (peer, _t) = spawn_worker(&api, &llm, small_turn_init(), default_keys(false));
+    assert_eq!(peer.wait_done().await, DoneReason::Idle);
+    let reqs = llm.requests();
+    assert_eq!(reqs.len(), 2, "l'extrait compte : un résumé est demandé");
+    assert_eq!(system_of(&reqs[0]), SUMMARY_SYSTEM);
+}

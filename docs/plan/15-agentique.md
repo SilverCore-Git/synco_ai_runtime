@@ -578,7 +578,7 @@ Les trois textes divergent déjà (ordre des blocs, phrase `create_file`, bloc c
   | 11 | `references` | parent (références cliquables) |
   | 12 | `resources` | parent, au moins une ressource épinglée |
   | 13 | `dm_excerpt` | parent, au moins un extrait de MP dans la conversation (§3.6) |
-  | 14 | `memory` | parent, au moins un souvenir injecté |
+  | 14 | `memory` | parent, au moins un souvenir injecté **ou** `propose_memory` offert (`memoryOffered`, L17-fix D1) |
   | 15 | `subagent_synco` / `subagent_web` / `subagent_analyst` | enfant (régime `runtime`, `tools_native`) |
   | 16 | `effort_low` / `effort_high` | effort `low` / `high` (`medium` : aucun) ; enfant : effort du palier (§6.5) |
 

@@ -46,14 +46,15 @@ impl Agent {
             self.init.llm.context_tokens.unwrap_or(DEFAULT_CONTEXT_TOKENS),
             self.init.limits.max_tokens_per_turn,
         );
-        let chars = history::context_chars(&self.messages).saturating_add(self.fixed_chars());
+        let att = self.history_attachments();
+        let chars = history::context_chars(&self.messages, &att).saturating_add(self.fixed_chars());
         if history::tokens_of(chars) <= threshold {
             return Ok(());
         }
         let threshold_chars = usize::try_from(threshold.saturating_mul(4)).unwrap_or(usize::MAX);
         let budget = Budget { tail_chars: threshold_chars / 3, min_gain_chars: threshold_chars / 5 };
         let pending = self.pending.as_ref().map(|p| p.id.as_str());
-        let Some(plan) = history::plan(&self.messages, pending, budget) else {
+        let Some(plan) = history::plan(&self.messages, pending, budget, &att) else {
             self.compaction_retry_at = self.messages.len().saturating_add(RETRY_AFTER_MESSAGES);
             return Ok(());
         };
@@ -71,7 +72,9 @@ impl Agent {
         self.messages.insert(plan.cut, m);
         // Les éléments jamais résumés (plans, étapes, actions) peuvent à eux seuls dépasser le seuil : sans ceci, on
         // redemanderait un résumé à chaque tranche de messages.
-        if history::tokens_of(history::context_chars(&self.messages).saturating_add(self.fixed_chars())) > threshold {
+        if history::tokens_of(history::context_chars(&self.messages, &att).saturating_add(self.fixed_chars()))
+            > threshold
+        {
             self.compaction_retry_at = self.messages.len().saturating_add(RETRY_AFTER_MESSAGES);
         }
         // Enregistré tout de suite : la frontière fait partie du transcript, une reprise reconstruit le même contexte.

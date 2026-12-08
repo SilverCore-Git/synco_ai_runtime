@@ -370,3 +370,43 @@ async fn liste_de_salons_coupee_signalee_et_entrees_illisibles_comptees() {
     assert_eq!(r["truncated"], true, "{r}");
     assert_eq!(r["skippedEntries"], 1, "{r}");
 }
+
+/// Échoue sans : le comptage des pièces jointes réelles avant l'assemblage du prompt (D3) : les blocs `resources` et
+/// `dm_excerpt` ne s'activent qu'avec des références lisibles ou un extrait de MP dans le transcript.
+#[tokio::test]
+async fn les_blocs_resources_et_dm_excerpt_suivent_les_pieces_jointes() {
+    let excerpt = json!({ "dmId": "dm1", "peerId": "u2", "peerName": "Camille", "range": { "last": 1 },
+        "messages": [{ "at": "2026-12-01T10:00:00Z", "from": "peer", "text": "salut" }] });
+    let thread = json!({ "kind": "thread", "id": "cm3threadaaa0000000000001", "name": "général" });
+    // (pièces jointes, bloc resources attendu, bloc dm_excerpt attendu)
+    let cases = [
+        (None, false, false),
+        (Some(json!({ "v": 1, "contextRefs": [{ "kind": "dm", "id": "abc" }] })), false, false),
+        (Some(json!({ "v": 1, "contextRefs": [thread.clone()] })), true, false),
+        (Some(json!({ "v": 1, "dmExcerpt": excerpt.clone() })), false, true),
+        (Some(json!({ "v": 1, "contextRefs": [thread], "dmExcerpt": excerpt })), true, true),
+    ];
+    for (n, (attachments, resources, dm)) in cases.into_iter().enumerate() {
+        let (api, llm) = setup();
+        let mut frame = message_frame(M1, "Résume");
+        if let Some(plain) = attachments {
+            let sealed = synco_e2ee::session::encrypt_field(
+                &ck(),
+                SID,
+                M1,
+                &synco_e2ee::session::FieldName::Attachments,
+                &plain.to_string(),
+                &mut synco_e2ee::OsRandom,
+            )
+            .unwrap();
+            frame["attachments"] = json!(sealed);
+        }
+        api.deposit(M1, frame);
+        llm.push(Script::ok(sse_text(&["ok"], (5, 2))));
+        let (peer, _t) = spawn_worker(&api, &llm, init(1), default_keys(false));
+        peer.wait_done().await;
+        let system = llm.requests()[0]["messages"][0]["content"].as_str().unwrap().to_owned();
+        assert_eq!(system.contains("[RESSOURCES JOINTES]"), resources, "cas {n} : bloc resources");
+        assert_eq!(system.contains("[EXTRAIT DE MESSAGES PRIVES]"), dm, "cas {n} : bloc dm_excerpt");
+    }
+}

@@ -362,6 +362,7 @@ impl Child {
             resources: 0,
             dm_excerpts: 0,
             memories_injected: 0,
+            memory_offered: false,
         })
     }
 

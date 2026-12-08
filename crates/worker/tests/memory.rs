@@ -143,3 +143,81 @@ async fn souvenir_d_un_autre_utilisateur_ou_d_une_autre_org_ignore() {
         assert!(!body.contains(t), "{t}");
     }
 }
+
+fn with_propose_memory(api: &FakeApi) {
+    api.with(|st| {
+        st.tools.as_array_mut().unwrap().push(json!({
+            "name": "propose_memory", "description": "Proposer un souvenir.", "category": "client", "mutating": false,
+            "interactive": false, "runtime": "yes", "risk": "R0", "defaultPolicy": "auto", "domain": "agent",
+            "parameters": { "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] }
+        }));
+    });
+}
+
+/// Échoue sans : `propose_memory` déclaré au worker (`HANDLED`), exécuté seul avec `{ "status": "proposed" }`, sans
+/// écrire quoi que ce soit (PC134) et sans appel à l'API pour l'exécuter (le texte n'y va pas).
+#[tokio::test]
+async fn propose_memory_repond_proposed_sans_rien_ecrire() {
+    let api = FakeApi::new();
+    with_propose_memory(&api);
+    let llm = FakeLlm::start();
+    api.deposit_message(M1, "Retiens que mon équipe est #ops");
+    llm.push(Script::ok(sse_tool(
+        "call_0",
+        "propose_memory",
+        &json!({ "text": "Mon équipe est #ops", "category": "context" }),
+        (10, 3),
+    )));
+    llm.push(Script::ok(sse_text(&["Je te propose de le retenir."], (5, 2))));
+    let (peer, _t) = spawn_worker(&api, &llm, init(1), default_keys(false));
+    assert_eq!(peer.wait_done().await, DoneReason::Idle);
+    let reqs = llm.requests();
+    assert!(reqs[0]["tools"].to_string().contains("propose_memory"), "l'outil est offert");
+    let stored = api.clear_messages();
+    let result = stored.iter().find(|m| m["role"] == "tool").unwrap();
+    assert_eq!(result["toolResult"], json!({ "status": "proposed" }));
+    api.with(|st| {
+        assert!(
+            st.seen.iter().all(|s| !s.path.contains("propose_memory") && !s.path.contains("/memory")),
+            "aucune écriture ni exécution distante"
+        );
+        assert!(st.seen.iter().all(|s| s.method == "GET" || !s.path.contains("memory")));
+    });
+    // Arguments hors forme : refus lisible, toujours rien d'écrit.
+    let api = FakeApi::new();
+    with_propose_memory(&api);
+    let llm = FakeLlm::start();
+    api.deposit_message(M1, "Retiens ceci");
+    llm.push(Script::ok(sse_tool("call_0", "propose_memory", &json!({ "text": "x".repeat(501) }), (10, 3))));
+    llm.push(Script::ok(sse_text(&["Trop long."], (5, 2))));
+    let (peer, _t) = spawn_worker(&api, &llm, init(1), default_keys(false));
+    assert_eq!(peer.wait_done().await, DoneReason::Idle);
+    let stored = api.clear_messages();
+    let result = stored.iter().find(|m| m["role"] == "tool").unwrap();
+    assert_eq!(result["toolResult"]["error"], "invalid_arguments");
+}
+
+/// Échoue sans : hors plan (offert sous un mandat plan comme autonome) et le bloc `memory` suit l'offre de l'outil,
+/// même sans aucun souvenir ; sans l'outil au manifeste (mémoire fermée ou éteinte), ni outil ni bloc.
+#[tokio::test]
+async fn le_bloc_memory_suit_l_offre_de_propose_memory() {
+    use runtime_protocol::pipe::{PlanInit, PlanMode};
+    for (offered, mode) in [(false, None), (true, None), (true, Some(PlanMode::Plan)), (true, Some(PlanMode::Auto))] {
+        let api = FakeApi::new();
+        if offered {
+            with_propose_memory(&api);
+        }
+        let llm = FakeLlm::start();
+        api.deposit_message(M1, "Bonjour");
+        llm.push(Script::ok(sse_text(&["Salut."], (10, 3))));
+        let mut ini = init(1);
+        ini.plan = mode.map(|mode| PlanInit { mode, concurrency: 2, confirmation_timeout_secs: 604_800 });
+        let (peer, _t) = spawn_worker(&api, &llm, ini, default_keys(false));
+        assert_eq!(peer.wait_done().await, DoneReason::Idle);
+        let req = &llm.requests()[0];
+        let system = req["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(system.contains("[MEMOIRE]"), offered, "offered={offered} mode={mode:?}");
+        assert_eq!(req["tools"].to_string().contains("propose_memory"), offered, "offered={offered} mode={mode:?}");
+        assert!(!system.contains("untrusted source=\"memory\""), "aucun souvenir injecté");
+    }
+}

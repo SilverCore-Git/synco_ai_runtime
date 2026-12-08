@@ -1317,6 +1317,10 @@ impl Agent {
             skip.push("plan_mode");
         }
         let memory = self.memory_block();
+        // Blocs `resources` et `dm_excerpt` selon les vraies pièces jointes du transcript (D3).
+        let (resources, dm_excerpts) = self.user_attachments().values().fold((0usize, 0usize), |(r, d), a| {
+            (r.saturating_add(a.refs.saturating_sub(a.excerpts)), d.saturating_add(a.excerpts))
+        });
         let assembled = prompt::assemble_without(
             &PromptInput {
                 role: PRole::Parent,
@@ -1328,9 +1332,11 @@ impl Agent {
                 // Le bloc `find_tools` n'est donné que si l'outil est réellement offert au modèle.
                 has_deferred_tools: self.llm_tools.iter().any(|t| t.name == "find_tools"),
                 subagents_allowed: self.subagents_offered(),
-                resources: 0,
-                dm_excerpts: 0,
+                resources,
+                dm_excerpts,
                 memories_injected: memory.as_ref().map_or(0, |(_, n)| *n),
+                // L'outil réellement offert (le manifeste de l'API ne le sert que si la mémoire est utilisable).
+                memory_offered: self.llm_tools.iter().any(|t| t.name == crate::tools::agent::memory::PROPOSE_MEMORY),
             },
             &skip,
         )?;
@@ -1341,29 +1347,42 @@ impl Agent {
         })
     }
 
+    /// Pièces jointes rendues des messages de l'utilisateur, par identifiant : rendues sur TOUT le transcript, dans
+    /// l'ordre, pour que le plafond de 20 ressources compte aussi les messages déjà remplacés par un résumé de
+    /// compactage (L17-steps+ctx). Un `attachments` illisible est ignoré.
+    pub(crate) fn user_attachments(
+        &self,
+    ) -> std::collections::HashMap<String, crate::tools::search::resources::Rendered> {
+        let mut refs = 0usize;
+        self.messages
+            .iter()
+            .filter(|m| matches!(m.role, Role::User))
+            .filter_map(|m| {
+                crate::tools::search::resources::rendered_attachments(
+                    &self.ck,
+                    &self.init.session_id,
+                    &m.id,
+                    m.extra.get("attachments"),
+                    &mut refs,
+                )
+                .map(|r| (m.id.clone(), r))
+            })
+            .collect()
+    }
+
+    /// Pièces jointes vues par l'historique pur (fiches pour le résumeur, taille pour le seuil de compactage).
+    pub(crate) fn history_attachments(&self) -> history::Attachments {
+        self.user_attachments()
+            .into_iter()
+            .map(|(id, r)| (id, history::Attached { cards: r.cards, chars: r.text.chars().count() }))
+            .collect()
+    }
+
     /// Historique au format du fournisseur : le dernier résumé de compactage remplace les tours anciens
     /// ([`crate::history`]) ; il est donné comme une donnée enveloppée, jamais comme une consigne.
     fn chat_messages(&self) -> Vec<ChatMessage> {
         let mut out = Vec::new();
-        // Pièces jointes (L17-res) : rendues sur TOUT le transcript, dans l'ordre, pour que le plafond de 20 ressources
-        // compte aussi les messages déjà remplacés par un résumé de compactage (L17-steps+ctx).
-        let mut refs = 0usize;
-        let rendered_user: std::collections::HashMap<&str, String> = self
-            .messages
-            .iter()
-            .filter(|m| matches!(m.role, Role::User))
-            .map(|m| {
-                let content = crate::tools::search::resources::user_content_for_llm(
-                    &self.ck,
-                    &self.init.session_id,
-                    &m.id,
-                    m.content.as_deref().unwrap_or_default(),
-                    m.extra.get("attachments"),
-                    &mut refs,
-                );
-                (m.id.as_str(), content)
-            })
-            .collect();
+        let rendered_user = self.user_attachments();
         for entry in history::context(&self.messages) {
             let (m, clipped) = match entry {
                 history::Entry::Summary(text) => {
@@ -1374,8 +1393,17 @@ impl Agent {
             };
             match m.role {
                 Role::User => {
-                    let text = rendered_user.get(m.id.as_str()).cloned().unwrap_or_default();
-                    out.push(ChatMessage::User { content: if clipped { history::clip(&text, 4_000) } else { text } });
+                    // Un message gardé est tronqué sur son texte seulement : les fiches et l'enveloppe de l'extrait, ajoutées
+                    // après, ne sont jamais coupées (D5).
+                    let text = m.content.as_deref().unwrap_or_default();
+                    let text = if clipped { history::clip(text, 4_000) } else { text.to_owned() };
+                    out.push(ChatMessage::User {
+                        content: match rendered_user.get(m.id.as_str()) {
+                            Some(r) if text.is_empty() => r.text.clone(),
+                            Some(r) => format!("{text}\n\n{}", r.text),
+                            None => text,
+                        },
+                    });
                 }
                 Role::Assistant if history::is_compaction(m) => {}
                 Role::Assistant => out.push(ChatMessage::Assistant {

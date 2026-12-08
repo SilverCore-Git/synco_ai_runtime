@@ -22,6 +22,7 @@ pub mod history;
 pub mod keys;
 pub mod link;
 pub mod llm;
+pub mod memory;
 pub mod metrics;
 pub mod model_router;
 pub mod plan;

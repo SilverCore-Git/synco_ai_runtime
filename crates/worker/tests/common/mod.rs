@@ -134,6 +134,8 @@ pub struct ApiState {
     /// Réponse d'erreur imposée aux écritures ciblées (`POST …/messages`, `PATCH`, `POST …/members`) :
     /// `409 key_rotation_required`, `409 key_rotated` (14 §4.2). La requête est enregistrée avant.
     pub write_error: Option<(u16, String)>,
+    /// `GET …/memory` (L17-mem-rt) : réponse imposée `(statut, corps)` ; `None` : route inconnue (`404`).
+    pub memory_response: Option<(u16, Value)>,
     /// Plans d'action (12) : l'API simulée tient le graphe, les états, les sorties et les verrous.
     pub plans: BTreeMap<String, FakePlan>,
     /// Corps de `POST …/plans` reçus.
@@ -569,6 +571,7 @@ impl FakeApi {
                 (201, json!({ "id": id }))
             }),
             ("GET", ["tools"]) => self.with(|st| (200, st.tools.clone())),
+            ("GET", ["memory"]) => self.with(|st| st.memory_response.clone().unwrap_or_else(|| err(404, "not_found"))),
             ("GET", ["web-guard", "names"]) => self.with(|st| match &st.web_names {
                 Some(n) => (200, json!({ "names": n })),
                 None => err(403, "feature_not_allowed"),

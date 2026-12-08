@@ -12,6 +12,8 @@ use synco_e2ee::SymmetricKey;
 pub struct KeyStore {
     session_id: String,
     conv: Option<SymmetricKey>,
+    /// `MK` (15 §4.4) : version et clé ; une seule, la plus haute reçue.
+    memory: Option<(u32, SymmetricKey)>,
     threads: BTreeMap<String, BTreeMap<u32, SymmetricKey>>,
     spaces: BTreeMap<String, BTreeMap<u32, SymmetricKey>>,
 }
@@ -20,6 +22,7 @@ impl core::fmt::Debug for KeyStore {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("KeyStore")
             .field("conv", &self.conv.is_some())
+            .field("memory", &self.memory.is_some())
             .field("threads", &self.threads.len())
             .field("spaces", &self.spaces.len())
             .finish()
@@ -51,6 +54,18 @@ impl KeyStore {
             match e.kind {
                 KeyKind::Conv if e.reference == self.session_id => self.conv = key,
                 KeyKind::Conv | KeyKind::LlmCredential => {}
+                KeyKind::Memory => match key {
+                    Some(k) => {
+                        if self.memory.as_ref().is_none_or(|(v, _)| e.version >= *v) {
+                            self.memory = Some((e.version, k));
+                        }
+                    }
+                    None => {
+                        if self.memory.as_ref().is_some_and(|(v, _)| *v == e.version) {
+                            self.memory = None;
+                        }
+                    }
+                },
                 KeyKind::Thread | KeyKind::Space => {
                     let map = if e.kind == KeyKind::Thread { &mut self.threads } else { &mut self.spaces };
                     match key {
@@ -75,6 +90,12 @@ impl KeyStore {
     #[must_use]
     pub fn conv(&self) -> Option<SymmetricKey> {
         self.conv.clone()
+    }
+
+    /// `MK` (version, clé) de l'utilisateur propriétaire, si la délégation en porte une.
+    #[must_use]
+    pub fn memory(&self) -> Option<(u32, SymmetricKey)> {
+        self.memory.clone()
     }
 
     /// Dernière version de la clé d'un salon.
@@ -127,6 +148,7 @@ impl KeyStore {
     /// Efface tout (fin du worker).
     pub fn clear(&mut self) {
         self.conv = None;
+        self.memory = None;
         self.threads.clear();
         self.spaces.clear();
     }
@@ -162,5 +184,25 @@ mod tests {
         ks.apply(&KeyFrame { op: KeyOp::Remove, entries: vec![e(KeyKind::Thread, "t1", 1, &[])] });
         assert!(ks.thread("t1").is_none());
         assert!(!format!("{ks:?}").contains('5'));
+    }
+
+    #[test]
+    fn cle_de_memoire_version_haute_et_retrait() {
+        let mut ks = KeyStore::new("s1");
+        assert!(ks.memory().is_none());
+        ks.apply(&KeyFrame { op: KeyOp::Add, entries: vec![e(KeyKind::Memory, "u1", 2, &[7; 32])] });
+        // Une version plus ancienne n'écrase pas la courante.
+        ks.apply(&KeyFrame { op: KeyOp::Add, entries: vec![e(KeyKind::Memory, "u1", 1, &[8; 32])] });
+        let (v, k) = ks.memory().unwrap();
+        assert_eq!((v, k.as_bytes()), (2, &[7; 32]));
+        // Retrait d'une autre version : sans effet ; de la courante : plus de `MK`.
+        ks.apply(&KeyFrame { op: KeyOp::Remove, entries: vec![e(KeyKind::Memory, "u1", 1, &[])] });
+        assert!(ks.memory().is_some());
+        ks.apply(&KeyFrame { op: KeyOp::Remove, entries: vec![e(KeyKind::Memory, "u1", 2, &[])] });
+        assert!(ks.memory().is_none());
+        ks.apply(&KeyFrame { op: KeyOp::Add, entries: vec![e(KeyKind::Memory, "u1", 3, &[9; 32])] });
+        ks.clear();
+        assert!(ks.memory().is_none());
+        assert!(!format!("{ks:?}").contains('9'));
     }
 }

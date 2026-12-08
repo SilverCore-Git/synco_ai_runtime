@@ -134,6 +134,17 @@ Synco : `POST /v1/chat/completions`, `GET /models` (routes de `Synco_AI_Gateway`
 (`/files`, `/files/<id>/content`, `/organization/users`, `/./files`, `GET /chat/completions?…`) →
 `404 proxy_path` (`405 proxy_method` hors `GET`/`POST`), sans appel au fournisseur.
 
+**Corps admis (L17-anthropic I1, amendé par L20 SR2, 2026-12-08)** — `check_body` : outils **client** seulement,
+aucun champ de premier niveau à effet externe, `max_tokens` plafonné, et, depuis L20, **aucun contenu désigné par
+URL** dans `messages[]` (et `system` chez Anthropic), à toute profondeur (`tool_result`, `thinking` de Mistral) : les
+blocs sont en **liste blanche** — Anthropic : `text`, `thinking`, `redacted_thinking`, `tool_use`, `tool_result`,
+`image` en `source.type = base64`, `document` en `base64` ou `text` ; API compatibles OpenAI (`openai`, `mistral`,
+`gemini`, `gateway`, `custom`) : `text`, `thinking`, `image_url` en `data:`. Tout le reste (`source.type = url` ou
+`file`, `image_url` http(s), `file`, `file_url`, `document_url`, `input_file`, `input_image`, type inconnu ou absent)
+→ `403 proxy_body_forbidden` (motif `url_content`), sans appel : un worker compromis ne fait plus joindre un hôte
+choisi par lui au fournisseur. Clé dupliquée à toute profondeur → refus (`duplicate_key`). Le worker n'envoie que du
+texte aujourd'hui ; une future pièce jointe image devra être incluse (`base64` / `data:`).
+
 **Mémoire du superviseur (I1)** : un worker hostile ne peut pas la saturer :
 
 | Borne | Valeur | Justification |

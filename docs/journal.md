@@ -2082,3 +2082,8 @@ Branche `syncoai/L20-cloture` (runtime, API, app). Fiches : `synco_api/audits/sy
   à l'analyse. Vecteurs `conversation-fields.json` (+7 cas, produits par `pendingSeal.ts` de l'app), fixture
   `pending-from-worker.json` relue par `read-from-worker.ts`. Tests : `web.rs` `confirm_en_clair_ou_d_une_autre_attente_rien_ne_part`,
   `statut_accepted_force_par_le_serveur_rien_ne_part` (échouent sans le correctif), unitaires de `transcript.rs`.
+- **SR2 (haute) — contenus par URL dans le mandataire LLM** (10 §4.1) : `check_body` relit le corps sans aucune clé
+  dupliquée (à toute profondeur) et contrôle `messages[].content` (et `system`) en liste blanche, `tool_result` et
+  `thinking` (Mistral) compris : seuls texte, raisonnement, outils client et contenus inclus (`base64`, `data:`)
+  passent, chez tous les fournisseurs. Tests : `contenus_par_url_refuses_par_fournisseur` (unitaire, cinq fournisseurs)
+  et `tests/proxy.rs` `contenus_par_url_refuses_sans_appel` (faux fournisseur jamais appelé) ; échouent sans le contrôle.

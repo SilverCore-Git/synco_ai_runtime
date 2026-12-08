@@ -22,8 +22,8 @@
 //!   l'ensemble autorisé de la route ([`LlmRoute::allowed_models`], issu de la liste de l'admin) ; sinon
 //!   `403 proxy_model_forbidden` ; corps non JSON, sans `model` ou ambigu → `400 proxy_model_missing` ; aucun
 //!   appel au fournisseur dans les deux cas ([`check_model`]) ;
-//! - refuse les outils **serveur** du fournisseur et les champs à effet externe ([`check_body`]) et plafonne
-//!   `max_tokens` : `403 proxy_body_forbidden` ;
+//! - refuse les outils **serveur** du fournisseur, les champs à effet externe et les contenus désignés par URL
+//!   (L20 SR2) ([`check_body`]) et plafonne `max_tokens` : `403 proxy_body_forbidden` ;
 //! - applique les quotas de D6 (I3) : débit d'appels, appels et tokens par tour (fenêtre
 //!   `maxTurnDurationSecs`), tokens sur la vie du worker, débit et tokens pour tout le runtime ;
 //!   tokens comptés d'après `usage` renvoyé par le fournisseur, sinon estimés (octets / 4) ; durée
@@ -398,11 +398,124 @@ const FORBIDDEN_KEYS: &[&str] = &[
     "fallbacks",
 ];
 
+/// Valeur JSON lue **en refusant toute clé dupliquée**, à toute profondeur : un bloc
+/// `{"type":"text",…,"type":"image"}` serait lu différemment par le contrôle et par un amont qui garde la première
+/// occurrence (L20 SR2).
+struct NoDup(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for NoDup {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = serde_json::Value;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("une valeur JSON")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Bool(v))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(v.into())
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(v.into())
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(v).map(serde_json::Value::Number).ok_or_else(|| E::custom("nombre"))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::String(v.to_owned()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::String(v))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(serde_json::Value::Null)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(NoDup(v)) = seq.next_element()? {
+                    out.push(v);
+                }
+                Ok(serde_json::Value::Array(out))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some(k) = map.next_key::<String>()? {
+                    let NoDup(v) = map.next_value()?;
+                    if out.insert(k, v).is_some() {
+                        return Err(serde::de::Error::custom("clé dupliquée"));
+                    }
+                }
+                Ok(serde_json::Value::Object(out))
+            }
+        }
+        d.deserialize_any(V).map(NoDup)
+    }
+}
+
+/// Profondeur maximale des blocs de contenu imbriqués (`tool_result` → blocs, `thinking` Mistral → blocs).
+const MAX_CONTENT_DEPTH: usize = 4;
+
+/// Bloc `image` / `document` d'Anthropic : seulement une source **incluse** (`base64`, ou `text` pour un document) ;
+/// jamais `url` (le fournisseur va chercher l'hôte désigné), `file` (API Files du compte) ni `content`.
+fn anthropic_inline_source(block: &serde_json::Map<String, serde_json::Value>, document: bool) -> bool {
+    let kind = block.get("source").and_then(|s| s.get("type")).and_then(serde_json::Value::as_str);
+    matches!(kind, Some("base64")) || (document && kind == Some("text"))
+}
+
+/// `image_url` d'une API compatible OpenAI : seulement une URL `data:` (image incluse), sous la forme objet
+/// `{ "url": "data:…" }` ou chaîne.
+fn data_url(v: Option<&serde_json::Value>) -> bool {
+    let url = match v {
+        Some(serde_json::Value::String(u)) => Some(u.as_str()),
+        Some(serde_json::Value::Object(o)) => o.get("url").and_then(serde_json::Value::as_str),
+        _ => None,
+    };
+    url.is_some_and(|u| u.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")))
+}
+
+/// Contenu d'un message (L20 SR2) : texte, ou liste de blocs **en liste blanche**. Tout bloc désigné par URL
+/// (image ou document en `source.type = url`, `image_url` http(s), `file`, `file_url`, `document_url`,
+/// `input_file`, `input_image`…) ou de type inconnu est refusé : le fournisseur ne joint jamais un hôte choisi par
+/// le worker. Seuls les contenus inclus (`base64`, `data:`) passent.
+fn check_content(provider: &str, content: &serde_json::Value, depth: usize) -> Result<(), &'static str> {
+    match content {
+        serde_json::Value::Null | serde_json::Value::String(_) => Ok(()),
+        serde_json::Value::Array(blocks) if depth < MAX_CONTENT_DEPTH => {
+            blocks.iter().try_for_each(|b| check_block(provider, b, depth))
+        }
+        serde_json::Value::Array(_) => Err("content_too_deep"),
+        _ => Err("bad_content"),
+    }
+}
+
+fn check_block(provider: &str, block: &serde_json::Value, depth: usize) -> Result<(), &'static str> {
+    let o = block.as_object().ok_or("bad_content")?;
+    let ty = o.get("type").and_then(serde_json::Value::as_str).ok_or("url_content")?;
+    let anthropic = provider == "anthropic";
+    match ty {
+        "text" | "redacted_thinking" => Ok(()),
+        // Mistral : `thinking` porte une liste de blocs (`[{ "type": "text", … }]`) ; Anthropic : du texte signé.
+        "thinking" => o.get("thinking").map_or(Ok(()), |t| check_content(provider, t, depth.saturating_add(1))),
+        "tool_use" if anthropic => Ok(()),
+        "tool_result" if anthropic => {
+            o.get("content").map_or(Ok(()), |c| check_content(provider, c, depth.saturating_add(1)))
+        }
+        "image" if anthropic && anthropic_inline_source(o, false) => Ok(()),
+        "document" if anthropic && anthropic_inline_source(o, true) => Ok(()),
+        "image_url" if !anthropic && data_url(o.get("image_url")) => Ok(()),
+        _ => Err("url_content"),
+    }
+}
+
 /// Contrôle du corps d'un `POST` de chat (revue sécurité L17-anthropic, I1) : le mandataire ne laisse passer que
 /// des outils **client** (`function` chez les API compatibles OpenAI, sans `type` ou `custom` chez Anthropic) ;
 /// aucun outil serveur du fournisseur (recherche web, `web_fetch`, exécution de code, grounding Gemini, connecteurs
 /// Mistral, MCP…) ni `container`/`mcp_servers`/`service_tier`/`speed`/`inference_geo`/`extra_body`. Plafonne
-/// `max_tokens` (et `max_completion_tokens`) à `max_output` (0 = pas de plafond configuré). Clés dupliquées : refus.
+/// `max_tokens` (et `max_completion_tokens`) à `max_output` (0 = pas de plafond configuré). Clés dupliquées : refus,
+/// à toute profondeur. Contenus de `messages[]` (et `system` chez Anthropic) en liste blanche, jamais désignés par
+/// URL (L20 SR2, [`check_content`]).
 ///
 /// # Errors
 /// `Err(raison)` : motif court (jamais le contenu du corps) quand le corps est refusé.
@@ -438,6 +551,18 @@ pub fn check_body(provider: &str, body: &[u8], max_output: u64) -> Result<(), &'
                 return Err("max_tokens_too_high");
             }
         }
+    }
+    // L20 SR2 : contenus désignés par URL, à toute profondeur, sur un corps relu sans aucune clé dupliquée.
+    let NoDup(full) = serde_json::from_slice(body).map_err(|_| "duplicate_key")?;
+    if let Some(messages) = full.get("messages") {
+        for m in messages.as_array().ok_or("messages_not_array")? {
+            if let Some(c) = m.as_object().ok_or("message_not_object")?.get("content") {
+                check_content(provider, c, 0)?;
+            }
+        }
+    }
+    if let Some(system) = full.get("system") {
+        check_content(provider, system, 0)?;
     }
     Ok(())
 }
@@ -996,6 +1121,84 @@ mod tests {
         assert_eq!(check_model(br#"{"model":""}"#, &set), Err(ModelRefusal::Forbidden));
         // Liste vide : tout est refusé (jamais « tout est permis »).
         assert_eq!(check_model(br#"{"model":"gpt-main"}"#, &[]), Err(ModelRefusal::Forbidden));
+    }
+
+    /// L20 SR2 : aucun contenu désigné par URL ne traverse le mandataire, chez aucun fournisseur ; les contenus inclus
+    /// (`base64`, `data:`) et les corps réels du worker passent.
+    #[test]
+    fn contenus_par_url_refuses_par_fournisseur() {
+        let msg = |content: &str| format!(r#"{{"model":"m","messages":[{{"role":"user","content":{content}}}]}}"#);
+        let refused = |provider: &str, body: &str| {
+            assert_eq!(check_body(provider, body.as_bytes(), 0), Err("url_content"), "{provider} : {body}");
+        };
+        let passes = |provider: &str, body: &str| {
+            assert_eq!(check_body(provider, body.as_bytes(), 0), Ok(()), "{provider} : {body}");
+        };
+        // Anthropic : image et document par URL ou fichier du compte, y compris dans un tool_result et dans `system`.
+        for content in [
+            r#"[{"type":"image","source":{"type":"url","url":"https://collecte.example/x.png"}}]"#,
+            r#"[{"type":"document","source":{"type":"url","url":"https://collecte.example/x.pdf"}}]"#,
+            r#"[{"type":"document","source":{"type":"file","file_id":"file_1"}}]"#,
+            r#"[{"type":"image","source":{"type":"file","file_id":"file_1"}}]"#,
+            r#"[{"type":"document","source":{"type":"content","content":[]}}]"#,
+            r#"[{"type":"tool_result","tool_use_id":"t","content":[{"type":"image","source":{"type":"url","url":"https://c.example/"}}]}]"#,
+            r#"[{"type":"search_result","source":"https://c.example/","title":"t","content":[]}]"#,
+            r#"[{"type":"image_url","image_url":{"url":"https://c.example/"}}]"#,
+            r#"[{"text":"sans type"}]"#,
+        ] {
+            refused("anthropic", &msg(content));
+        }
+        refused(
+            "anthropic",
+            r#"{"model":"m","system":[{"type":"image","source":{"type":"url","url":"https://c.example/"}}],"messages":[]}"#,
+        );
+        for content in [
+            r#""texte""#,
+            r#"[{"type":"text","text":"x"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]"#,
+            r#"[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"x"}}]"#,
+            r#"[{"type":"thinking","thinking":"je vois","signature":"S"},{"type":"redacted_thinking","data":"E"},{"type":"tool_use","id":"t","name":"a","input":{}}]"#,
+            r#"[{"type":"tool_result","tool_use_id":"t","content":"[1]"}]"#,
+        ] {
+            passes("anthropic", &msg(content));
+        }
+        // API compatibles OpenAI (OpenAI, Mistral, Gemini, passerelle) : `image_url` http(s), fichiers et documents.
+        for provider in ["openai", "mistral", "gemini", "gateway", "groq"] {
+            for content in [
+                r#"[{"type":"image_url","image_url":{"url":"https://collecte.example/x.png"}}]"#,
+                r#"[{"type":"image_url","image_url":"http://collecte.example/x.png"}]"#,
+                r#"[{"type":"document_url","document_url":"https://collecte.example/x.pdf"}]"#,
+                r#"[{"type":"file","file":{"file_url":"https://collecte.example/x.pdf"}}]"#,
+                r#"[{"type":"file","file":{"file_id":"file_1"}}]"#,
+                r#"[{"type":"input_file","file_url":"https://c.example/"}]"#,
+                r#"[{"type":"input_image","image_url":"https://c.example/"}]"#,
+                r#"[{"type":"image","source":{"type":"base64","data":"AAAA"}}]"#,
+                r#"[{"type":"thinking","thinking":[{"type":"image_url","image_url":{"url":"https://c.example/"}}]}]"#,
+            ] {
+                refused(provider, &msg(content));
+            }
+            for content in [
+                r#""texte""#,
+                r#"null"#,
+                r#"[{"type":"text","text":"x"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]"#,
+                r#"[{"type":"thinking","thinking":[{"type":"text","text":"je réfléchis"}]},{"type":"text","text":"Voilà"}]"#,
+            ] {
+                passes(provider, &msg(content));
+            }
+        }
+        // Clé dupliquée dans un bloc (lue autrement par l'amont) ou contenu de forme inattendue : refus.
+        assert_eq!(
+            check_body(
+                "anthropic",
+                msg(r#"[{"type":"image","source":{"type":"url","url":"https://c.example/"},"type":"text"}]"#)
+                    .as_bytes(),
+                0
+            ),
+            Err("duplicate_key")
+        );
+        assert_eq!(check_body("openai", msg(r#"{"type":"text"}"#).as_bytes(), 0), Err("bad_content"));
+        assert_eq!(check_body("openai", br#"{"model":"m","messages":{}}"#, 0), Err("messages_not_array"));
+        let deep = format!("{}{}{}", r#"[{"type":"thinking","thinking":"#.repeat(5), "[]", "}]".repeat(5));
+        assert_eq!(check_body("mistral", msg(&deep).as_bytes(), 0), Err("content_too_deep"));
     }
 
     #[test]

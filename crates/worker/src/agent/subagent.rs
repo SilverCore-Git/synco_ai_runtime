@@ -37,7 +37,8 @@ enum Launch {
     Plain,
     /// Premier lancement avec `model` : `model_grant_required` ouvre la carte d'accord.
     AskOnGrant,
-    /// Après l'accord de l'utilisateur : `model` conservé, pas de seconde carte.
+    /// Après l'accord de l'utilisateur : `model` conservé, pas de seconde carte ; accord absent au lancement →
+    /// repli sur le fournisseur de la conversation (`Refused`).
     Granted,
     /// Après refus : fournisseur de la conversation, résultat marqué `modelFallback: "refused"`.
     Refused,
@@ -69,8 +70,9 @@ fn child_id() -> String {
 /// Ce que le parent sait de l'enfant pendant qu'il tourne.
 #[derive(Default)]
 struct Live {
-    /// `model_grant_required` ouvre la carte `request_model_access` (PC156) au lieu d'un échec : vrai au premier
-    /// lancement d'une sous-tâche qui demande `model`, jamais après l'accord ni au repli (pas de boucle).
+    /// `model_grant_required` rend la main à `launch` (marqueur `Pending`) au lieu d'un échec : carte d'accord au
+    /// premier lancement (PC156), repli sur le fournisseur de la conversation après l'accord (15 §6.6.4) ; faux au
+    /// repli, qui n'a plus de `model` (pas de boucle).
     ask_access: bool,
     model: Option<String>,
     tier: Option<String>,
@@ -127,57 +129,68 @@ impl Agent {
         self.launch(&mid, tc, args, mode).await
     }
 
-    /// Lance (ou relance, après la réponse de la carte) l'enfant de l'appel `tc`. L'enfant d'un premier lancement
-    /// refusé pour `model_grant_required` n'a **jamais démarré** : le relancer après la décision de l'utilisateur
-    /// n'est pas la relance d'un outil mutant à l'issue inconnue (G6), et chaque lancement reste une écriture
-    /// anticipée. Aucune autre relance automatique.
-    async fn launch(&mut self, mid: &str, tc: ToolCall, args: SpawnArgs, mode: Launch) -> Result<Flow, Stop> {
-        let cid = child_id();
+    /// Lance (ou relance, après la réponse de la carte) l'enfant de l'appel `tc`. L'enfant d'un lancement refusé pour
+    /// `model_grant_required` n'a **jamais démarré** : le relancer après la décision de l'utilisateur, ou sur le
+    /// fournisseur de la conversation quand l'accord a disparu entre « Autoriser » et le lancement (15 §6.6.4), n'est
+    /// pas la relance d'un outil mutant à l'issue inconnue (G6), et chaque lancement reste une écriture anticipée.
+    /// Aucune autre relance automatique.
+    async fn launch(&mut self, mid: &str, tc: ToolCall, mut args: SpawnArgs, mut mode: Launch) -> Result<Flow, Stop> {
         let mid = mid.to_owned();
-        // Écriture anticipée (08 §5.1 règle 1) : `executing` enregistré avant `child_spawn`.
-        if let Some(t) = self.find_call_mut(&tc.id) {
-            t.status = ToolStatus::Executing;
-        }
-        self.persist("running", None).await?;
-        let executing = ToolCall { status: ToolStatus::Executing, ..tc.clone() };
-        self.em.tool_call(&mid, &executing, false).await?;
-        let profile = args.profile.as_str();
-        let frame = SubagentFrame {
-            tool_call_id: &tc.id,
-            child_id: &cid,
-            profile,
-            state: "queued",
-            title: Some(&args.title),
-            ..SubagentFrame::default()
-        };
-        self.em.subagent(&mid, &frame).await?;
-        let msg = ChildSpawnMsg {
-            child_id: cid.clone(),
-            parent_tool_call_id: tc.id.clone(),
-            profile: args.profile,
-            title: args.title.clone(),
-            task: args.task.clone(),
-            refs: args.refs.clone(),
-            difficulty: args.difficulty.clone(),
-            input: args.input.clone(),
-            model: args.model.clone(),
-        };
-        self.link.send(WorkerMsg::ChildSpawn(msg)).await?;
-        let outcome = self.await_child(&mid, &tc, &cid, &args, mode == Launch::AskOnGrant).await?;
-        let Some((status, mut result)) = outcome else {
-            // Arrêt du worker : l'appel reste `executing`, repris en `unknown_outcome` par le prochain worker.
+        loop {
+            let cid = child_id();
+            // Écriture anticipée (08 §5.1 règle 1) : `executing` enregistré avant `child_spawn`.
+            if let Some(t) = self.find_call_mut(&tc.id) {
+                t.status = ToolStatus::Executing;
+            }
             self.persist("running", None).await?;
-            return Ok(Flow::Shutdown);
-        };
-        if status == ToolStatus::Pending {
-            return self.ask_model_access(&mid, &tc, &args).await;
+            let executing = ToolCall { status: ToolStatus::Executing, ..tc.clone() };
+            self.em.tool_call(&mid, &executing, false).await?;
+            let profile = args.profile.as_str();
+            let frame = SubagentFrame {
+                tool_call_id: &tc.id,
+                child_id: &cid,
+                profile,
+                state: "queued",
+                title: Some(&args.title),
+                ..SubagentFrame::default()
+            };
+            self.em.subagent(&mid, &frame).await?;
+            let msg = ChildSpawnMsg {
+                child_id: cid.clone(),
+                parent_tool_call_id: tc.id.clone(),
+                profile: args.profile,
+                title: args.title.clone(),
+                task: args.task.clone(),
+                refs: args.refs.clone(),
+                difficulty: args.difficulty.clone(),
+                input: args.input.clone(),
+                model: args.model.clone(),
+            };
+            self.link.send(WorkerMsg::ChildSpawn(msg)).await?;
+            let grant_check = matches!(mode, Launch::AskOnGrant | Launch::Granted);
+            let outcome = self.await_child(&mid, &tc, &cid, &args, grant_check).await?;
+            let Some((status, mut result)) = outcome else {
+                // Arrêt du worker : l'appel reste `executing`, repris en `unknown_outcome` par le prochain worker.
+                self.persist("running", None).await?;
+                return Ok(Flow::Shutdown);
+            };
+            if status == ToolStatus::Pending {
+                if mode == Launch::Granted {
+                    // Accord absent au lancement (retiré, expiré, `once` déjà consommé) : repli défini sur le
+                    // fournisseur de la conversation (15 §6.6.4), jamais une seconde carte ni un échec.
+                    args.model = None;
+                    mode = Launch::Refused;
+                    continue;
+                }
+                return self.ask_model_access(&mid, &tc, &args).await;
+            }
+            if mode == Launch::Refused {
+                crate::json_set(&mut result, "modelFallback", json!("refused"));
+            }
+            self.close_call(&tc.id, &tc.name, status, result).await?;
+            self.persist("running", None).await?;
+            return Ok(Flow::Continue);
         }
-        if mode == Launch::Refused {
-            crate::json_set(&mut result, "modelFallback", json!("refused"));
-        }
-        self.close_call(&tc.id, &tc.name, status, result).await?;
-        self.persist("running", None).await?;
-        Ok(Flow::Continue)
     }
 
     /// Carte `request_model_access` (15 §6.6.3, PC140, PC156) : le parent présente la demande à l'utilisateur au lieu

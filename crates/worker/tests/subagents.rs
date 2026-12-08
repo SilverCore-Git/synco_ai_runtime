@@ -565,6 +565,18 @@ async fn refus_ou_reponse_illisible_replie_sur_le_fournisseur_de_la_conversation
     }
 }
 
+/// 15 §6.6.4 : l'accord écrit par « Autoriser » n'est plus là au lancement (retiré, `once` déjà consommé) → repli
+/// défini sur le fournisseur de la conversation (`modelFallback: "refused"`), jamais un échec ni une seconde carte.
+#[tokio::test]
+async fn accord_absent_au_lancement_replie_sur_le_fournisseur_de_la_conversation() {
+    let (api, llm, peer, last, _replay) = model_access_run("once", true).await;
+    assert!(last.model.is_none(), "jamais un autre fournisseur sans accord");
+    let r = &tool_contents(llm.requests().last().unwrap())[0];
+    assert!(r.contains("\"modelFallback\":\"refused\"") && !r.contains("model_grant_required"), "{r}");
+    assert!(peer.events().iter().all(|e| e["name"] != "request_model_access"), "pas de seconde carte");
+    api.with(|st| assert!(st.pending.is_null()));
+}
+
 /// G6 : le serveur réécrit `pendingToolCall` (en clair) vers un `spawn_subagent` déjà terminé et rejoue l'ancienne
 /// réponse chiffrée `answer:{tcid}` (accord comme refus). Aucun `child_spawn` : la décision est périmée.
 #[tokio::test]

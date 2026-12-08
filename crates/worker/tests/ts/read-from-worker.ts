@@ -210,6 +210,28 @@ check(swapped, 'mandat v2 auto présenté en plan : refusé');
     check((await am.verifyTextDeclaration(reader, p.td, plain, otherSigner)).reason === 'bad_signature', 'déclaration vérifiée avec une autre clé : bad_signature');
 }
 
+// 7. Attente retenue par la garde web (L20 SR1) : `pendingToolCall` scellé par le worker (AAD
+//    `sessionId:<toolCallId>:pending_tool_call`), ouvert par le code RÉEL de l'app (`pendingSeal.ts`, `webGuard.ts`),
+//    puis décision chiffrée que le worker accepterait (même AAD que `transcript::open_confirm`, cf. vecteurs).
+//    Fixture : crates/worker/tests/fixtures/pending-from-worker.json (régénérée par
+//    `L20_WRITE_FIXTURES=1 cargo test -p synco-ai-runtime-worker --test web confirm_en_clair`).
+{
+    const fx = JSON.parse(readFileSync(join(here, '../fixtures/pending-from-worker.json'), 'utf8'));
+    const ps = await import(join(app, 'src/services/aiRuntime/conversation/pendingSeal.ts'));
+    const wg = await import(join(app, 'src/services/aiRuntime/conversation/webGuard.ts'));
+    const key = await crypto.subtle.importKey('raw', hexToBytes(fx.ckHex), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    const p = fx.pendingToolCall;
+    check(p.guard === undefined, 'attente : plus de garde à part');
+    const seal = await ps.openPendingSeal(key, fx.sessionId, p, p.id);
+    check(seal?.name === 'web_search' && typeof seal?.nonce === 'string', 'attente scellée ouverte (openPendingSeal), nom et aléa');
+    const g = await wg.loadWebGuard({ fetchPending: async () => p, openKey: async () => key }, fx.sessionId, p.id);
+    check(JSON.stringify(g) === JSON.stringify(wg.parseGuard(JSON.stringify(fx.expectedGuard))), 'garde lue dans l\'attente scellée (loadWebGuard)');
+    check((await ps.openPendingSeal(key, fx.sessionId, { ...p, name: 'web_fetch' }, p.id)) === null, 'attente renommée par le serveur : refusée');
+    const v = await ps.sealConfirm(key, fx.sessionId, p.id, seal.nonce, 'accept');
+    const back = JSON.parse(await crypto_.decryptAiField(key, fx.sessionId, p.id, `confirm:${seal.nonce}`, v));
+    check(back.v === 1 && back.decision === 'accept', 'décision confirm chiffrée sous confirm:<nonce> (sealConfirm)');
+}
+
 if (failures > 0) {
     console.error(`${failures} échec(s)`);
     process.exit(1);

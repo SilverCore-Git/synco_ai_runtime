@@ -27,6 +27,10 @@ pub const SNAPSHOT_MESSAGE_ID: &str = "__snapshot__";
 pub const ERROR_MESSAGE_ID: &str = "__error__";
 /// `messageId` d'une trame `answer` (client).
 pub const ANSWER_MESSAGE_ID: &str = "__answer__";
+/// Version du clair de `pendingToolCall.args` scellé ([`FieldName::PendingToolCall`]).
+pub const PENDING_SEAL_VERSION: u64 = 2;
+/// Version du clair de la valeur d'une trame `confirm` ([`FieldName::Confirm`]).
+pub const CONFIRM_VERSION: u64 = 1;
 
 /// Nom de champ de l'AAD (03 §6.3, 05 §4). Les identifiants et entiers sont validés à la
 /// construction de l'AAD (00 §3.2), pour qu'aucune AAD écrite ne soit ambiguë.
@@ -41,8 +45,14 @@ pub enum FieldName {
     ToolResult,
     /// `tool_call_arguments:<toolCallId>`.
     ToolCallArguments(String),
-    /// `pending_tool_call_args` (avec le `messageId` [`PENDING_MESSAGE_ID`]).
+    /// `pending_tool_call_args` (avec le `messageId` [`PENDING_MESSAGE_ID`]) : ancien format, lu seulement.
     PendingToolCallArgs,
+    /// `pending_tool_call` : appel en attente scellé (05 §6.2, L20 SR1) ; le `messageId` de l'AAD est le
+    /// `toolCallId`. Clair `JCS({ v: 2, id, name, args, nonce, guard, accepted })`.
+    PendingToolCall,
+    /// `confirm:<nonce>` : valeur d'une trame `confirm` (05 §6.2, L20 SR1) ; le `messageId` de l'AAD est le
+    /// `toolCallId`, `nonce` celui de l'attente. Clair `{ v: 1, decision }`.
+    Confirm(String),
     /// `title` (avec le `messageId` [`SESSION_TITLE_MESSAGE_ID`]).
     Title,
     /// `ws:text:<epoch>:<seq>`.
@@ -119,6 +129,11 @@ impl FieldName {
                 Ok(format!("tool_call_arguments:{id}"))
             }
             Self::PendingToolCallArgs => Ok("pending_tool_call_args".to_owned()),
+            Self::PendingToolCall => Ok("pending_tool_call".to_owned()),
+            Self::Confirm(nonce) => {
+                check_id(nonce)?;
+                Ok(format!("confirm:{nonce}"))
+            }
             Self::Title => Ok("title".to_owned()),
             Self::WsText { epoch, seq } => counters("ws:text", *epoch, *seq),
             Self::WsThinking { epoch, seq } => counters("ws:thinking", *epoch, *seq),

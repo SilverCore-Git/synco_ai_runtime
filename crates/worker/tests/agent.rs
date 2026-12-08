@@ -31,7 +31,9 @@ fn pending_id(api: &FakeApi) -> String {
 }
 
 fn confirm(api: &FakeApi, id: &str, decision: &str) {
-    api.deposit(&format!("confirm:{id}"), json!({ "t": "confirm", "toolCallId": id, "decision": decision }));
+    let frame = confirm_frame(api, decision);
+    assert_eq!(frame["toolCallId"], id, "décision pour l'attente servie");
+    api.deposit(&format!("confirm:{id}"), frame);
 }
 
 fn statuses(api: &FakeApi) -> Vec<String> {

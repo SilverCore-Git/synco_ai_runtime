@@ -387,8 +387,11 @@ jamais (a).
 `pendingToolCall` classique (C1 §7 : `args = "__pending__"`, `category: "agent"`), plus un champ
 **`guard`** = `gcm1:` sous `CK`, AAD `sessionId:<toolCallId>:web_guard`, clair
 `JCS({ v: 1, reasons: [<motifs>], spans: [{ start, end }] })` (positions en unités UTF-16 dans la chaîne
-affichée : requête ou URL ; `spans` vide pour `url_provenance` et `guard_saturated`). Lecture rétrocompatible :
-un `pendingToolCall` sans `guard` se confirme comme avant. L'app montre la requête ou l'URL **exacte**,
+affichée : requête ou URL ; `spans` vide pour `url_provenance` et `guard_saturated`). **Amendé par L20
+(2026-12-08, SR1)** : la garde est scellée **avec l'appel** dans `pendingToolCall.args` (AAD
+`sessionId:<toolCallId>:pending_tool_call`, 05 §6.2.1) et n'est plus écrite à part ; l'app ne lit les motifs que
+de l'attente scellée, et un envoi web sans garde scellée n'est plus confirmable (l'ancien champ `guard` est encore
+lu par le worker, jamais par l'app pour confirmer). La décision `confirm` est chiffrée et liée à l'attente. L'app montre la requête ou l'URL **exacte**,
 les passages soulignés et le motif en clair (« contient un passage d'un message chiffré », « contient le
 nom d'un membre », « adresse non issue d'une recherche ni de vous ») ; boutons « Envoyer » et « Ne pas
 envoyer ». Décision par l'élément `confirm` existant (05 §6.2) ; « toujours accepter » ne s'applique

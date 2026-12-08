@@ -10,10 +10,12 @@
 //! | `thinking` | `<id>:thinking` |
 //! | `toolResult` (JSON) | `<id>:tool_result` |
 //! | `toolCalls[i].arguments` (JSON) | `<id>:tool_call_arguments:<toolCalls[i].id>` |
-//! | `pendingToolCall.args` (JSON) | `__pending__:pending_tool_call_args` |
+//! | `pendingToolCall.args` (JSON scellé `{ v: 2, id, name, args, nonce, guard, accepted }`) | `<toolCallId>:pending_tool_call` |
 //!
 //! Restent en clair : `id`, `role`, `toolCallId`, `createdAt`, `usage`,
 //! `toolCalls[i].{id,name,category,mutating,status}`, `pendingToolCall.{id,name,category,mutating,interactive}`.
+//! `pendingToolCall.id` est lié par l'AAD, `name` est recopié dans le clair scellé (L20 SR1, point 11) ; l'ancien
+//! format (`args` seuls sous `__pending__:pending_tool_call_args`, `guard` à part) est encore lu, jamais écrit.
 //! C'est exactement ce que lit `decryptGatewaySessionMessages` de `synco_app` (`AIService.ts`).
 //!
 //! Lecture **tolérante** (formats rétrocompatibles) : un champ en clair est accepté tel quel, un
@@ -208,8 +210,14 @@ pub struct PendingToolCall {
     /// (`sessionId:planId:plan`) au lieu de celle de `pendingToolCall.args`.
     pub plan_id: Option<String>,
     /// `web_search` / `web_fetch` retenu par la garde de fuite ou la provenance (10 §4.4) : clair
-    /// `JCS({ v: 1, reasons, spans })`, chiffré à l'écriture (`gcm1:`, AAD `sessionId:<toolCallId>:web_guard`).
+    /// `JCS({ v: 1, reasons, spans })`, scellé avec l'appel (`pending_tool_call`) ; l'app ne l'affiche que de là.
     pub guard: Option<String>,
+    /// Aléa propre à l'attente (identifiant 00 §3.2), scellé avec l'appel : la valeur d'un `confirm` est chiffrée
+    /// sous l'AAD `sessionId:<toolCallId>:confirm:<nonce>` (L20 SR1), une décision d'une autre attente ne s'ouvre pas.
+    pub nonce: String,
+    /// Appel déjà accepté (ou automatique) qui n'attend plus qu'une clé (`awaiting_key`) : seul ce drapeau
+    /// scellé autorise la reprise d'un appel `accepted` (le statut de l'historique est en clair).
+    pub accepted: bool,
 }
 
 impl core::fmt::Debug for PendingToolCall {
@@ -372,13 +380,36 @@ pub fn decode_messages(ck: &SymmetricKey, sid: &str, v: &Value, mode: Read) -> V
     v.as_array().map(|a| a.iter().filter_map(|m| decode_message(ck, sid, m, mode)).collect()).unwrap_or_default()
 }
 
-/// Chiffre `pendingToolCall`.
+/// Nouvel aléa d'attente (UUID v4, identifiant 00 §3.2).
+#[must_use]
+pub fn new_nonce() -> String {
+    let mut b = [0u8; 16];
+    let _ = synco_e2ee::rng::RandomSource::fill(&mut OsRandom, &mut b);
+    runtime_protocol::ids::uuid_v4_from_bytes(b)
+}
+
+/// Chiffre `pendingToolCall`. Hors plan, `args` est le clair scellé `{ v: 2, id, name, args, nonce, guard,
+/// accepted }` sous l'AAD `sessionId:<toolCallId>:pending_tool_call` (L20 SR1) ; `guard` n'est plus écrit à part.
 pub fn encode_pending(ck: &SymmetricKey, sid: &str, p: &PendingToolCall) -> Result<Value, EncodeError> {
     let args = match &p.plan_id {
         Some(_) => {
             synco_e2ee::plan::encrypt_plan(ck, &p.args, &mut OsRandom).map(Value::String).map_err(|_| EncodeError)?
         }
-        None => enc_json(ck, sid, PENDING_MESSAGE_ID, &FieldName::PendingToolCallArgs, &p.args)?,
+        None => {
+            if !synco_e2ee::encoding::is_valid_id(&p.nonce) {
+                return Err(EncodeError);
+            }
+            let sealed = json!({
+                "v": session::PENDING_SEAL_VERSION,
+                "id": p.id,
+                "name": p.name,
+                "args": p.args,
+                "nonce": p.nonce,
+                "guard": p.guard,
+                "accepted": p.accepted,
+            });
+            enc_json(ck, sid, &p.id, &FieldName::PendingToolCall, &sealed)?
+        }
     };
     let mut out = json!({
         "id": p.id,
@@ -391,49 +422,125 @@ pub fn encode_pending(ck: &SymmetricKey, sid: &str, p: &PendingToolCall) -> Resu
     if let Some(plan_id) = &p.plan_id {
         crate::json_set(&mut out, "planId", json!(plan_id));
     }
-    if let Some(g) = &p.guard {
-        crate::json_set(&mut out, "guard", enc_text(ck, sid, &p.id, &FieldName::WebGuard, g)?);
-    }
     Ok(out)
 }
 
+/// Clair scellé d'un `pendingToolCall` (nouveau format) : `id` et `name` doivent être ceux du clair servi.
+fn open_sealed_pending(ck: &SymmetricKey, sid: &str, id: &str, name: &str, args: &Value) -> Option<Value> {
+    let clear = session::decrypt_field(ck, sid, id, "pending_tool_call", is_gcm1(args)?).ok()?;
+    let v: Value = serde_json::from_str(&clear).ok()?;
+    let ok = v.get("v").and_then(Value::as_u64) == Some(session::PENDING_SEAL_VERSION)
+        && v.get("id").and_then(Value::as_str) == Some(id)
+        && v.get("name").and_then(Value::as_str) == Some(name)
+        && v.get("nonce").and_then(Value::as_str).is_some_and(synco_e2ee::encoding::is_valid_id);
+    ok.then_some(v)
+}
+
 /// Lit `pendingToolCall`. En lecture stricte, des arguments illisibles (ou en clair) font
-/// ignorer l'appel en attente.
+/// ignorer l'appel en attente. Nouveau format : scellé sous l'AAD du `toolCallId`, `name` recopié ; un
+/// désaccord (appel renommé, arguments d'un autre appel) fait ignorer l'attente. Ancien format (lu
+/// seulement) : arguments sous `__pending__`, aléa d'attente tiré à la lecture (une décision envoyée pour
+/// l'ancien format n'est jamais acceptée ; l'attente est réécrite au nouveau format).
 #[must_use]
 pub fn decode_pending(ck: &SymmetricKey, sid: &str, v: &Value, mode: Read) -> Option<PendingToolCall> {
     let o = v.as_object()?;
+    let id = o.get("id")?.as_str()?.to_owned();
+    let name = o.get("name")?.as_str()?.to_owned();
     // `propose_actions` seulement : `planId` en clair, plan chiffré sous l'AAD du plan, déchiffré
     // strictement (le clair doit porter ce `sessionId` et ce `planId`, 12 §3.4).
     let plan_id = match o.get("planId") {
         None | Some(Value::Null) => None,
-        Some(Value::String(id)) if o.get("name").and_then(Value::as_str) == Some("propose_actions") => Some(id.clone()),
+        Some(Value::String(pid)) if name == "propose_actions" => Some(pid.clone()),
         Some(_) => return None,
     };
-    let args = match &plan_id {
-        Some(plan_id) => {
-            let value = o.get("args")?.as_str()?;
-            Some(synco_e2ee::plan::decrypt_plan(ck, sid, plan_id, value).ok()?)
-        }
-        None => {
-            dec_json(ck, sid, PENDING_MESSAGE_ID, "pending_tool_call_args", o.get("args").unwrap_or(&Value::Null), mode)
-        }
-    };
+    let category = o.get("category").and_then(Value::as_str).unwrap_or("server").to_owned();
+    let mutating = o.get("mutating").and_then(Value::as_bool).unwrap_or(true);
+    let interactive = o.get("interactive").and_then(Value::as_bool).unwrap_or(false);
+    let raw_args = o.get("args").unwrap_or(&Value::Null);
+    if let Some(plan_id) = plan_id {
+        let args = synco_e2ee::plan::decrypt_plan(ck, sid, &plan_id, raw_args.as_str()?).ok()?;
+        return Some(PendingToolCall {
+            plan_id: Some(plan_id),
+            id,
+            name,
+            args,
+            category,
+            mutating,
+            interactive,
+            guard: None,
+            nonce: new_nonce(),
+            accepted: false,
+        });
+    }
+    if let Some(sealed) = open_sealed_pending(ck, sid, &id, &name, raw_args) {
+        return Some(PendingToolCall {
+            plan_id: None,
+            args: sealed.get("args").cloned().unwrap_or_else(|| json!({})),
+            nonce: sealed.get("nonce").and_then(Value::as_str).unwrap_or_default().to_owned(),
+            guard: sealed.get("guard").and_then(Value::as_str).map(str::to_owned),
+            accepted: sealed.get("accepted").and_then(Value::as_bool).unwrap_or(false),
+            id,
+            name,
+            category,
+            mutating,
+            interactive,
+        });
+    }
+    // Ancien format. Un `args` scellé sous `pending_tool_call` qui ne s'ouvre pas pour ce couple (`id`, `name`)
+    // ne passe pas non plus ici (AAD différente) : en lecture stricte, l'attente est ignorée.
+    let args = dec_json(ck, sid, PENDING_MESSAGE_ID, "pending_tool_call_args", raw_args, mode);
     Some(PendingToolCall {
-        plan_id,
-        id: o.get("id")?.as_str()?.to_owned(),
-        name: o.get("name")?.as_str()?.to_owned(),
+        plan_id: None,
         args: if mode == Read::Strict { args? } else { args.unwrap_or_else(|| json!({})) },
-        category: o.get("category").and_then(Value::as_str).unwrap_or("server").to_owned(),
-        mutating: o.get("mutating").and_then(Value::as_bool).unwrap_or(true),
-        interactive: o.get("interactive").and_then(Value::as_bool).unwrap_or(false),
-        // Rétrocompatible : sans `guard`, l'appel se confirme comme avant ; illisible = ignoré (le worker
-        // n'en a pas besoin pour exécuter un appel accepté).
-        guard: o
-            .get("guard")
-            .and_then(is_gcm1)
-            .and_then(|g| o.get("id")?.as_str().map(|id| (id, g)))
-            .and_then(|(id, g)| session::decrypt_field(ck, sid, id, "web_guard", g).ok()),
+        category,
+        mutating,
+        interactive,
+        // Rétrocompatible : `guard` à part, illisible = ignoré (le worker n'en a pas besoin pour exécuter).
+        guard: o.get("guard").and_then(is_gcm1).and_then(|g| session::decrypt_field(ck, sid, &id, "web_guard", g).ok()),
+        nonce: new_nonce(),
+        accepted: false,
+        id,
+        name,
     })
+}
+
+/// Valeur d'une trame `confirm` (L20 SR1) : clair `{ v: 1, decision }` sous l'AAD
+/// `sessionId:<toolCallId>:confirm:<nonce>`.
+pub fn seal_confirm(
+    ck: &SymmetricKey,
+    sid: &str,
+    tcid: &str,
+    nonce: &str,
+    decision: &str,
+) -> Result<String, EncodeError> {
+    let clear = json!({ "v": session::CONFIRM_VERSION, "decision": decision });
+    session::encrypt_json_field(ck, sid, tcid, &FieldName::Confirm(nonce.to_owned()), &clear, &mut OsRandom)
+        .map_err(|_| EncodeError)
+}
+
+/// Décision authentifiée d'une trame `confirm` pour l'attente (`tcid`, `nonce`) : `accept` ou `reject`.
+/// `None` : valeur absente, en clair, d'une autre attente ou mal formée.
+#[must_use]
+pub fn open_confirm(
+    ck: &SymmetricKey,
+    sid: &str,
+    tcid: &str,
+    nonce: &str,
+    value: Option<&str>,
+) -> Option<&'static str> {
+    if !synco_e2ee::encoding::is_valid_id(nonce) {
+        return None;
+    }
+    let clear = session::decrypt_field(ck, sid, tcid, &format!("confirm:{nonce}"), value?).ok()?;
+    let v: Value = serde_json::from_str(&clear).ok()?;
+    if v.get("v").and_then(Value::as_u64) != Some(session::CONFIRM_VERSION) {
+        return None;
+    }
+    match v.get("decision").and_then(Value::as_str) {
+        Some("accept") => Some("accept"),
+        Some("reject") => Some("reject"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -518,10 +625,110 @@ mod tests {
             interactive: false,
             plan_id: None,
             guard: None,
+            nonce: new_nonce(),
+            accepted: false,
         };
         let e = encode_pending(&ck, SID, &p).unwrap();
         assert!(e["args"].as_str().unwrap().starts_with("gcm1:"));
         assert_eq!(decode_pending(&ck, SID, &e, Read::Strict), Some(p));
+    }
+
+    /// L20 SR1, point 11 : `id` lié par l'AAD, `name` recopié dans le clair scellé ; l'aléa d'attente ne sort
+    /// jamais en clair ; l'ancien format reste lu, avec un aléa neuf.
+    #[test]
+    fn appel_en_attente_scelle_id_et_nom() {
+        let ck = SymmetricKey::from_bytes([0xdd; 32]);
+        let p = PendingToolCall {
+            id: "call_1".into(),
+            name: "web_fetch".into(),
+            args: json!({ "url": "https://exemple.fr/" }),
+            category: "client".into(),
+            mutating: false,
+            interactive: false,
+            plan_id: None,
+            guard: Some(r#"{"reasons":["url_provenance"],"spans":[],"v":1}"#.into()),
+            nonce: new_nonce(),
+            accepted: false,
+        };
+        let e = encode_pending(&ck, SID, &p).unwrap();
+        assert!(e.get("guard").is_none(), "garde scellée avec l'appel, plus à part");
+        assert!(!e.to_string().contains(&p.nonce) && !e.to_string().contains("url_provenance"));
+        let args = e["args"].as_str().unwrap();
+        assert!(session::decrypt_field(&ck, SID, "call_1", "pending_tool_call", args).is_ok());
+        // Renommé, ou arguments d'un autre appel présentés sous cet identifiant : ignoré.
+        let mut renamed = e.clone();
+        renamed["name"] = json!("web_search");
+        assert_eq!(decode_pending(&ck, SID, &renamed, Read::Strict), None);
+        let other = encode_pending(&ck, SID, &PendingToolCall { id: "call_2".into(), ..p.clone() }).unwrap();
+        let mut swapped = e.clone();
+        swapped["args"] = other["args"].clone();
+        assert_eq!(decode_pending(&ck, SID, &swapped, Read::Strict), None);
+        // Une garde ajoutée à part par le serveur n'est pas lue (seule la garde scellée compte).
+        let mut no_guard = encode_pending(&ck, SID, &PendingToolCall { guard: None, ..p.clone() }).unwrap();
+        no_guard["guard"] = enc_text(&ck, SID, "call_1", &FieldName::WebGuard, "{}").unwrap();
+        assert_eq!(decode_pending(&ck, SID, &no_guard, Read::Strict).unwrap().guard, None);
+        // Ancien format : lu, aléa neuf (jamais celui d'une décision déjà envoyée), drapeau `accepted` faux.
+        let old = json!({ "id": "call_1", "name": "web_fetch", "category": "client", "mutating": false, "interactive": false,
+            "args": enc_json(&ck, SID, PENDING_MESSAGE_ID, &FieldName::PendingToolCallArgs, &p.args).unwrap() });
+        let read = decode_pending(&ck, SID, &old, Read::Strict).unwrap();
+        assert_eq!(read.args, p.args);
+        assert!(synco_e2ee::encoding::is_valid_id(&read.nonce) && read.nonce != p.nonce && !read.accepted);
+        // Réécrit au nouveau format seulement.
+        let rewritten = encode_pending(&ck, SID, &read).unwrap();
+        assert!(
+            session::decrypt_field(&ck, SID, "call_1", "pending_tool_call", rewritten["args"].as_str().unwrap())
+                .is_ok()
+        );
+    }
+
+    /// Vecteurs produits par le code de l'app (`conversation-fields.json`) : attente scellée et décision lues par le worker.
+    #[test]
+    fn vecteurs_de_l_app_attente_et_decision() {
+        let v: Value =
+            serde_json::from_str(include_str!("../../synco-e2ee/tests/vectors/conversation-fields.json")).unwrap();
+        let case = |name: &str| v["cases"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap().clone();
+        let ck = SymmetricKey::from_bytes([0xdd; 32]);
+        let p = case("attente scellée (pending_tool_call, ck)");
+        let (sid, tcid) = (p["sessionId"].as_str().unwrap(), p["messageId"].as_str().unwrap());
+        let served = json!({ "id": tcid, "name": "web_fetch", "args": p["value"], "category": "client", "mutating": false, "interactive": false });
+        let read = decode_pending(&ck, sid, &served, Read::Strict).unwrap();
+        assert_eq!(read.args, json!({ "url": "https://exemple.fr/" }));
+        let c = case("décision confirm (confirm:<nonce>, ck)");
+        assert_eq!(open_confirm(&ck, sid, tcid, &read.nonce, c["value"].as_str()), Some("accept"));
+    }
+
+    /// L20 SR1 : la valeur d'un `confirm` est liée à la session, à l'appel, au type de trame et à l'attente.
+    #[test]
+    fn decision_confirm_authentifiee() {
+        let ck = SymmetricKey::from_bytes([0xdd; 32]);
+        let n = new_nonce();
+        let v = seal_confirm(&ck, SID, "call_1", &n, "accept").unwrap();
+        assert_eq!(open_confirm(&ck, SID, "call_1", &n, Some(&v)), Some("accept"));
+        let r = seal_confirm(&ck, SID, "call_1", &n, "reject").unwrap();
+        assert_eq!(open_confirm(&ck, SID, "call_1", &n, Some(&r)), Some("reject"));
+        assert_eq!(open_confirm(&ck, SID, "call_1", &n, None), None, "sans valeur");
+        assert_eq!(open_confirm(&ck, SID, "call_1", &new_nonce(), Some(&v)), None, "autre attente (rejeu)");
+        assert_eq!(open_confirm(&ck, SID, "call_2", &n, Some(&v)), None, "autre appel");
+        assert_eq!(
+            open_confirm(&ck, "0f0e0d0c-0b0a-4908-8706-050403020101", "call_1", &n, Some(&v)),
+            None,
+            "autre session"
+        );
+        // Une réponse `answer` (autre type de trame) ne vaut pas confirmation.
+        let answer =
+            session::encrypt_field(&ck, SID, "call_1", &FieldName::Answer("call_1".into()), "{}", &mut OsRandom)
+                .unwrap();
+        assert_eq!(open_confirm(&ck, SID, "call_1", &n, Some(&answer)), None);
+        let other = session::encrypt_json_field(
+            &ck,
+            SID,
+            "call_1",
+            &FieldName::Confirm(n.clone()),
+            &json!({ "v": 1, "decision": "maybe" }),
+            &mut OsRandom,
+        )
+        .unwrap();
+        assert_eq!(open_confirm(&ck, SID, "call_1", &n, Some(&other)), None);
     }
 
     #[test]
@@ -537,18 +744,20 @@ mod tests {
             interactive: false,
             plan_id: None,
             guard: Some(clear.into()),
+            nonce: new_nonce(),
+            accepted: false,
         };
         let e = encode_pending(&ck, SID, &p).unwrap();
-        let g = e["guard"].as_str().unwrap();
-        assert!(g.starts_with("gcm1:") && !e.to_string().contains("member_name"));
-        // AAD `sessionId:<toolCallId>:web_guard` (lue par l'app).
-        assert_eq!(session::decrypt_field(&ck, SID, "call_9", "web_guard", g).unwrap(), clear);
-        assert!(session::decrypt_field(&ck, SID, "call_8", "web_guard", g).is_err());
+        assert!(!e.to_string().contains("member_name"));
         assert_eq!(decode_pending(&ck, SID, &e, Read::Strict), Some(p.clone()));
-        // Ancien format sans `guard` : lu comme avant.
-        let mut old = e.clone();
-        old.as_object_mut().unwrap().remove("guard");
-        assert_eq!(decode_pending(&ck, SID, &old, Read::Strict), Some(PendingToolCall { guard: None, ..p }));
+        // Ancien format : `guard` à part, AAD `sessionId:<toolCallId>:web_guard`, encore lu.
+        let old = json!({ "id": "call_9", "name": "web_search", "category": "client", "mutating": false, "interactive": false,
+            "args": enc_json(&ck, SID, PENDING_MESSAGE_ID, &FieldName::PendingToolCallArgs, &p.args).unwrap(),
+            "guard": enc_text(&ck, SID, "call_9", &FieldName::WebGuard, clear).unwrap() });
+        assert_eq!(decode_pending(&ck, SID, &old, Read::Strict).unwrap().guard.as_deref(), Some(clear));
+        let mut no_guard = old.clone();
+        no_guard.as_object_mut().unwrap().remove("guard");
+        assert_eq!(decode_pending(&ck, SID, &no_guard, Read::Strict).unwrap().guard, None);
     }
 
     #[test]
@@ -566,6 +775,8 @@ mod tests {
             interactive: false,
             plan_id: Some(plan_id.into()),
             guard: None,
+            nonce: new_nonce(),
+            accepted: false,
         };
         let e = encode_pending(&ck, SID, &p).unwrap();
         assert_eq!(e["planId"], plan_id, "planId en clair");
@@ -573,7 +784,8 @@ mod tests {
         // AAD du plan (`sessionId:planId:plan`), pas celle de `pendingToolCall.args`.
         let clear = synco_e2ee::plan::decrypt_plan(&ck, SID, plan_id, e["args"].as_str().unwrap()).unwrap();
         assert_eq!(clear["summary"], "secret");
-        assert_eq!(decode_pending(&ck, SID, &e, Read::Strict), Some(p.clone()));
+        let read = decode_pending(&ck, SID, &e, Read::Strict).unwrap();
+        assert_eq!(PendingToolCall { nonce: p.nonce.clone(), ..read }, p.clone());
         // Un plan rejoué sous un autre `planId` (même chiffré) ou sous un autre nom d'outil est refusé.
         let mut swapped = e.clone();
         swapped["planId"] = json!("4d3c2b1a-8f7e-4d6c-9b5a-493827161505");

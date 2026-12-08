@@ -546,6 +546,90 @@
       "ivHex": "909090909090909090909090",
       "expect": "field_authentication_failed",
       "mode": "strict"
+    },
+    {
+      "name": "attente scellée (pending_tool_call, ck)",
+      "keyName": "ck",
+      "sessionId": "0f0e0d0c-0b0a-4908-8706-050403020100",
+      "messageId": "call_wait000000000000001",
+      "fieldName": "pending_tool_call",
+      "value": "gcm1:kpKSkpKSkpKSkpKS4zc2m+QI5dSQHkw2rGR88uVrEMv4CkcA+1BSjqU4qY4hxPXrTsy+wm3rHlgO3vy+C3lNM2nACRiQOopc9XVQWD5mQbPbkSk7BgeLXjIBwaIq8w1xz6AvlnJSvLbs5esZ+3QQlFQz2ENW98LUIYOTVz2kG5CmKMSqIKmYiNmVTiEsRscNxICyEyaaNzaWD9RdhDDtUjzb691PMXNZZkmdCyIXW9nnSTc9l49HN7Xmab4puGe3jzylrC85zrc=",
+      "plaintext": "{\"v\":2,\"id\":\"call_wait000000000000001\",\"name\":\"web_fetch\",\"args\":{\"url\":\"https://exemple.fr/\"},\"nonce\":\"a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d\",\"guard\":null,\"accepted\":false}",
+      "ivHex": "929292929292929292929292",
+      "expect": "ok",
+      "mode": "strict"
+    },
+    {
+      "name": "décision confirm (confirm:<nonce>, ck)",
+      "keyName": "ck",
+      "sessionId": "0f0e0d0c-0b0a-4908-8706-050403020100",
+      "messageId": "call_wait000000000000001",
+      "fieldName": "confirm:a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+      "value": "gcm1:k5OTk5OTk5OTk5OTRzFIbyqZ/auPytlZ4qNuBtWIq4C+Cc5a98eF/G6fuGxaDhIFl4NvGrcakA==",
+      "plaintext": "{\"v\":1,\"decision\":\"accept\"}",
+      "ivHex": "939393939393939393939393",
+      "expect": "ok",
+      "mode": "strict"
+    },
+    {
+      "name": "attente scellée présentée sous un autre toolCallId",
+      "keyName": "ck",
+      "sessionId": "0f0e0d0c-0b0a-4908-8706-050403020100",
+      "messageId": "call_wait000000000000002",
+      "fieldName": "pending_tool_call",
+      "value": "gcm1:kpKSkpKSkpKSkpKS4zc2m+QI5dSQHkw2rGR88uVrEMv4CkcA+1BSjqU4qY4hxPXrTsy+wm3rHlgO3vy+C3lNM2nACRiQOopc9XVQWD5mQbPbkSk7BgeLXjIBwaIq8w1xz6AvlnJSvLbs5esZ+3QQlFQz2ENW98LUIYOTVz2kG5CmKMSqIKmYiNmVTiEsRscNxICyEyaaNzaWD9RdhDDtUjzb691PMXNZZkmdCyIXW9nnSTc9l49HN7Xmab4puGe3jzylrC85zrc=",
+      "plaintext": "{\"v\":2,\"id\":\"call_wait000000000000001\",\"name\":\"web_fetch\",\"args\":{\"url\":\"https://exemple.fr/\"},\"nonce\":\"a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d\",\"guard\":null,\"accepted\":false}",
+      "ivHex": "929292929292929292929292",
+      "expect": "field_authentication_failed",
+      "mode": "strict"
+    },
+    {
+      "name": "attente scellée lue comme l’ancien format (__pending__)",
+      "keyName": "ck",
+      "sessionId": "0f0e0d0c-0b0a-4908-8706-050403020100",
+      "messageId": "__pending__",
+      "fieldName": "pending_tool_call_args",
+      "value": "gcm1:kpKSkpKSkpKSkpKS4zc2m+QI5dSQHkw2rGR88uVrEMv4CkcA+1BSjqU4qY4hxPXrTsy+wm3rHlgO3vy+C3lNM2nACRiQOopc9XVQWD5mQbPbkSk7BgeLXjIBwaIq8w1xz6AvlnJSvLbs5esZ+3QQlFQz2ENW98LUIYOTVz2kG5CmKMSqIKmYiNmVTiEsRscNxICyEyaaNzaWD9RdhDDtUjzb691PMXNZZkmdCyIXW9nnSTc9l49HN7Xmab4puGe3jzylrC85zrc=",
+      "plaintext": "{\"v\":2,\"id\":\"call_wait000000000000001\",\"name\":\"web_fetch\",\"args\":{\"url\":\"https://exemple.fr/\"},\"nonce\":\"a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d\",\"guard\":null,\"accepted\":false}",
+      "ivHex": "929292929292929292929292",
+      "expect": "field_authentication_failed",
+      "mode": "strict"
+    },
+    {
+      "name": "décision confirm rejouée sur une autre attente (autre nonce)",
+      "keyName": "ck",
+      "sessionId": "0f0e0d0c-0b0a-4908-8706-050403020100",
+      "messageId": "call_wait000000000000001",
+      "fieldName": "confirm:b1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+      "value": "gcm1:k5OTk5OTk5OTk5OTRzFIbyqZ/auPytlZ4qNuBtWIq4C+Cc5a98eF/G6fuGxaDhIFl4NvGrcakA==",
+      "plaintext": "{\"v\":1,\"decision\":\"accept\"}",
+      "ivHex": "939393939393939393939393",
+      "expect": "field_authentication_failed",
+      "mode": "strict"
+    },
+    {
+      "name": "décision confirm présentée pour un autre appel",
+      "keyName": "ck",
+      "sessionId": "0f0e0d0c-0b0a-4908-8706-050403020100",
+      "messageId": "call_wait000000000000002",
+      "fieldName": "confirm:a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+      "value": "gcm1:k5OTk5OTk5OTk5OTRzFIbyqZ/auPytlZ4qNuBtWIq4C+Cc5a98eF/G6fuGxaDhIFl4NvGrcakA==",
+      "plaintext": "{\"v\":1,\"decision\":\"accept\"}",
+      "ivHex": "939393939393939393939393",
+      "expect": "field_authentication_failed",
+      "mode": "strict"
+    },
+    {
+      "name": "décision confirm lue comme une réponse answer",
+      "keyName": "ck",
+      "sessionId": "0f0e0d0c-0b0a-4908-8706-050403020100",
+      "messageId": "__answer__",
+      "fieldName": "answer:call_wait000000000000001",
+      "value": "gcm1:k5OTk5OTk5OTk5OTRzFIbyqZ/auPytlZ4qNuBtWIq4C+Cc5a98eF/G6fuGxaDhIFl4NvGrcakA==",
+      "plaintext": "{\"v\":1,\"decision\":\"accept\"}",
+      "ivHex": "939393939393939393939393",
+      "expect": "field_authentication_failed",
+      "mode": "strict"
     }
   ]
 }

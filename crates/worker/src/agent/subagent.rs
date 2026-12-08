@@ -217,6 +217,8 @@ impl Agent {
             interactive: true,
             plan_id: None,
             guard: None,
+            nonce: crate::transcript::new_nonce(),
+            accepted: false,
         });
         let shown = ToolCall {
             id: tc.id.clone(),

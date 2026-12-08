@@ -358,6 +358,8 @@ impl Agent {
             interactive: false,
             plan_id: Some(plan_id.clone()),
             guard: None,
+            nonce: crate::transcript::new_nonce(),
+            accepted: false,
         });
         let mid = self.messages.get(idx).map(|m| m.id.clone()).unwrap_or_default();
         self.em.tool_call(&mid, &tc, false).await?;

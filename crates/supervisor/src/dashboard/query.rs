@@ -61,13 +61,19 @@ pub struct SessionView {
     pub cpu_peak_pm: u64,
     /// Erreurs : outils en erreur, fins anormales, échecs.
     pub errors: u64,
+    /// Sous-sessions (workers de sous-agents) de la conversation ; elles ne sont comptées dans aucun autre champ.
+    pub subsessions: u64,
 }
 
 fn duration(r: &Run, now: u64) -> u64 {
     r.ended.unwrap_or(if r.active { now } else { r.updated }).saturating_sub(r.started)
 }
 
-fn aggregate(runs: &[&Run], now: u64) -> Option<SessionView> {
+fn aggregate(all: &[&Run], now: u64) -> Option<SessionView> {
+    // Les workers d'enfants sont des sous-sessions (`subsessions`) : leur CPU, leur RAM et leur durée ne se
+    // mélangent pas à ceux de la conversation, et une conversation n'existe pas sans l'un de ses propres workers.
+    let runs: Vec<&Run> = all.iter().copied().filter(|r| r.child.is_none()).collect();
+    let runs = runs.as_slice();
     let first = runs.iter().min_by_key(|r| r.started)?;
     let last = runs.iter().max_by_key(|r| (r.started, r.run_id.as_str()))?;
     let mut v = SessionView {
@@ -94,6 +100,7 @@ fn aggregate(runs: &[&Run], now: u64) -> Option<SessionView> {
         cpu_avg_pm: 0,
         cpu_peak_pm: 0,
         errors: 0,
+        subsessions: u64::try_from(all.iter().filter(|r| r.child.is_some()).count()).unwrap_or(u64::MAX),
     };
     let (mut mem_sum, mut mem_n, mut cpu_usec, mut cpu_wall) = (0u64, 0u64, 0u64, 0u64);
     for r in runs {
@@ -391,6 +398,48 @@ pub struct RunDetail {
     pub timeline_dropped: u32,
 }
 
+/// Sous-sessions montrées au détail d'une conversation (plafond de lecture).
+pub const MAX_SUBSESSIONS: usize = 200;
+
+/// Une sous-session (15 §2.7) : le worker d'un sous-agent. Ressources, durée et tokens seulement, jamais le
+/// titre, la tâche, le résultat ni un delta (P9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubSessionView {
+    /// Identifiant de l'exécution.
+    pub run_id: String,
+    /// Identifiant de l'enfant.
+    pub child_id: String,
+    /// `synco`, `web`, `analyst`.
+    pub profile: String,
+    /// `light`, `main`, `strong`, `granted`.
+    pub tier: String,
+    /// Fournisseur.
+    pub provider: String,
+    /// Modèle.
+    pub model: String,
+    /// Début (s).
+    pub started: u64,
+    /// Durée (s).
+    pub duration_secs: u64,
+    /// En cours.
+    pub active: bool,
+    /// Fin anormale du process.
+    pub crashed: bool,
+    /// Tokens d'entrée.
+    pub prompt_tokens: u64,
+    /// Tokens de sortie.
+    pub completion_tokens: u64,
+    /// Au moins un échantillon du cgroup.
+    pub measured: bool,
+    /// Pic de mémoire (octets).
+    pub mem_peak: u64,
+    /// CPU moyen (millièmes de cœur).
+    pub cpu_avg_pm: u64,
+    /// Pic de CPU (millièmes de cœur).
+    pub cpu_peak_pm: u64,
+}
+
 /// Détail d'une session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -399,6 +448,8 @@ pub struct Detail {
     pub session: SessionView,
     /// Exécutions, de la plus ancienne à la plus récente.
     pub runs: Vec<RunDetail>,
+    /// Sous-sessions (workers d'enfants), de la plus ancienne à la plus récente, `MAX_SUBSESSIONS` au plus.
+    pub subsessions: Vec<SubSessionView>,
 }
 
 /// Détail d'une session, ou `None`.
@@ -408,8 +459,35 @@ pub fn detail(h: &History, session_id: &str, now: u64) -> Option<Detail> {
     let mut mine: Vec<&Run> = all.iter().collect();
     mine.sort_by(|a, b| (a.started, &a.run_id).cmp(&(b.started, &b.run_id)));
     let session = aggregate(&mine, now)?;
+    let subsessions = mine
+        .iter()
+        .filter_map(|r| {
+            let c = r.child.as_ref()?;
+            let d = duration(r, now);
+            Some(SubSessionView {
+                run_id: r.run_id.clone(),
+                child_id: c.child_id.clone(),
+                profile: c.profile.clone(),
+                tier: c.tier.clone(),
+                provider: r.provider.clone(),
+                model: r.model.clone(),
+                started: r.started,
+                duration_secs: d,
+                active: r.active,
+                crashed: r.crashed,
+                prompt_tokens: r.totals.prompt,
+                completion_tokens: r.totals.completion,
+                measured: r.res.measured,
+                mem_peak: r.res.mem_peak,
+                cpu_avg_pm: r.res.cpu_usec.checked_div(d.saturating_mul(1000)).unwrap_or(0),
+                cpu_peak_pm: r.res.cpu_peak_pm,
+            })
+        })
+        .take(MAX_SUBSESSIONS)
+        .collect();
     let runs = mine
         .into_iter()
+        .filter(|r| r.child.is_none())
         .map(|r| RunDetail {
             run_id: r.run_id.clone(),
             started: r.started,
@@ -424,7 +502,7 @@ pub fn detail(h: &History, session_id: &str, now: u64) -> Option<Detail> {
             timeline_dropped: r.timeline_dropped,
         })
         .collect();
-    Some(Detail { session, runs })
+    Some(Detail { session, runs, subsessions })
 }
 
 /// Résumé de l'activité en cours (vue d'ensemble).
@@ -598,5 +676,72 @@ mod tests {
         }
         let c = costs(&h, 100 * D + 50);
         assert_eq!((c.day, c.week, c.month), (1, 11, 111));
+    }
+
+    /// 15 §2.7 : les workers d'enfants sont des sous-sessions ; ils ne se mélangent ni au CPU, ni à la RAM, ni à la
+    /// durée, ni aux totaux de la conversation. Échoue si `aggregate` les compte avec les workers de la conversation.
+    #[test]
+    fn sous_sessions_separees_de_la_conversation() {
+        use super::super::history::ChildTag;
+        let h = History::in_memory(90);
+        let t0 = 100 * D;
+        let p = h.begin_run("sp", "alice", "openai", "gpt", t0);
+        h.on_sample(&p, ResourceUsage { memory_current: 100, memory_peak: 100, cpu_usage_usec: 0 }, t0 + 1, 0);
+        h.end_run(&p, WorkerExit::Exited(0), false, t0 + 100);
+        let tag = |id: &str, profile: &str, tier: &str| ChildTag::new(id, profile, tier);
+        let c1 = h.begin_child_run("sp", "alice", ("openai", "gpt-mini"), &tag("c1", "web", "light"), t0 + 10);
+        h.on_sample(&c1, ResourceUsage { memory_current: 900, memory_peak: 1_000, cpu_usage_usec: 0 }, t0 + 11, 0);
+        h.on_sample(
+            &c1,
+            ResourceUsage { memory_current: 900, memory_peak: 1_000, cpu_usage_usec: 2_000_000 },
+            t0 + 16,
+            5_000,
+        );
+        h.on_child_tokens(&c1, 40, 2, t0 + 20);
+        h.end_run(&c1, WorkerExit::Signaled(9), false, t0 + 30);
+        let c2 = h.begin_child_run("sp", "alice", ("openai", "gpt"), &tag("c2", "analyst", "strong"), t0 + 12);
+        let now = t0 + 200;
+        let d = detail(&h, "sp", now).unwrap();
+        assert_eq!(d.runs.len(), 1, "une seule exécution de conversation");
+        assert_eq!((d.session.runs, d.session.mem_peak, d.session.duration_secs), (1, 100, 100));
+        assert_eq!(
+            d.session.prompt_tokens + d.session.completion_tokens,
+            0,
+            "tokens d'enfants hors de la conversation"
+        );
+        assert_eq!(d.session.subsessions, 2);
+        assert_eq!(d.subsessions.len(), 2);
+        let s1 = d.subsessions.iter().find(|s| s.child_id == "c1").unwrap();
+        assert_eq!((s1.profile.as_str(), s1.tier.as_str(), s1.model.as_str()), ("web", "light", "gpt-mini"));
+        assert_eq!((s1.duration_secs, s1.mem_peak, s1.cpu_peak_pm, s1.cpu_avg_pm), (20, 1_000, 400, 100));
+        assert_eq!((s1.prompt_tokens, s1.completion_tokens, s1.active), (40, 2, false));
+        assert!(d.subsessions.iter().find(|s| s.child_id == "c2").unwrap().active);
+        assert_eq!(sessions(&h, now).len(), 1, "une sous-session n'est pas une session");
+        let _ = c2;
+        // Jamais de contenu : seul ce que la liste fermée permet est sérialisé.
+        let json = serde_json::to_string(&d).unwrap();
+        for forbidden in ["title", "task", "result", "delta", "text"] {
+            assert!(!json.contains(&format!("\"{forbidden}\"")), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn profil_et_palier_hors_liste_deviennent_un_point_d_interrogation() {
+        use super::super::history::ChildTag;
+        let t = ChildTag::new("a b", "Salon <atlas>", "gold");
+        assert_eq!((t.child_id.as_str(), t.profile.as_str(), t.tier.as_str()), ("?", "?", "?"));
+        let ok = ChildTag::new("abc123", "synco", "granted");
+        assert_eq!((ok.profile.as_str(), ok.tier.as_str()), ("synco", "granted"));
+    }
+
+    /// Ancien fichier d'historique (sans `child`) : toujours lu, comme exécution de conversation.
+    #[test]
+    fn ancien_format_sans_sous_session() {
+        let h = sample();
+        let mut v = serde_json::to_value(h.runs_of("sa")[0].clone()).unwrap();
+        assert!(v.get("child").is_none(), "absent quand ce n'est pas un enfant");
+        v.as_object_mut().unwrap().remove("child");
+        let r: Run = serde_json::from_value(v).unwrap();
+        assert!(r.child.is_none());
     }
 }

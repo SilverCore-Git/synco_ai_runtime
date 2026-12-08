@@ -438,3 +438,170 @@ async fn enfant_web_garde_de_fuite_sur_la_tache_et_le_titre() {
     let refused = tool_contents(&last).iter().filter(|c| c.contains("web_guard_refused")).count();
     assert_eq!(refused, 2, "{:?}", tool_contents(&last));
 }
+
+/// PC156 : `model_grant_required` n'est plus une erreur rendue au modèle. Le parent présente la carte
+/// `request_model_access` (`awaiting_user`, appel `spawn_subagent` laissé sans résultat), puis, selon la réponse,
+/// relance l'enfant (accord : `model` conservé) ou le repli sur le fournisseur de la conversation
+/// (`modelFallback: "refused"`). Un enfant qui n'a pas demandé `model` n'ouvre jamais de carte.
+async fn model_access_case(choice: &str) -> (FakeApi, FakeLlm, Peer, runtime_protocol::pipe::ChildSpawnMsg) {
+    let (api, llm, peer, second, _replay) = model_access_run(choice, false).await;
+    (api, llm, peer, second)
+}
+
+/// Attente et réponse chiffrée d'une carte d'accord, gardées pour un rejeu.
+struct Replay {
+    call: String,
+    pending: Value,
+    value: String,
+}
+
+/// `grant_lost` : le superviseur ne trouve plus l'accord au lancement qui suit « Autoriser » (`model_grant_required`).
+async fn model_access_run(
+    choice: &str,
+    grant_lost: bool,
+) -> (FakeApi, FakeLlm, Peer, runtime_protocol::pipe::ChildSpawnMsg, Replay) {
+    let api = FakeApi::new();
+    let llm = FakeLlm::start();
+    api.with(|st| {
+        let mut tools = manifest();
+        tools.as_array_mut().unwrap().push(spawn_spec());
+        st.tools = tools;
+    });
+    let ini = init(1);
+    let args = json!({ "profile": "synco", "title": "Salon atlas", "task": "Résume.",
+        "model": { "provider": "mistral", "modelId": "mistral-large" } });
+    llm.push(Script::ok(sse_tool("x1", "spawn_subagent", &args, (100, 10))));
+    api.deposit_message("u1", "Résume le salon atlas.");
+    let (peer, _t) = spawn_worker(&api, &llm, ini.clone(), default_keys(false));
+    let first = wait_spawn(&peer).await;
+    assert_eq!(first.model.as_ref().map(|m| m.provider.as_str()), Some("mistral"));
+    peer.send(child_event(&first.child_id, "failed", json!({ "code": "model_grant_required", "header": {} }))).await;
+    assert_eq!(peer.wait_done().await, DoneReason::Awaiting);
+    let call = first.parent_tool_call_id.clone();
+    let pending = api.with(|st| {
+        assert_eq!(st.status, "awaiting_user");
+        assert_eq!(st.pending["interactive"], true);
+        assert_eq!(st.pushes, ["AI_AWAITING_USER"]);
+        st.pending.clone()
+    });
+    // Aucun résultat d'outil : l'appel attend la décision (jamais une erreur au modèle).
+    assert!(api.clear_messages().iter().all(|m| m["role"] != "tool"));
+    assert!(peer.events().iter().any(|e| e["t"] == "tool_call"
+        && e["name"] == "request_model_access"
+        && e["interactive"] == true
+        && e["toolCallId"] == json!(call)));
+    let value = session::encrypt_field(
+        &ck(),
+        SID,
+        "__answer__",
+        &session::FieldName::Answer(call.clone()),
+        &json!({ "choice": choice }).to_string(),
+        &mut synco_e2ee::OsRandom,
+    )
+    .unwrap();
+    api.with(|st| {
+        st.lease_epoch = 2;
+        st.status = "queued".into();
+    });
+    api.deposit(&format!("answer:{call}"), json!({ "t": "answer", "toolCallId": call, "value": value }));
+    llm.push(Script::ok(sse_text(&["Voilà."], (10, 3))));
+    let mut ini2 = ini;
+    ini2.lease_epoch = 2;
+    let (peer2, _t2) = spawn_worker(&api, &llm, ini2, default_keys(false));
+    let mut second = wait_spawn(&peer2).await;
+    if grant_lost {
+        peer2
+            .send(child_event(&second.child_id, "failed", json!({ "code": "model_grant_required", "header": {} })))
+            .await;
+        second = wait_spawn_n(&peer2, 2).await;
+    }
+    peer2
+        .send(child_event(
+            &second.child_id,
+            "done",
+            json!({ "result": "ok", "header": { "profile": "synco", "state": "done" } }),
+        ))
+        .await;
+    assert_eq!(peer2.wait_done().await, DoneReason::Idle);
+    (api, llm, peer2, second, Replay { call, pending, value })
+}
+
+/// `n`-ième `child_spawn` émis par le worker.
+async fn wait_spawn_n(peer: &Peer, n: usize) -> runtime_protocol::pipe::ChildSpawnMsg {
+    for _ in 0..400 {
+        let spawns: Vec<_> = peer
+            .msgs()
+            .into_iter()
+            .filter_map(|m| match m {
+                WorkerMsg::ChildSpawn(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        if let Some(s) = spawns.into_iter().nth(n - 1) {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("pas de child_spawn n° {n}");
+}
+
+#[tokio::test]
+async fn accord_donne_relance_l_enfant_avec_le_modele() {
+    for choice in ["once", "conversation", "always"] {
+        let (_api, llm, _peer, second) = model_access_case(choice).await;
+        assert_eq!(second.model.as_ref().map(|m| m.model_id.as_str()), Some("mistral-large"), "{choice}");
+        let r = &tool_contents(llm.requests().last().unwrap())[0];
+        assert!(!r.contains("modelFallback") && !r.contains("model_grant_required"), "{r}");
+    }
+}
+
+#[tokio::test]
+async fn refus_ou_reponse_illisible_replie_sur_le_fournisseur_de_la_conversation() {
+    for choice in ["refuse", "yes", "{"] {
+        let (_api, llm, _peer, second) = model_access_case(choice).await;
+        assert!(second.model.is_none(), "{choice} : jamais un autre fournisseur sans accord");
+        let r = &tool_contents(llm.requests().last().unwrap())[0];
+        assert!(r.contains("\"modelFallback\":\"refused\""), "{r}");
+    }
+}
+
+/// 15 §6.6.4 : l'accord écrit par « Autoriser » n'est plus là au lancement (retiré, `once` déjà consommé) → repli
+/// défini sur le fournisseur de la conversation (`modelFallback: "refused"`), jamais un échec ni une seconde carte.
+#[tokio::test]
+async fn accord_absent_au_lancement_replie_sur_le_fournisseur_de_la_conversation() {
+    let (api, llm, peer, last, _replay) = model_access_run("once", true).await;
+    assert!(last.model.is_none(), "jamais un autre fournisseur sans accord");
+    let r = &tool_contents(llm.requests().last().unwrap())[0];
+    assert!(r.contains("\"modelFallback\":\"refused\"") && !r.contains("model_grant_required"), "{r}");
+    assert!(peer.events().iter().all(|e| e["name"] != "request_model_access"), "pas de seconde carte");
+    api.with(|st| assert!(st.pending.is_null()));
+}
+
+/// G6 : le serveur réécrit `pendingToolCall` (en clair) vers un `spawn_subagent` déjà terminé et rejoue l'ancienne
+/// réponse chiffrée `answer:{tcid}` (accord comme refus). Aucun `child_spawn` : la décision est périmée.
+#[tokio::test]
+async fn reponse_rejouee_sur_un_appel_termine_ne_relance_pas_l_enfant() {
+    for choice in ["once", "refuse"] {
+        let (api, llm, _peer, _second, replay) = model_access_run(choice, false).await;
+        let asked = llm.requests().len();
+        api.with(|st| {
+            st.pending = replay.pending.clone();
+            st.status = "awaiting_user".into();
+            st.lease_epoch = 3;
+        });
+        api.deposit(
+            &format!("answer:{}", replay.call),
+            json!({ "t": "answer", "toolCallId": replay.call, "value": replay.value }),
+        );
+        let mut ini = init(1);
+        ini.lease_epoch = 3;
+        let (peer, _t) = spawn_worker(&api, &llm, ini, default_keys(false));
+        assert_eq!(peer.wait_done().await, DoneReason::Awaiting, "{choice}");
+        assert!(
+            peer.msgs().iter().all(|m| !matches!(m, WorkerMsg::ChildSpawn(_))),
+            "{choice} : un appel terminé n'est jamais relancé"
+        );
+        assert!(peer.events().iter().any(|e| e["t"] == "error" && e["code"] == "stale_decision"), "{choice}");
+        assert_eq!(llm.requests().len(), asked, "{choice}");
+    }
+}

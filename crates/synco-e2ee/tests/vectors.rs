@@ -382,6 +382,9 @@ fn reencrypt(key: &SymmetricKey, sid: &str, mid: &str, field: &str, plain: &str,
     } else if let Some(rest) = field.strip_prefix("ws:thinking:") {
         let (epoch, seq) = counters(rest);
         FieldName::WsThinking { epoch, seq }
+    } else if let Some(rest) = field.strip_prefix("ws:subagent:") {
+        let (epoch, seq) = counters(rest);
+        FieldName::WsSubagent { epoch, seq }
     } else if let Some(rest) = field.strip_prefix("snapshot:") {
         let (epoch, seq) = counters(rest);
         FieldName::Snapshot { epoch, seq }
@@ -395,6 +398,7 @@ fn reencrypt(key: &SymmetricKey, sid: &str, mid: &str, field: &str, plain: &str,
             "tool_result" => FieldName::ToolResult,
             "pending_tool_call_args" => FieldName::PendingToolCallArgs,
             "title" => FieldName::Title,
+            "subagent_title" => FieldName::SubagentTitle,
             other => panic!("champ inattendu {other}"),
         }
     };

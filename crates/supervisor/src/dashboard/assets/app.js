@@ -268,6 +268,26 @@
       card("RAM pic / moyenne", s.measured ? bytes(s.memPeak) + " / " + bytes(s.memAvg) : "non mesuré"),
       card("CPU moyen / pic", s.measured ? pm(s.cpuAvgPm) + " / " + pm(s.cpuPeakPm) : "non mesuré"), card("Erreurs", nf(s.errors), s.errors ? "bad" : "")
     ]));
+    if (d.subsessions && d.subsessions.length) {
+      var PROFILES = { synco: "Synco", web: "Recherche web", analyst: "Analyse" };
+      var TIERS = { light: "léger", main: "principal", strong: "fort", granted: "autorisé" };
+      kids.push(el("h2", { text: "Sous-sessions (" + nf(s.subsessions) + ")" }));
+      kids.push(el("p", { class: "muted", text: "Workers de sous-agents : ressources, durée et tokens seulement, jamais le titre ni le contenu." }));
+      var subRows = d.subsessions.map(function (c) {
+        var state = c.active ? "En cours" : (c.crashed ? "Fin anormale" : "Terminée");
+        return el("tr", {}, [
+          el("td", { class: "mono", text: c.childId }), el("td", { text: (PROFILES[c.profile] || "?") + " · " + (TIERS[c.tier] || "?") }),
+          el("td", { class: "mono", text: c.model }), el("td", { text: when(c.started) }), el("td", { class: "num", text: dur(c.durationSecs) }),
+          el("td", { class: "num", text: c.measured ? bytes(c.memPeak) : "non mesuré" }),
+          el("td", { class: "num", text: c.measured ? pm(c.cpuAvgPm) + " / " + pm(c.cpuPeakPm) : "non mesuré" }),
+          el("td", { class: "num", text: nf(c.promptTokens) + " / " + nf(c.completionTokens) }), el("td", { text: state })]);
+      });
+      var subHead = el("tr", {}, ["Enfant", "Profil · palier", "Modèle", "Début", "Durée", "RAM pic", "CPU moy. / pic", "Tokens e/s", "État"].map(function (h, i) {
+        return el("th", { class: i >= 4 && i <= 7 ? "num" : "", text: h });
+      }));
+      kids.push(el("div", { class: "tablewrap" }, [el("table", {}, [el("thead", {}, [subHead]), el("tbody", {}, subRows)])]));
+      if (s.subsessions > d.subsessions.length) kids.push(el("p", { class: "muted", text: nf(s.subsessions - d.subsessions.length) + " sous-session(s) non listée(s) (plafond)." }));
+    }
     kids.push(el("p", { class: "muted", text: "Chronologie sans contenu : ni texte, ni arguments, ni résultats d'outils." }));
     d.runs.forEach(function (r, i) {
       var title = "Exécution " + (i + 1) + " · " + when(r.started) + (r.interrupted ? " · interrompue" : "") + (r.crashed ? " · fin anormale" : "");

@@ -1959,3 +1959,16 @@ Un commit par point, chacun avec un test qui échoue sans lui.
 - **Tests** : `cargo test --workspace` 625/0 ; clippy `-D warnings` et `fmt --check` propres ; `sandbox-host.sh`
   14/0 + `aller_retour_avec_bac_a_sable` vert ; trois mutations (`child_key_ids`, enveloppe `untrusted`, `ref` de
   l'entrée) détectées.
+
+### L17-mem-fix (relecture crypto et sécurité de la mémoire, côté runtime) — 2026-12-08
+
+- **Relecture à 60 s** (`memory::TTL`, comme l'app) : `Cache::reconcile(version, now)` relit quand `MK` change **ou**
+  quand la dernière lecture, réussie ou refusée, a plus de 60 s. Un refus transitoire de l'API n'est plus définitif ;
+  l'interrupteur « Utiliser ma mémoire » du compte (PC160, refus `feature_not_allowed` côté API) est suivi dans la
+  minute. Test `relecture_apres_le_ttl_meme_apres_un_refus`.
+- **Format unique du bloc** : `memory::flatten_text` aplatit tout Cc (dont U+0085), U+2028, U+2029 et les marques
+  bidi (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069) ; seules les espaces U+0020 de bord sont ôtées (le
+  `trim` de Rust et celui de JS diffèrent). Vecteurs `docs/plan/vectors/memory-inject.json` générés par synco_app
+  (`scripts/e2ee-vectors/memory-inject.ts`), rejoués ici (`vecteurs_du_bloc_injecte`) et par synco_api.
+- **Enfant** : `GET …/conversations/:id/memory` (avec ou sans curseur, autre conversation) ajouté aux routes
+  interdites du test de `route_verdict`, et à la matrice du contrat worker enfant ↔ superviseur.

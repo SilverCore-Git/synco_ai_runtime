@@ -408,14 +408,15 @@ impl Agent {
         }
         self.load_tools().await?;
         self.fetch_inbox().await?;
-        let (rerun, unknown) = self.recover();
+        let (rerun, regate, unknown) = self.recover();
 
         // Un résultat inconnu (ou un appel clos) est donné au modèle, qui décide de la suite (08 §5).
         let mut need_model = unknown > 0;
         // Plan en attente d'une reprise (décision, résultat de phase, fin, expiration) : l'état se
         // relit dans `PlanView` (12 §8.3), pas dans la boîte.
         let plan_work = self.pending_plan_id().is_some() && matches!(start_status.as_str(), "queued" | "running");
-        let has_work = !self.queue.is_empty() || !rerun.is_empty() || !self.events.is_empty() || plan_work;
+        let has_work =
+            !self.queue.is_empty() || !rerun.is_empty() || !regate.is_empty() || !self.events.is_empty() || plan_work;
         if has_work && !plan_work {
             self.set_running().await?;
         }
@@ -426,7 +427,15 @@ impl Agent {
                 other => return Ok(self.flow_reason(other)),
             }
         }
-        if !has_work && start_status == "queued" {
+        for id in regate {
+            match self.regate_existing(&id).await? {
+                Flow::Continue => need_model = true,
+                Flow::Awaiting => return Ok(DoneReason::Awaiting),
+                other => return Ok(self.flow_reason(other)),
+            }
+        }
+        // Avec une attente (rendue `pending` par la reprise, L20 SR1), la boucle réécrit l'état d'attente, jamais `idle`.
+        if !has_work && start_status == "queued" && self.pending.is_none() {
             self.persist("idle", None).await?;
         }
         loop {
@@ -580,6 +589,8 @@ impl Agent {
                     interactive: false,
                     plan_id: None,
                     guard: Some(web::guard_plaintext(&reasons, &spans)),
+                    nonce: crate::transcript::new_nonce(),
+                    accepted: false,
                 });
                 let mid = self.messages.get(idx).map(|m| m.id.clone()).unwrap_or_default();
                 self.em.tool_call(&mid, &tc, false).await?;
@@ -587,6 +598,22 @@ impl Agent {
                 self.push("AI_AWAITING_CONFIRMATION").await;
                 Ok(Flow::Awaiting)
             }
+        }
+    }
+
+    /// Reprise d'un appel web `executing` (L20 SR1) : jamais relancé tel quel, il repasse par [`Self::web_gate`].
+    async fn regate_existing(&mut self, id: &str) -> Result<Flow, Stop> {
+        let found = self
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, m)| m.tool_calls.iter().find(|tc| tc.id == id).map(|tc| (i, tc.clone())));
+        let Some((idx, tc)) = found else { return Ok(Flow::Continue) };
+        match self.spec(&tc.name).cloned() {
+            Some(spec) => self.web_gate(idx, tc, spec).await,
+            // Outil sorti du manifeste : `execute_existing` le clôt (`Outil inconnu`), rien ne part.
+            None => self.execute_existing(id).await,
         }
     }
 
@@ -642,9 +669,11 @@ impl Agent {
         }
     }
 
-    /// Reprise (08 §5) : outils `executing` mutants jamais relancés ; non mutants et `accepted`
-    /// (confirmés, en attente d'une clé) rendus à exécuter.
-    fn recover(&mut self) -> (Vec<String>, usize) {
+    /// Reprise (08 §5) : outils `executing` mutants jamais relancés (`unknown_outcome`) ; non mutants relancés
+    /// seulement si leur politique effective est `auto` (les outils web repassent alors par la garde), sinon clos
+    /// `tool_call_unverified` ; `accepted` relancés seulement avec le drapeau scellé de l'attente ; l'attente en cours
+    /// non acceptée sous scellé redevient `pending`. Rend `(à relancer, à repasser par la garde web, clos)`.
+    fn recover(&mut self) -> (Vec<String>, Vec<String>, usize) {
         let answered: HashSet<String> = self.messages.iter().filter_map(|m| m.tool_call_id.clone()).collect();
         // Statut et `mutating` d'un appel sont en clair dans l'historique (servis par l'API) : seul
         // le manifeste dit si l'outil est mutant, et seul `pendingToolCall` (arguments chiffrés sous
@@ -652,7 +681,9 @@ impl Agent {
         let mutating: std::collections::HashMap<String, bool> =
             self.specs.iter().map(|s| (s.name.clone(), s.mutating || s.may_mutate)).collect();
         let pending = self.pending.clone();
+        let (specs, policy) = (&self.specs, &self.init.tool_policy);
         let mut rerun = Vec::new();
+        let mut regate = Vec::new();
         let mut closed: Vec<(String, String, Value)> = Vec::new();
         for m in &mut self.messages {
             for tc in &mut m.tool_calls {
@@ -662,8 +693,21 @@ impl Agent {
                 // G6 (15 §2.6, 08 §5.1 règle 2) : `spawn_subagent` est toujours repris comme un outil mutant
                 // (`unknown_outcome`, jamais relancé), quoi que dise le manifeste servi (`mutating`, `mayMutate`).
                 let is_mutating = tc.name == SPAWN_SUBAGENT || mutating.get(&tc.name).copied().unwrap_or(true);
-                let confirmed = pending.as_ref().is_some_and(|p| p.id == tc.id && p.name == tc.name);
+                // L20 SR1 : « confirmé » seulement par le drapeau scellé de l'attente (`accepted`, posé par le worker
+                // quand l'appel accepté n'attend plus qu'une clé) ; un statut `accepted` écrit par le serveur dans
+                // l'historique (en clair) ne suffit jamais, même pour un outil non mutant (web).
+                let confirmed = pending.as_ref().is_some_and(|p| p.id == tc.id && p.name == tc.name && p.accepted);
+                // L20 SR1 (revue) : l'appel EST l'attente en cours, non acceptée sous scellé : quel que soit le statut
+                // écrit en clair par le serveur (`executing`, `accepted`), il redevient en attente, rien n'est exécuté.
+                let awaited = pending.as_ref().is_some_and(|p| p.id == tc.id && !p.accepted);
+                // Échec fermé : seul un appel que la politique effective exécute sans confirmation (`auto` : ni `ask`,
+                // ni sensible, ni interactif, ni refusé, ni inconnu) peut être relancé sans `accepted` scellé. Le
+                // drapeau `mutating` du manifeste ne suffit jamais à autoriser une relance.
+                let auto = matches!(tools::decide(specs.iter().find(|s| s.name == tc.name), policy), Decision::Auto);
+                let web_call = web::is_web_tool(&tc.name);
                 match tc.status {
+                    ToolStatus::Executing | ToolStatus::Accepted if awaited => tc.status = ToolStatus::Pending,
+                    ToolStatus::Executing | ToolStatus::Accepted if confirmed => rerun.push(tc.id.clone()),
                     ToolStatus::Executing if is_mutating => {
                         tc.status = ToolStatus::Error;
                         closed.push((
@@ -672,9 +716,14 @@ impl Agent {
                             json!({ "error": "unknown_outcome", "note": UNKNOWN_OUTCOME_NOTE }),
                         ));
                     }
-                    ToolStatus::Executing => rerun.push(tc.id.clone()),
-                    ToolStatus::Accepted if !is_mutating || confirmed => rerun.push(tc.id.clone()),
-                    ToolStatus::Accepted => {
+                    // Outil web `auto` : jamais relancé directement, il repasse par la garde (`web_gate`), qui envoie,
+                    // refuse ou demande une confirmation sur le texte exact.
+                    ToolStatus::Executing if auto && web_call => {
+                        tc.status = ToolStatus::Pending;
+                        regate.push(tc.id.clone());
+                    }
+                    ToolStatus::Executing if auto => rerun.push(tc.id.clone()),
+                    ToolStatus::Executing | ToolStatus::Accepted => {
                         tc.status = ToolStatus::Error;
                         closed.push((tc.id.clone(), tc.name.clone(), json!({ "error": "tool_call_unverified" })));
                     }
@@ -697,7 +746,7 @@ impl Agent {
             self.pending = None;
             self.awaiting_key = None;
         }
-        (rerun, count)
+        (rerun, regate, count)
     }
 
     // ------------------------------------------------------------------
@@ -1018,8 +1067,21 @@ impl Agent {
         }
         match t {
             "confirm" if self.status == "awaiting_confirmation" || (!p.interactive && self.awaiting_key.is_none()) => {
+                // L20 SR1 : seule une décision chiffrée sous `CK` pour cette attente (AAD
+                // `sessionId:<toolCallId>:confirm:<nonce>`) compte, sans exception. Une trame en clair, d'une autre
+                // attente ou en désaccord avec la décision affichée est consommée sans effet (`stale_decision`).
+                let value = frame.get("value").and_then(Value::as_str);
+                let Some(decision) = transcript::open_confirm(&self.ck, &self.init.session_id, tcid, &p.nonce, value)
+                else {
+                    self.link.send(log("warn", "confirm_unauthenticated", &[])).await?;
+                    // `None` : `absorb` émet `error { code: "stale_decision" }` (05 §6.2.1).
+                    return Ok(None);
+                };
+                if frame.get("decision").and_then(Value::as_str).is_some_and(|d| d != decision) {
+                    return Ok(None);
+                }
                 self.pending = None;
-                if frame.get("decision").and_then(Value::as_str) == Some("accept") {
+                if decision == "accept" {
                     if let Some(tc) = self.find_call_mut(&p.id) {
                         tc.status = ToolStatus::Accepted;
                     }
@@ -1755,6 +1817,8 @@ impl Agent {
                     interactive: spec.interactive,
                     plan_id: None,
                     guard: None,
+                    nonce: crate::transcript::new_nonce(),
+                    accepted: false,
                 });
                 let mid = self.messages.get(idx).map(|m| m.id.clone()).unwrap_or_default();
                 self.em.tool_call(&mid, &tc, spec.interactive).await?;
@@ -1842,6 +1906,8 @@ impl Agent {
                     interactive: spec.interactive,
                     plan_id: None,
                     guard: None,
+                    nonce: crate::transcript::new_nonce(),
+                    accepted: true,
                 });
                 self.awaiting_key = Some(awaiting_key_value(kind, &reference, min_version));
                 let accepted = ToolCall { status: ToolStatus::Accepted, ..tc };
@@ -2094,9 +2160,13 @@ fn clear_pending(p: &PendingToolCall) -> Value {
     if let Some(plan_id) = &p.plan_id {
         crate::json_set(&mut v, "planId", json!(plan_id));
     }
-    // Motifs de la garde web (10 §4.4), en clair : le snapshot entier est chiffré sous `CK` (05 §5).
+    // Motifs de la garde web (10 §4.4) et aléa de l'attente (L20 SR1), en clair : le snapshot entier est chiffré
+    // sous `CK` (05 §5), le serveur ne peut ni les lire ni les retirer.
     if let Some(guard) = &p.guard {
         crate::json_set(&mut v, "guard", json!(guard));
+    }
+    if p.plan_id.is_none() {
+        crate::json_set(&mut v, "nonce", json!(p.nonce));
     }
     v
 }
@@ -2127,10 +2197,13 @@ mod tests {
             interactive: false,
             plan_id: None,
             guard: Some(web::guard_plaintext(&["member_name"], &[(0, 4)])),
+            nonce: crate::transcript::new_nonce(),
+            accepted: false,
         };
         let v = clear_pending(&p);
         let g: Value = serde_json::from_str(v["guard"].as_str().expect("guard")).expect("json");
         assert_eq!(g, json!({ "v": 1, "reasons": ["member_name"], "spans": [{ "start": 0, "end": 4 }] }));
+        assert_eq!(v["nonce"], p.nonce.as_str(), "aléa de l'attente dans le snapshot (chiffré)");
         assert!(clear_pending(&PendingToolCall { guard: None, ..p }).get("guard").is_none());
     }
 

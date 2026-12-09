@@ -1048,6 +1048,29 @@ pub fn message_frame(id: &str, text: &str) -> Value {
     json!({ "t": "message", "id": id, "content": content, "createdAt": "2026-11-20T10:00:00.000Z" })
 }
 
+/// Trame `confirm` authentifiée (L20 SR1) pour l'attente servie par l'API simulée : aléa lu dans le
+/// `pendingToolCall` scellé, valeur chiffrée sous l'AAD `sessionId:<toolCallId>:confirm:<nonce>`.
+pub fn confirm_frame(api: &FakeApi, decision: &str) -> Value {
+    let pending = api.with(|st| st.pending.clone());
+    let p = synco_ai_runtime_worker::transcript::decode_pending(
+        &ck(),
+        SID,
+        &pending,
+        synco_ai_runtime_worker::transcript::Read::Strict,
+    )
+    .expect("appel en attente lisible");
+    let value = synco_ai_runtime_worker::transcript::seal_confirm(&ck(), SID, &p.id, &p.nonce, decision).unwrap();
+    json!({ "t": "confirm", "toolCallId": p.id, "decision": decision, "value": value })
+}
+
+/// Dépose la décision authentifiée sur l'attente servie ; rend le `toolCallId`.
+pub fn deposit_confirm(api: &FakeApi, decision: &str) -> String {
+    let frame = confirm_frame(api, decision);
+    let id = frame["toolCallId"].as_str().unwrap().to_owned();
+    api.deposit(&format!("confirm:{id}"), frame);
+    id
+}
+
 // ---------------------------------------------------------------------------
 // Superviseur simulé
 // ---------------------------------------------------------------------------

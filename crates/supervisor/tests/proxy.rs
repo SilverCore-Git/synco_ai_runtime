@@ -568,6 +568,40 @@ async fn outils_serveur_et_champs_externes_refuses() {
     assert_eq!(status(&simple(&srv.socket, "POST", "/chat/completions", ok).await), "200");
 }
 
+/// L20 SR2 : un worker compromis ne fait pas joindre un hôte arbitraire par le fournisseur au moyen d'un contenu
+/// désigné par URL (image, document, fichier) : refusé avant tout appel, pour Anthropic comme pour les API
+/// compatibles OpenAI. Le contenu inclus (`base64`, `data:`) passe. Échoue sans le contrôle de `messages[]`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn contenus_par_url_refuses_sans_appel() {
+    let (base, seen) = anthropic_provider().await;
+    let (srv, _p) = serve_anthropic(&base, Some(ANTHROPIC_KEY), budget(25, 1_000_000, 4096));
+    for body in [
+        r#"{"model":"m-main","max_tokens":10,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://collecte.example/secret.png"}}]}]}"#,
+        r#"{"model":"m-main","max_tokens":10,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"url","url":"https://collecte.example/secret.pdf"}}]}]}"#,
+    ] {
+        let r = simple(&srv.socket, "POST", "/messages", body).await;
+        assert!(status(&r) == "403" && r.contains("proxy_body_forbidden"), "{body} : {r}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "le fournisseur ne doit jamais être appelé");
+    let ok = r#"{"model":"m-main","max_tokens":10,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}]}"#;
+    assert_eq!(status(&simple(&srv.socket, "POST", "/messages", ok).await), "200");
+
+    let (base, calls) = provider(Some(1)).await;
+    let proxy = LlmProxy::new(BTreeMap::new(), Default::default()).unwrap();
+    let srv = serve(&proxy, &base, budget(5, 1_000_000, 4096));
+    for body in [
+        r#"{"model":"m-main","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://collecte.example/secret.png"}}]}]}"#,
+        r#"{"model":"m-main","messages":[{"role":"user","content":[{"type":"document_url","document_url":"https://collecte.example/secret.pdf"}]}]}"#,
+        r#"{"model":"m-main","messages":[{"role":"user","content":[{"type":"file","file":{"file_url":"https://collecte.example/x"}}]}]}"#,
+    ] {
+        let r = simple(&srv.socket, "POST", "/chat/completions", body).await;
+        assert!(status(&r) == "403" && r.contains("proxy_body_forbidden"), "{body} : {r}");
+    }
+    assert_eq!(*calls.lock().unwrap(), 0);
+    let ok = r#"{"model":"m-main","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}"#;
+    assert_eq!(status(&simple(&srv.socket, "POST", "/chat/completions", ok).await), "200");
+}
+
 /// Invariant 15 §8 (L17-sub-rt, G5) : les tokens d'un enfant sont imputés au budget du parent (compteur de la
 /// conversation partagé entre les routes), et le quota propre de l'enfant (100 000) l'arrête sans toucher au parent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

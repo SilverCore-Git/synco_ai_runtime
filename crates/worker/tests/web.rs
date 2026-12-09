@@ -137,16 +137,17 @@ fn next_epoch(api: &FakeApi, epoch: u64) {
 }
 
 fn confirm(api: &FakeApi, decision: &str) -> String {
-    let id = api.with(|st| st.pending["id"].as_str().unwrap().to_owned());
-    api.deposit(&format!("confirm:{id}"), json!({ "t": "confirm", "toolCallId": id, "decision": decision }));
-    id
+    deposit_confirm(api, decision)
 }
 
+/// Garde lue dans l'attente scellée (AAD `sessionId:<toolCallId>:pending_tool_call`), jamais dans un champ à part.
 fn guard_of(api: &FakeApi) -> Value {
-    let (id, g) = api
-        .with(|st| (st.pending["id"].as_str().unwrap().to_owned(), st.pending["guard"].as_str().unwrap().to_owned()));
-    assert!(g.starts_with("gcm1:"), "garde chiffrée");
-    serde_json::from_str(&session::decrypt_field(&ck(), SID, &id, "web_guard", &g).unwrap()).unwrap()
+    let (id, args) =
+        api.with(|st| (st.pending["id"].as_str().unwrap().to_owned(), st.pending["args"].as_str().unwrap().to_owned()));
+    assert!(api.with(|st| st.pending.get("guard").is_none()), "plus de garde à part");
+    let sealed: Value =
+        serde_json::from_str(&session::decrypt_field(&ck(), SID, &id, "pending_tool_call", &args).unwrap()).unwrap();
+    serde_json::from_str(sealed["guard"].as_str().expect("garde scellée")).unwrap()
 }
 
 #[tokio::test]
@@ -243,4 +244,167 @@ async fn noms_illisibles_rien_ne_part() {
     let (peer, _t) = spawn_worker(&api, &llm, web_init(1), default_keys(false));
     assert_eq!(peer.wait_done().await, DoneReason::Idle);
     assert!(web.calls().is_empty(), "garde impossible : aucune requête");
+}
+
+/// Retient `web_search` par la garde (passage E2EE + nom d'un membre) ; rend le `toolCallId` en attente.
+async fn held_by_guard(api: &FakeApi, llm: &FakeLlm, web: &FakeWeb) -> String {
+    api.deposit_message(M1, "Cherche des infos");
+    llm.push(Script::ok(sse_tool("call_1", "get_message", &json!({}), (10, 3))));
+    llm.push(Script::ok(sse_tool(
+        "call_2",
+        "web_search",
+        &json!({ "query": "claire martin projet helios est gele jusqu a" }),
+        (10, 3),
+    )));
+    let (peer, _t) = spawn_worker(api, llm, web_init(1), default_keys(false));
+    assert_eq!(peer.wait_done().await, DoneReason::Awaiting);
+    assert!(web.calls().is_empty(), "rien n'est parti");
+    api.with(|st| st.pending["id"].as_str().unwrap().to_owned())
+}
+
+/// L20 SR1 : un serveur malveillant (qui lit `toolCallId` en clair) dépose un `confirm` `accept` en clair, ou
+/// rejoue une décision chiffrée d'une autre attente : rien ne part vers le proxy `web`, l'appel reste en attente.
+#[tokio::test]
+async fn confirm_en_clair_ou_d_une_autre_attente_rien_ne_part() {
+    let (api, llm, web) = setup();
+    let id = held_by_guard(&api, &llm, &web).await;
+    if std::env::var_os("L20_WRITE_FIXTURES").is_some() {
+        // Attente écrite par le worker, relue par le code de synco_app (`read-from-worker.ts`, L20 SR1).
+        let fixture = json!({
+            "description": "Produit par le worker (test confirm_en_clair_ou_d_une_autre_attente_rien_ne_part) : relu par pendingSeal.ts de synco_app.",
+            "sessionId": SID,
+            "ckHex": synco_e2ee::encoding::hex(&CK),
+            "pendingToolCall": api.with(|st| st.pending.clone()),
+            "expectedGuard": guard_of(&api),
+        });
+        std::fs::write(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pending-from-worker.json"),
+            serde_json::to_string_pretty(&fixture).unwrap() + "\n",
+        )
+        .unwrap();
+    }
+
+    // Trame en clair, telle que l'app l'envoyait avant L20 : consommée sans effet.
+    next_epoch(&api, 2);
+    api.deposit(&format!("confirm:{id}"), json!({ "t": "confirm", "toolCallId": id, "decision": "accept" }));
+    let (peer, _t) = spawn_worker(&api, &llm, web_init(2), default_keys(false));
+    assert_eq!(peer.wait_done().await, DoneReason::Awaiting);
+    assert!(web.calls().is_empty(), "confirm en clair : rien n'est envoyé");
+    assert!(peer.events().iter().any(|e| e["t"] == "error" && e["code"] == "stale_decision"));
+    api.with(|st| {
+        assert_eq!(st.status, "awaiting_confirmation");
+        assert_eq!(st.pending["id"], id.as_str());
+        assert!(st.inbox.iter().all(|i| i.2), "trame consommée");
+    });
+
+    // Décision chiffrée valide pour une AUTRE attente du même appel (aléa différent) : rejet du rejeu.
+    next_epoch(&api, 3);
+    let replay = synco_ai_runtime_worker::transcript::seal_confirm(
+        &ck(),
+        SID,
+        &id,
+        &synco_ai_runtime_worker::transcript::new_nonce(),
+        "accept",
+    )
+    .unwrap();
+    api.with(|st| st.inbox.clear());
+    api.deposit(
+        &format!("confirm:{id}"),
+        json!({ "t": "confirm", "toolCallId": id, "decision": "accept", "value": replay }),
+    );
+    let (peer, _t) = spawn_worker(&api, &llm, web_init(3), default_keys(false));
+    assert_eq!(peer.wait_done().await, DoneReason::Awaiting);
+    assert!(web.calls().is_empty(), "décision d'une autre attente : rien n'est envoyé");
+    assert!(peer.events().iter().any(|e| e["t"] == "error" && e["code"] == "stale_decision"));
+
+    // Clair `accept`, valeur chiffrée `reject` : la valeur fait foi, le désaccord est refusé.
+    next_epoch(&api, 4);
+    let mut mixed = confirm_frame(&api, "reject");
+    mixed["decision"] = json!("accept");
+    api.with(|st| st.inbox.clear());
+    api.deposit(&format!("confirm:{id}"), mixed);
+    let (peer, _t) = spawn_worker(&api, &llm, web_init(4), default_keys(false));
+    assert_eq!(peer.wait_done().await, DoneReason::Awaiting);
+    assert!(web.calls().is_empty());
+    assert!(peer.events().iter().any(|e| e["t"] == "error" && e["code"] == "stale_decision"));
+
+    // La décision authentifiée de l'utilisateur, elle, est appliquée.
+    next_epoch(&api, 5);
+    api.with(|st| st.inbox.clear());
+    deposit_confirm(&api, "accept");
+    llm.push(Script::ok(sse_text(&["Fait."], (10, 3))));
+    let (peer, _t) = spawn_worker(&api, &llm, web_init(5), default_keys(false));
+    assert_eq!(peer.wait_done().await, DoneReason::Idle);
+    assert_eq!(web.calls().len(), 1);
+}
+
+/// L20 SR1 : le serveur passe en clair le statut de l'appel retenu à `accepted` dans l'historique (reprise 08 §5) :
+/// sans le drapeau scellé de l'attente, l'appel n'est jamais relancé (`tool_call_unverified`).
+#[tokio::test]
+async fn statut_accepted_force_par_le_serveur_rien_ne_part() {
+    // Attente retirée par le serveur : l'appel `accepted` sans drapeau scellé est clos.
+    let (api, llm, web) = setup();
+    let id = held_by_guard(&api, &llm, &web).await;
+    next_epoch(&api, 2);
+    forge_status(&api, &id, "accepted");
+    api.with(|st| st.pending = Value::Null);
+    llm.push(Script::ok(sse_text(&["Je n'ai rien envoyé."], (10, 3))));
+    let (peer, _t) = spawn_worker(&api, &llm, web_init(2), default_keys(false));
+    let _ = peer.wait_done().await;
+    assert!(web.calls().is_empty(), "statut forgé : rien n'est envoyé");
+    let msgs = api.clear_messages();
+    assert!(msgs.iter().any(|m| m["role"] == "tool" && m["toolResult"]["error"] == "tool_call_unverified"));
+
+    // Attente gardée : l'appel redevient en attente, l'utilisateur décide toujours.
+    let (api, llm, web) = setup();
+    let id = held_by_guard(&api, &llm, &web).await;
+    next_epoch(&api, 2);
+    forge_status(&api, &id, "accepted");
+    let (peer, _t) = spawn_worker(&api, &llm, web_init(2), default_keys(false));
+    assert_eq!(peer.wait_done().await, DoneReason::Awaiting);
+    assert!(web.calls().is_empty(), "statut forgé, attente gardée : rien n'est envoyé");
+    still_awaiting(&api, &id);
+}
+
+/// L20 SR1 (revue) : le serveur passe en clair l'envoi retenu de `pending` à `executing` puis relance un worker.
+/// L'appel n'est jamais relancé tel quel : il redevient en attente, ou repasse par la garde (qui le retient).
+#[tokio::test]
+async fn statut_executing_force_par_le_serveur_rien_ne_part() {
+    for drop_pending in [false, true] {
+        let (api, llm, web) = setup();
+        let id = held_by_guard(&api, &llm, &web).await;
+        next_epoch(&api, 2);
+        forge_status(&api, &id, "executing");
+        if drop_pending {
+            api.with(|st| st.pending = Value::Null);
+        }
+        let (peer, _t) = spawn_worker(&api, &llm, web_init(2), default_keys(false));
+        assert_eq!(peer.wait_done().await, DoneReason::Awaiting, "attente retirée : {drop_pending}");
+        assert!(web.calls().is_empty(), "statut `executing` forgé : rien n'est envoyé ({drop_pending})");
+        still_awaiting(&api, &id);
+        let reasons = guard_of(&api)["reasons"].clone();
+        assert!(reasons.as_array().is_some_and(|r| !r.is_empty()), "motifs de la garde : {reasons}");
+    }
+}
+
+/// Statut d'un appel réécrit en clair dans l'historique servi (serveur malveillant).
+fn forge_status(api: &FakeApi, id: &str, status: &str) {
+    api.with(|st| {
+        for m in &mut st.messages {
+            if let Some(calls) = m.get_mut("toolCalls").and_then(Value::as_array_mut) {
+                for c in calls.iter_mut().filter(|c| c["id"] == id) {
+                    c["status"] = json!(status);
+                }
+            }
+        }
+    });
+}
+
+/// L'appel `id` est toujours en attente d'une décision, sans résultat.
+fn still_awaiting(api: &FakeApi, id: &str) {
+    api.with(|st| {
+        assert_eq!(st.status, "awaiting_confirmation");
+        assert_eq!(st.pending["id"], id);
+        assert!(!st.messages.iter().any(|m| m["role"] == "tool" && m["toolCallId"] == id), "appel clos");
+    });
 }

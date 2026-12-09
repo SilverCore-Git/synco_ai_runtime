@@ -2067,3 +2067,30 @@ Branche `syncoai/L17-fix` (trois dépôts). Défauts D1, D3, D4, D5 et le mineur
 - **Tests** : `cargo test --workspace` 644/0 (13 ignorés), clippy `-D warnings` et `fmt --check` propres,
   `sandbox-host.sh` 14/0 + `aller_retour_avec_bac_a_sable`, `read-from-worker.ts` OK.
 - **Non fait** (hors périmètre) : paliers hors runtime (§6.10) ; ressources et extrait de MP en client et en server (§3.6).
+
+### L20-fix (failles de la revue de sécurité finale) — 2026-12-08
+
+Branche `syncoai/L20-cloture` (runtime, API, app). Fiches : `synco_api/audits/syncoai-refonte-2026-12-08/`.
+
+- **SR1 (haute) — décision `confirm` authentifiée** (05 §6.2.1) : `pendingToolCall.args` scellé sous `CK`, AAD
+  `sessionId:<toolCallId>:pending_tool_call`, clair `{ v: 2, id, name, args, nonce, guard, accepted }` (`id` lié par
+  l'AAD, `name` recopié, garde web scellée avec l'appel, plus de champ `guard` à part). La trame `confirm` porte
+  `value` (`gcm1:`, AAD `sessionId:<toolCallId>:confirm:<nonce>`, clair `{ v: 1, decision }`) ; le worker refuse toute
+  décision sans elle (`stale_decision`, journal `confirm_unauthenticated`). Reprise : un appel `accepted` n'est relancé
+  qu'avec `accepted: true` scellé dans l'attente (un statut forgé en clair donnait sinon l'exécution d'un `web_fetch`).
+  Ancien format lu (aléa tiré à la lecture, réécrit au nouveau), jamais écrit. `ClientFrame::Confirm.value` facultatif
+  à l'analyse. Vecteurs `conversation-fields.json` (+7 cas, produits par `pendingSeal.ts` de l'app), fixture
+  `pending-from-worker.json` relue par `read-from-worker.ts`. Tests : `web.rs` `confirm_en_clair_ou_d_une_autre_attente_rien_ne_part`,
+  `statut_accepted_force_par_le_serveur_rien_ne_part` (échouent sans le correctif), unitaires de `transcript.rs`.
+- **SR1, revue (bloquant)** : un `web_fetch` retenu, passé en clair de `pending` à `executing` par le serveur, était
+  relancé à la reprise sans garde ni décision (idem pour tout outil `ask` non mutant, le drapeau `mutating` venant du
+  manifeste servi). `recover()` : l'attente en cours non acceptée sous scellé redevient `pending` ; `executing` non
+  mutant relancé seulement en politique effective `auto`, sinon `tool_call_unverified` ; outil web repassé par
+  `web_gate`. Tests `web.rs` `statut_executing_force_par_le_serveur_rien_ne_part`, `crash.rs`
+  `outil_ask_non_mutant_executing_jamais_relance` (échouent sans le correctif). `stale_decision` d'un `confirm` non
+  authentifié : bien émis par `absorb` (commenté, vérifié aussi pour le désaccord clair/valeur).
+- **SR2 (haute) — contenus par URL dans le mandataire LLM** (10 §4.1) : `check_body` relit le corps sans aucune clé
+  dupliquée (à toute profondeur) et contrôle `messages[].content` (et `system`) en liste blanche, `tool_result` et
+  `thinking` (Mistral) compris : seuls texte, raisonnement, outils client et contenus inclus (`base64`, `data:`)
+  passent, chez tous les fournisseurs. Tests : `contenus_par_url_refuses_par_fournisseur` (unitaire, cinq fournisseurs)
+  et `tests/proxy.rs` `contenus_par_url_refuses_sans_appel` (faux fournisseur jamais appelé) ; échouent sans le contrôle.

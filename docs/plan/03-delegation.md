@@ -259,7 +259,7 @@ aad    = utf8(sessionId ":" messageId ":" fieldName)          ← séparateur ":
 | `thinking` | `id` du message | `thinking` | texte |
 | `toolResult` | `id` du message | `tool_result` | JSON sérialisé |
 | `toolCalls[i].arguments` | `id` du message | `tool_call_arguments:<toolCalls[i].id>` | JSON sérialisé |
-| `pendingToolCall.args` | `__pending__` | `pending_tool_call_args` | JSON sérialisé |
+| `pendingToolCall.args` | `toolCallId` | `pending_tool_call` | JSON `{ v: 2, id, name, args, nonce, guard, accepted }` (05 §6.2.1, L20) ; ancien format `__pending__` / `pending_tool_call_args` lu seulement |
 | `title` (session) | `__session_title__` | `title` | texte (≤ 60 caractères) |
 
 Références : `synco_client.rs:118-190`, `AIService.ts:494-497`, `:594-602`, `:651`, `:897-906`.

@@ -376,6 +376,8 @@ fn reencrypt(key: &SymmetricKey, sid: &str, mid: &str, field: &str, plain: &str,
         FieldName::ToolCallArguments(id.into())
     } else if let Some(id) = field.strip_prefix("answer:") {
         FieldName::Answer(id.into())
+    } else if let Some(nonce) = field.strip_prefix("confirm:") {
+        FieldName::Confirm(nonce.into())
     } else if let Some(rest) = field.strip_prefix("ws:text:") {
         let (epoch, seq) = counters(rest);
         FieldName::WsText { epoch, seq }
@@ -397,6 +399,7 @@ fn reencrypt(key: &SymmetricKey, sid: &str, mid: &str, field: &str, plain: &str,
             "thinking" => FieldName::Thinking,
             "tool_result" => FieldName::ToolResult,
             "pending_tool_call_args" => FieldName::PendingToolCallArgs,
+            "pending_tool_call" => FieldName::PendingToolCall,
             "title" => FieldName::Title,
             "subagent_title" => FieldName::SubagentTitle,
             other => panic!("champ inattendu {other}"),

@@ -134,6 +134,17 @@ Synco : `POST /v1/chat/completions`, `GET /models` (routes de `Synco_AI_Gateway`
 (`/files`, `/files/<id>/content`, `/organization/users`, `/./files`, `GET /chat/completions?…`) →
 `404 proxy_path` (`405 proxy_method` hors `GET`/`POST`), sans appel au fournisseur.
 
+**Corps admis (L17-anthropic I1, amendé par L20 SR2, 2026-12-08)** — `check_body` : outils **client** seulement,
+aucun champ de premier niveau à effet externe, `max_tokens` plafonné, et, depuis L20, **aucun contenu désigné par
+URL** dans `messages[]` (et `system` chez Anthropic), à toute profondeur (`tool_result`, `thinking` de Mistral) : les
+blocs sont en **liste blanche** — Anthropic : `text`, `thinking`, `redacted_thinking`, `tool_use`, `tool_result`,
+`image` en `source.type = base64`, `document` en `base64` ou `text` ; API compatibles OpenAI (`openai`, `mistral`,
+`gemini`, `gateway`, `custom`) : `text`, `thinking`, `image_url` en `data:`. Tout le reste (`source.type = url` ou
+`file`, `image_url` http(s), `file`, `file_url`, `document_url`, `input_file`, `input_image`, type inconnu ou absent)
+→ `403 proxy_body_forbidden` (motif `url_content`), sans appel : un worker compromis ne fait plus joindre un hôte
+choisi par lui au fournisseur. Clé dupliquée à toute profondeur → refus (`duplicate_key`). Le worker n'envoie que du
+texte aujourd'hui ; une future pièce jointe image devra être incluse (`base64` / `data:`).
+
 **Mémoire du superviseur (I1)** : un worker hostile ne peut pas la saturer :
 
 | Borne | Valeur | Justification |
@@ -387,8 +398,11 @@ jamais (a).
 `pendingToolCall` classique (C1 §7 : `args = "__pending__"`, `category: "agent"`), plus un champ
 **`guard`** = `gcm1:` sous `CK`, AAD `sessionId:<toolCallId>:web_guard`, clair
 `JCS({ v: 1, reasons: [<motifs>], spans: [{ start, end }] })` (positions en unités UTF-16 dans la chaîne
-affichée : requête ou URL ; `spans` vide pour `url_provenance` et `guard_saturated`). Lecture rétrocompatible :
-un `pendingToolCall` sans `guard` se confirme comme avant. L'app montre la requête ou l'URL **exacte**,
+affichée : requête ou URL ; `spans` vide pour `url_provenance` et `guard_saturated`). **Amendé par L20
+(2026-12-08, SR1)** : la garde est scellée **avec l'appel** dans `pendingToolCall.args` (AAD
+`sessionId:<toolCallId>:pending_tool_call`, 05 §6.2.1) et n'est plus écrite à part ; l'app ne lit les motifs que
+de l'attente scellée, et un envoi web sans garde scellée n'est plus confirmable (l'ancien champ `guard` est encore
+lu par le worker, jamais par l'app pour confirmer). La décision `confirm` est chiffrée et liée à l'attente. L'app montre la requête ou l'URL **exacte**,
 les passages soulignés et le motif en clair (« contient un passage d'un message chiffré », « contient le
 nom d'un membre », « adresse non issue d'une recherche ni de vous ») ; boutons « Envoyer » et « Ne pas
 envoyer ». Décision par l'élément `confirm` existant (05 §6.2) ; « toujours accepter » ne s'applique

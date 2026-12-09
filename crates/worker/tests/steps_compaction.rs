@@ -408,12 +408,14 @@ async fn une_confirmation_en_attente_n_est_jamais_compactee() {
         interactive: false,
         plan_id: None,
         guard: None,
+        nonce: transcript::new_nonce(),
+        accepted: false,
     };
     api.with(|st| {
         st.pending = transcript::encode_pending(&ck(), SID, &pending).unwrap();
         st.status = "awaiting_confirmation".into();
     });
-    api.deposit("confirm:w1", json!({ "t": "confirm", "toolCallId": "w1", "decision": "reject" }));
+    api.deposit("confirm:w1", confirm_frame(&api, "reject"));
     llm.push(Script::ok(sse_text(&["Résumé."], (900, 60))));
     llm.push(Script::ok(sse_text(&["Bien reçu."], (40, 5))));
     let mut ini = small_turn_init();

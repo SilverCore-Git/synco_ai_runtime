@@ -164,8 +164,13 @@ pub struct MessageItem {
 pub struct ConfirmItem {
     /// Appel d'outil.
     pub tool_call_id: String,
-    /// Décision.
+    /// Décision (en clair, pour l'affichage et les transitions de l'API ; le worker ne lit que `value`).
     pub decision: Decision,
+    /// Décision authentifiée (L20 SR1) : `gcm1:` sous `CK`, AAD `sessionId:<toolCallId>:confirm:<nonce>` (aléa de
+    /// l'attente, scellé dans `pendingToolCall`), clair `{ v: 1, decision }`. Optionnelle à l'analyse pour qu'un
+    /// ancien client ne soit pas coupé (`4400`) : le worker consomme alors la trame sans effet (`stale_decision`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
 }
 
 /// `answer`.
@@ -250,7 +255,7 @@ impl ClientFrame {
                     && (1..=40).contains(&m.created_at.len())
                     && m.attachments.as_deref().is_none_or(gcm1)
             }
-            Self::Confirm(c) => is_identifier(&c.tool_call_id),
+            Self::Confirm(c) => is_identifier(&c.tool_call_id) && c.value.as_deref().is_none_or(gcm1),
             Self::Answer(a) => is_identifier(&a.tool_call_id) && gcm1(&a.value),
             Self::Upload(u) => is_identifier(&u.tool_call_id) && (1..=512).contains(&u.reference.len()),
             Self::PlanResult(r) => {
@@ -411,6 +416,13 @@ mod tests {
         assert_eq!(item.body["createdAt"], "2026-11-18T10:00:00.000Z");
         let c = ClientFrame::parse(r#"{"v":1,"t":"confirm","toolCallId":"call_1","decision":"accept"}"#).unwrap();
         assert_eq!(c.inbox_item().unwrap().id, "confirm:call_1");
+        assert!(c.inbox_item().unwrap().body.get("value").is_none());
+        // L20 SR1 : la décision chiffrée part vers l'API telle quelle.
+        let sealed = ClientFrame::parse(
+            r#"{"v":1,"t":"confirm","toolCallId":"call_1","decision":"accept","value":"gcm1:CCCC"}"#,
+        )
+        .unwrap();
+        assert_eq!(sealed.inbox_item().unwrap().body["value"], "gcm1:CCCC");
         assert!(ClientFrame::parse(r#"{"v":1,"t":"ping"}"#).is_ok());
         let r =
             ClientFrame::parse(r#"{"v":1,"t":"plan_result","planId":"p-1","phase":2,"value":"gcm1:AAAA"}"#).unwrap();
@@ -450,6 +462,7 @@ mod tests {
             r#"{"v":1,"t":"message","id":"a|b","content":"gcm1:AA","createdAt":"x"}"#,
             r#"{"v":1,"t":"message","id":"a","content":"en clair","createdAt":"x"}"#,
             r#"{"v":1,"t":"confirm","toolCallId":"c","decision":"maybe"}"#,
+            r#"{"v":1,"t":"confirm","toolCallId":"c","decision":"accept","value":"accept"}"#,
             r#"{"v":1,"t":"plan_result","planId":"p|1","phase":1,"value":"gcm1:AAAA"}"#,
             r#"{"v":1,"t":"plan_result","planId":"p","phase":0,"value":"gcm1:AAAA"}"#,
             r#"{"v":1,"t":"plan_result","planId":"p","phase":1,"value":"en clair"}"#,

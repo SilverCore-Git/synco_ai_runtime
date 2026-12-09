@@ -91,6 +91,8 @@ champ propres, avec `epoch` et `seq`, pour qu'un delta ne puisse être ni rejou�
 | `error` | `detail` (facultatif) | `__error__` | `error:<epoch>:<seq>` | texte |
 | `message` (client) | `content` | `id` du message | `content` | texte |
 | `answer` (client) | `value` | `__answer__` | `answer:<toolCallId>` | texte |
+| `confirm` (client) | `value` | `toolCallId` | `confirm:<nonce>` | JSON `{ v: 1, decision }` (§6.2.1) |
+| `pendingToolCall` (persisté) | `args` | `toolCallId` | `pending_tool_call` | JSON `{ v: 2, id, name, args, nonce, guard, accepted }` (§6.2.1) |
 
 AAD complète : `utf8(sessionId ":" messageId ":" fieldName)`. Exemple : `text`, `epoch` 2, `seq` 42,
 « Bonjour » →
@@ -212,7 +214,7 @@ runtime (`conversation.wake`). Ids idempotents :
 | `t` | Champs | `id` de l'élément | Effet |
 |---|---|---|---|
 | `message` | `id` (UUID v4 tiré par le client), `content` (chiffré), `createdAt` (ISO 8601) | `id` | Message utilisateur : devient tel quel un `StoredMessage` `user`. Pendant un tour : mis en file, pris en compte à l'étape suivante. |
-| `confirm` | `toolCallId`, `decision` : `accept` \| `reject` | `confirm:<toolCallId>` | Décision sur un outil en `awaiting_confirmation` |
+| `confirm` | `toolCallId`, `decision` : `accept` \| `reject`, `value` (chiffré, §6.2.1) | `confirm:<toolCallId>` | Décision sur un outil en `awaiting_confirmation` ; seule `value` fait foi |
 | `answer` | `toolCallId`, `value` (chiffré) | `answer:<toolCallId>` | Réponse à `ask_question` |
 | `upload` | `toolCallId`, `ref` | `upload:<toolCallId>` | Référence d'une image envoyée par la voie normale (`request_image_upload`) ; le format exact de `ref` est fixé par L12 |
 | `cancel` | `id` (UUID v4) | `cancel:<id>` | Annuler le tour en cours (08 §4) |
@@ -230,11 +232,53 @@ restent lus (formats rétrocompatibles), le nouveau client écrit `attachments`.
 Un élément qui ne correspond pas à l'état (décision pour un outil qui n'attend rien, double réponse)
 est consommé et ignoré, avec un évènement `error { code: "stale_decision" }`.
 
+### 6.2.1 Décision `confirm` authentifiée et attente scellée (amendé par L20, 2026-12-08, revue SR1)
+
+La trame `confirm` transite toujours par le serveur Synco (boîte de réception). Avant L20, seule la décision en
+clair existait : un serveur malveillant, qui lit `pendingToolCall.id`, pouvait valider à la place de l'utilisateur
+un `web_fetch` retenu par la garde de fuite (10 §4.4), ou retirer le champ `guard` pour qu'aucun motif ne
+s'affiche. Désormais :
+
+- **Attente scellée** : hors plan (`propose_actions` garde 12 §3.4), le worker écrit `pendingToolCall.args` =
+  `gcm1:` sous `CK`, AAD `sessionId:<toolCallId>:pending_tool_call`, clair
+  `JCS({ v: 2, id, name, args, nonce, guard, accepted })`. `id` est lié par l'AAD et `name` recopié (le clair
+  servi doit porter les mêmes, sinon l'attente est ignorée) ; `nonce` est un UUID v4 tiré par le worker pour
+  **cette** attente ; `guard` est le clair `{ v: 1, reasons, spans }` de la garde web, ou `null` ; `accepted` vaut
+  `true` seulement pour un appel déjà accepté qui n'attend plus qu'une clé (`awaiting_key`). Le champ `guard` à
+  part n'est plus écrit. Le `snapshot` (chiffré en entier) porte `nonce` et `guard` en clair dans
+  `pendingToolCall`.
+- **Décision** : `value` = `gcm1:` sous `CK`, AAD `sessionId:<toolCallId>:confirm:<nonce>`, clair
+  `{ v: 1, decision }`. Elle lie la session, l'appel, le type de trame et l'attente : une décision d'une autre
+  attente, d'un autre appel ou une `answer` ne s'ouvre pas. Le worker **refuse toute** trame `confirm` sans
+  `value` valide, ou dont `decision` en clair contredit `value` (consommée, `stale_decision`) ; il ne lit jamais
+  `decision` en clair. `value` reste facultatif à l'analyse (`ClientFrame`, dépôt par l'API) pour qu'un ancien
+  client ne soit pas coupé : sa décision est simplement sans effet.
+- **Reprise** (08 §5) : un appel `accepted` dans l'historique (statut en clair) n'est relancé que si l'attente
+  scellée porte `accepted: true` pour cet `id` et ce `name` ; sinon `tool_call_unverified`, même pour un outil
+  non mutant. L'appel qui **est** l'attente en cours, non acceptée sous scellé, redevient `pending` quel que soit
+  son statut en clair (`executing`, `accepted`) : l'utilisateur décide toujours. Un appel `executing` non mutant
+  n'est relancé que si sa politique effective est `auto` (sinon `tool_call_unverified`), et un outil web repasse
+  alors par la garde (10 §4.4), jamais relancé tel quel : le drapeau `mutating`, servi par l'API, ne suffit jamais
+  à autoriser une relance.
+- **App** : la décision est chiffrée avec l'aléa lu dans le `snapshot` ou dans l'attente scellée relue par l'API
+  (jamais dans un champ en clair) ; les motifs de la garde viennent de l'attente scellée. Sans attente vérifiable,
+  rien ne part ; un envoi web sans garde scellée n'est jamais accepté (refus possible).
+- **Rétrocompatibilité** : l'ancien format (`args` sous `__pending__:pending_tool_call_args`, `guard` à part sous
+  `sessionId:<toolCallId>:web_guard`) est encore lu par le worker, jamais écrit. Il n'a pas d'aléa : le worker en
+  tire un à la lecture, une décision pour cette attente est donc `stale_decision`, et l'attente est réécrite au
+  nouveau format (l'utilisateur confirme une seconde fois). Un ancien `awaiting_key` n'a pas `accepted` : l'appel
+  est clos `tool_call_unverified` à la reprise.
+- **Vecteurs** : `crates/synco-e2ee/tests/vectors/conversation-fields.json` (cas `pending_tool_call`,
+  `confirm:<nonce>`, produits par `pendingSeal.ts` de l'app) ; sens Rust → TS :
+  `crates/worker/tests/fixtures/pending-from-worker.json`, relu par `read-from-worker.ts`.
+- **Limite** : un serveur qui rejoue l'état entier d'une conversation (historique, attente et décision d'une même
+  époque) rejoue aussi une décision déjà donnée par l'utilisateur pour cet appel ; il ne peut pas en fabriquer.
+
 Dépôt par l'API (révisé après la vague B, 2026-11-19 ; `synco_api/src/routes/aiRuntimeSessions.ts:85-103`,
 `depositInboxItem`, `synco_api/src/services/aiRuntime/conversationLifecycle.ts:398-460`) :
 
 - corps = la trame **sans `v`** : `{ "t": "message", "id", "content", "createdAt" }`,
-  `{ "t": "confirm", "toolCallId", "decision" }`, `{ "t": "answer", "toolCallId", "value" }`,
+  `{ "t": "confirm", "toolCallId", "decision", "value"? }` (§6.2.1), `{ "t": "answer", "toolCallId", "value" }`,
   `{ "t": "upload", "toolCallId", "ref" }` (`ref` ≤ 512), `{ "t": "cancel", "id" }` ; strict,
   identifiants conformes à 00 §3.2, `content` / `value` en `gcm1:` ;
 - réponse `201 { id, status }` pour un nouvel élément, `200 { id, status }` pour un doublon (même
@@ -309,7 +353,7 @@ R → C  {"v":1,"t":"status","epoch":2,"seq":1,"status":"running"}
 R → C  {"v":1,"t":"text","epoch":2,"seq":2,"messageId":"9a8b…","delta":"gcm1:…"}
 R → C  {"v":1,"t":"tool_call","epoch":2,"seq":3,"messageId":"9a8b…","toolCallId":"call_1","name":"create_task","category":"server","mutating":true,"interactive":false,"status":"pending","args":"gcm1:…"}
 R → C  {"v":1,"t":"status","epoch":2,"seq":4,"status":"awaiting_confirmation"}
-C → R  {"v":1,"t":"confirm","toolCallId":"call_1","decision":"accept"}
+C → R  {"v":1,"t":"confirm","toolCallId":"call_1","decision":"accept","value":"gcm1:…"}
 R → C  {"v":1,"t":"queued","id":"confirm:call_1"}
 R → C  {"v":1,"t":"tool_call","epoch":3,"seq":1,…,"status":"executing","args":"gcm1:…"}
 R → C  {"v":1,"t":"tool_result","epoch":3,"seq":2,"messageId":"7c6d…","toolCallId":"call_1","name":"create_task","result":"gcm1:…"}

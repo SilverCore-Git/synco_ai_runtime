@@ -145,6 +145,43 @@ async fn outil_non_mutant_executing_relance_a_la_reprise() {
     assert_eq!(api.clear_messages()[0]["toolCalls"][0]["status"], "done");
 }
 
+/// L20 SR1 (revue) : un outil non mutant en politique `ask`, passé `executing` en clair par le serveur sans que
+/// l'utilisateur l'ait jamais accepté, n'est pas relancé à la reprise : clos `tool_call_unverified`. Le drapeau
+/// `mutating` (servi par l'API) ne suffit pas à autoriser une relance.
+#[tokio::test]
+async fn outil_ask_non_mutant_executing_jamais_relance() {
+    let api = FakeApi::new();
+    let llm = FakeLlm::start();
+    let ck = ck();
+    let mut a = synco_ai_runtime_worker::transcript::Message::new(
+        "a1".into(),
+        synco_ai_runtime_worker::transcript::Role::Assistant,
+        "2026-11-20T10:00:00.000Z".into(),
+    );
+    a.tool_calls.push(synco_ai_runtime_worker::transcript::ToolCall {
+        id: "call_a".into(),
+        name: "list_spaces".into(),
+        arguments: json!({}),
+        category: "server".into(),
+        mutating: false,
+        status: synco_ai_runtime_worker::transcript::ToolStatus::Executing,
+    });
+    let enc = synco_ai_runtime_worker::transcript::encode_messages(&ck, SID, &[a]).unwrap();
+    api.with(|st| {
+        st.messages = enc;
+        st.status = "running".into();
+        st.lease_epoch = 4;
+    });
+    llm.push(Script::ok(sse_text(&["Je n'ai rien lu."], (10, 3))));
+    let mut ini = init(4);
+    ini.tool_policy = policy(&[("list_spaces", ToolPolicy::Ask)]);
+    let (peer, _t) = spawn_worker(&api, &llm, ini, default_keys(false));
+    assert_eq!(peer.wait_done().await, DoneReason::Idle);
+    api.with(|st| assert!(st.tool_runs.is_empty(), "outil `ask` relancé sans accord : {:?}", st.tool_runs));
+    let msgs = api.clear_messages();
+    assert!(msgs.iter().any(|m| m["role"] == "tool" && m["toolResult"]["error"] == "tool_call_unverified"));
+}
+
 /// I1 : dans une conversation `conv-gcm1-v1`, un historique servi en clair (API malveillante ou
 /// fautive) n'est jamais repris : contenu illisible, aucun outil relancé, rien de ce clair au modèle.
 #[tokio::test]

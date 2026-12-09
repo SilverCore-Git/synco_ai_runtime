@@ -2082,6 +2082,13 @@ Branche `syncoai/L20-cloture` (runtime, API, app). Fiches : `synco_api/audits/sy
   à l'analyse. Vecteurs `conversation-fields.json` (+7 cas, produits par `pendingSeal.ts` de l'app), fixture
   `pending-from-worker.json` relue par `read-from-worker.ts`. Tests : `web.rs` `confirm_en_clair_ou_d_une_autre_attente_rien_ne_part`,
   `statut_accepted_force_par_le_serveur_rien_ne_part` (échouent sans le correctif), unitaires de `transcript.rs`.
+- **SR1, revue (bloquant)** : un `web_fetch` retenu, passé en clair de `pending` à `executing` par le serveur, était
+  relancé à la reprise sans garde ni décision (idem pour tout outil `ask` non mutant, le drapeau `mutating` venant du
+  manifeste servi). `recover()` : l'attente en cours non acceptée sous scellé redevient `pending` ; `executing` non
+  mutant relancé seulement en politique effective `auto`, sinon `tool_call_unverified` ; outil web repassé par
+  `web_gate`. Tests `web.rs` `statut_executing_force_par_le_serveur_rien_ne_part`, `crash.rs`
+  `outil_ask_non_mutant_executing_jamais_relance` (échouent sans le correctif). `stale_decision` d'un `confirm` non
+  authentifié : bien émis par `absorb` (commenté, vérifié aussi pour le désaccord clair/valeur).
 - **SR2 (haute) — contenus par URL dans le mandataire LLM** (10 §4.1) : `check_body` relit le corps sans aucune clé
   dupliquée (à toute profondeur) et contrôle `messages[].content` (et `system`) en liste blanche, `tool_result` et
   `thinking` (Mistral) compris : seuls texte, raisonnement, outils client et contenus inclus (`base64`, `data:`)

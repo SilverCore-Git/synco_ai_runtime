@@ -255,7 +255,11 @@ s'affiche. Désormais :
   client ne soit pas coupé : sa décision est simplement sans effet.
 - **Reprise** (08 §5) : un appel `accepted` dans l'historique (statut en clair) n'est relancé que si l'attente
   scellée porte `accepted: true` pour cet `id` et ce `name` ; sinon `tool_call_unverified`, même pour un outil
-  non mutant.
+  non mutant. L'appel qui **est** l'attente en cours, non acceptée sous scellé, redevient `pending` quel que soit
+  son statut en clair (`executing`, `accepted`) : l'utilisateur décide toujours. Un appel `executing` non mutant
+  n'est relancé que si sa politique effective est `auto` (sinon `tool_call_unverified`), et un outil web repasse
+  alors par la garde (10 §4.4), jamais relancé tel quel : le drapeau `mutating`, servi par l'API, ne suffit jamais
+  à autoriser une relance.
 - **App** : la décision est chiffrée avec l'aléa lu dans le `snapshot` ou dans l'attente scellée relue par l'API
   (jamais dans un champ en clair) ; les motifs de la garde viennent de l'attente scellée. Sans attente vérifiable,
   rien ne part ; un envoi web sans garde scellée n'est jamais accepté (refus possible).

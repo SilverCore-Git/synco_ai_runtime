@@ -1,0 +1,719 @@
+{
+ "version": 1,
+ "note": "Vecteurs de update_steps (15 §1.3), rejoués par synco_api (agent.ts) et le worker (tools/agent/steps.rs). Cas rédigés d'après la spec ; le validateur TS fait foi et les deux tests (API, worker) rejouent ce même fichier.",
+ "cases": [
+  {
+   "name": "exemple_du_plan",
+   "args": {
+    "steps": [
+     {
+      "id": "s1",
+      "title": "Lire les salons du projet Atlas",
+      "state": "done"
+     },
+     {
+      "id": "s2",
+      "title": "Croiser avec les tâches en retard",
+      "state": "in_progress",
+      "subagentIds": [
+       "a1",
+       "a2"
+      ]
+     },
+     {
+      "id": "s3",
+      "title": "Proposer les tâches de rattrapage",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "ok",
+   "done": 1,
+   "total": 3
+  },
+  {
+   "name": "liste_vide_remplace",
+   "args": {
+    "steps": []
+   },
+   "expect": "ok",
+   "done": 0,
+   "total": 0
+  },
+  {
+   "name": "done_et_skipped_comptent",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "x",
+      "state": "done"
+     },
+     {
+      "id": "b",
+      "title": "y",
+      "state": "skipped"
+     },
+     {
+      "id": "c",
+      "title": "z",
+      "state": "failed"
+     },
+     {
+      "id": "d",
+      "title": "w",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "ok",
+   "done": 2,
+   "total": 4
+  },
+  {
+   "name": "plan_ref",
+   "args": {
+    "steps": [
+     {
+      "id": "p1",
+      "title": "Proposer",
+      "state": "in_progress",
+      "planRef": "plan_01-AB"
+     }
+    ]
+   },
+   "expect": "ok",
+   "done": 0,
+   "total": 1
+  },
+  {
+   "name": "deux_in_progress_si_sous_agents",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "x",
+      "state": "in_progress",
+      "subagentIds": [
+       "c1"
+      ]
+     },
+     {
+      "id": "b",
+      "title": "y",
+      "state": "in_progress",
+      "subagentIds": [
+       "c2"
+      ]
+     },
+     {
+      "id": "c",
+      "title": "z",
+      "state": "in_progress"
+     }
+    ]
+   },
+   "expect": "ok",
+   "done": 0,
+   "total": 3
+  },
+  {
+   "name": "vingt_etapes",
+   "args": {
+    "steps": [
+     {
+      "id": "s0",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s1",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s2",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s3",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s4",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s5",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s6",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s7",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s8",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s9",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s10",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s11",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s12",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s13",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s14",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s15",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s16",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s17",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s18",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s19",
+      "title": "t",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "ok",
+   "done": 0,
+   "total": 20
+  },
+  {
+   "name": "titre_120_caracteres",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "ok",
+   "done": 0,
+   "total": 1
+  },
+  {
+   "name": "id_16_caracteres",
+   "args": {
+    "steps": [
+     {
+      "id": "aaaaaaaaaaaaaaaa",
+      "title": "Étape",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "ok",
+   "done": 0,
+   "total": 1
+  },
+  {
+   "name": "pas_de_tableau",
+   "args": {
+    "steps": "x"
+   },
+   "expect": "error",
+   "code": "bad_steps"
+  },
+  {
+   "name": "sans_champ_steps",
+   "args": {},
+   "expect": "error",
+   "code": "bad_steps"
+  },
+  {
+   "name": "etape_non_objet",
+   "args": {
+    "steps": [
+     "x"
+    ]
+   },
+   "expect": "error",
+   "code": "bad_steps"
+  },
+  {
+   "name": "vingt_et_une_etapes",
+   "args": {
+    "steps": [
+     {
+      "id": "s0",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s1",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s2",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s3",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s4",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s5",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s6",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s7",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s8",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s9",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s10",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s11",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s12",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s13",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s14",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s15",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s16",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s17",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s18",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s19",
+      "title": "t",
+      "state": "pending"
+     },
+     {
+      "id": "s20",
+      "title": "t",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "too_many_steps"
+  },
+  {
+   "name": "id_trop_long",
+   "args": {
+    "steps": [
+     {
+      "id": "aaaaaaaaaaaaaaaaa",
+      "title": "Étape",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "bad_id"
+  },
+  {
+   "name": "id_majuscule",
+   "args": {
+    "steps": [
+     {
+      "id": "Ab",
+      "title": "Étape",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "bad_id"
+  },
+  {
+   "name": "id_vide",
+   "args": {
+    "steps": [
+     {
+      "id": "",
+      "title": "Étape",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "bad_id"
+  },
+  {
+   "name": "id_tiret",
+   "args": {
+    "steps": [
+     {
+      "id": "a-b",
+      "title": "Étape",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "bad_id"
+  },
+  {
+   "name": "id_en_double",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "Étape",
+      "state": "pending"
+     },
+     {
+      "id": "a",
+      "title": "Étape",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "duplicate_id"
+  },
+  {
+   "name": "titre_vide",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "  ",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "bad_title"
+  },
+  {
+   "name": "titre_121_caracteres",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "bad_title"
+  },
+  {
+   "name": "titre_non_texte",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": 3,
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "bad_title"
+  },
+  {
+   "name": "etat_inconnu",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "x",
+      "state": "blocked"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "bad_state"
+  },
+  {
+   "name": "etat_absent",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "x"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "bad_state"
+  },
+  {
+   "name": "deux_in_progress_sans_sous_agent",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "x",
+      "state": "in_progress"
+     },
+     {
+      "id": "b",
+      "title": "y",
+      "state": "in_progress"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "several_in_progress"
+  },
+  {
+   "name": "zero_largeur_dans_titre",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "Lire​les salons",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "hidden_chars"
+  },
+  {
+   "name": "plage_tag_dans_titre",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "Lire󠁁",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "hidden_chars"
+  },
+  {
+   "name": "bidi_dans_titre",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "abc‮def",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "hidden_chars"
+  },
+  {
+   "name": "retour_ligne_dans_titre",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "a\nb",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "hidden_chars"
+  },
+  {
+   "name": "controle_dans_titre",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "a\u0007b",
+      "state": "pending"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "hidden_chars"
+  },
+  {
+   "name": "champ_inconnu",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "x",
+      "state": "pending",
+      "extra": 1
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "unknown_field"
+  },
+  {
+   "name": "sous_agents_pas_un_tableau",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "x",
+      "state": "pending",
+      "subagentIds": "a1"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "bad_subagents"
+  },
+  {
+   "name": "sous_agent_invalide",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "x",
+      "state": "pending",
+      "subagentIds": [
+       "A!"
+      ]
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "bad_subagents"
+  },
+  {
+   "name": "neuf_sous_agents",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "x",
+      "state": "pending",
+      "subagentIds": [
+       "a0",
+       "a1",
+       "a2",
+       "a3",
+       "a4",
+       "a5",
+       "a6",
+       "a7",
+       "a8"
+      ]
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "bad_subagents"
+  },
+  {
+   "name": "plan_ref_invalide",
+   "args": {
+    "steps": [
+     {
+      "id": "a",
+      "title": "x",
+      "state": "pending",
+      "planRef": "a b"
+     }
+    ]
+   },
+   "expect": "error",
+   "code": "bad_plan_ref"
+  }
+ ]
+}

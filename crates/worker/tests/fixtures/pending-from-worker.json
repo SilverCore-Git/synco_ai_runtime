@@ -1,0 +1,30 @@
+{
+  "ckHex": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "description": "Produit par le worker (test confirm_en_clair_ou_d_une_autre_attente_rien_ne_part) : relu par pendingSeal.ts de synco_app.",
+  "expectedGuard": {
+    "reasons": [
+      "e2ee_passage",
+      "member_name"
+    ],
+    "spans": [
+      {
+        "end": 13,
+        "start": 0
+      },
+      {
+        "end": 44,
+        "start": 14
+      }
+    ],
+    "v": 1
+  },
+  "pendingToolCall": {
+    "args": "gcm1:biavE3PjxrjcX3Vvx0dB/gPtkYxAViWhnJKbM9IbBfwRPTFEtY1MX6vxTdoivcxfdCn27J949WtPThhhYHoBoi+XKp1KroAExOKFJwhIdih3/nt0QcZSX1IutMWF0Fr6A45xQpSSpZVaBzsdN4v1iBYf8QnL+D2T6DYPFS/wYV5oulJnSNHOC5tI8fd4hZADujCJf8GhmMPbd/Tn3Psw91MNM39LJnNi0g7REkCxpsxC8Z61Qvg+Uz72c0dO0TAN7dJT6dfJsRcD2F4RIzmsk1eE4I7gAIieZdQ/BnMqjNU3Mqi7Mr3dUZ+5kqzRYpMyb9B7bh7W6g4XGoqnCPeBLTHQZ9FcqlUgDUAxfVLF5xFFJ6WZQ3Bgj4Ps7xvi2UmkXMm+oj4DW8Htag5xWJ4wGHiyW00xYu+3Dbz2luXkqOZ6kBekfgmK3FxTQCb8uKIAqRvZBmRqwxMx4qAGE2c=",
+    "category": "client",
+    "id": "call_eeac96752c4e586d4bb39f1e",
+    "interactive": false,
+    "mutating": false,
+    "name": "web_search"
+  },
+  "sessionId": "0f0e0d0c-0b0a-4908-8706-050403020100"
+}

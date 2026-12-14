@@ -1,0 +1,169 @@
+# Configuration du Synco AI Runtime (superviseur `synco-ai-runtime`).
+# Vérifier avec : synco-ai-runtime --config <ce fichier> --check-config
+#
+# Aucun secret ne s'écrit dans ce fichier : les clés des fournisseurs LLM sont lues dans des
+# fichiers (idéalement des identifiants systemd, LoadCredential=) ou des variables d'environnement.
+
+# URL publique canonique du runtime (https, sans barre finale). Elle entre dans le certificat signé
+# par l'admin : la changer impose une recertification. Les navigateurs des membres doivent la
+# joindre en wss:// avec un certificat TLS reconnu (un certificat auto-signé ne fonctionne pas).
+public_url = "https://runtime.example.com"
+
+# Origine de l'API Synco (https, sans chemin).
+api_url = "https://api.example.com"
+
+# Répertoire d'état : clés scellées, épinglages TOFU des utilisateurs, autorisations connues.
+# Jamais de clé en clair. Droits conseillés : 0700, propriétaire = utilisateur du service.
+state_dir = "/var/lib/synco-ai-runtime"
+
+# Origines admises pour le WebSocket et la fiche publique : l'app web, et les schémas des
+# applications Capacitor / Tauri utilisées par l'organisation.
+allowed_origins = ["https://app.example.com", "capacitor://localhost", "tauri://localhost"]
+
+# error, warn, info, debug. Aucun niveau ne journalise de clé, de ticket ni de contenu.
+log_level = "info"
+
+[listen]
+# Endpoints publics (/v1/identity, /v1/challenge, /v1/conversations/:id/ws), en HTTP local derrière
+# le mandataire inverse TLS qui sert public_url (Caddy, nginx…).
+public = "127.0.0.1:8790"
+# Dashboard (lot L08).
+dashboard = "127.0.0.1:8791"
+# Nombre de mandataires de confiance devant `public` (adresse du client lue dans X-Forwarded-For).
+trust_proxy_hops = 1
+# Le runtime ne termine pas TLS : une adresse non locale est refusée, sauf (mandataire sur une autre
+# machine d'un réseau de confiance, trafic non chiffré entre les deux) :
+# allow_non_loopback_plain_http = true
+
+[key_sealing]
+# Scellement de la clé privée du runtime au repos :
+#   auto          : systemd-creds s'il est disponible, sinon phrase de passe ;
+#   systemd-creds : TPM2 et/ou clé de l'hôte (keys.cred ; avec LoadCredentialEncrypted=, le service
+#                   lit l'identifiant déchiffré dans $CREDENTIALS_DIRECTORY) ;
+#   passphrase    : Argon2id + AES-256-GCM (keys.sealed), phrase demandée au démarrage.
+mode = "auto"
+# systemd-creds --user (service utilisateur) :
+systemd_creds_user = false
+# Phrase de passe lue dans un fichier (identifiant systemd en mémoire, jamais un fichier ordinaire) :
+# passphrase_file = "/run/credentials/synco-ai-runtime.service/passphrase"
+
+[delegation]
+# Plafond du runtime sur la durée d'une délégation (jours, de 1/24 à 30). L'org choisit sa durée
+# dans cette limite (défaut 7 jours).
+max_days = 30
+
+[autonomy]
+# Mode autonome (docs/plan/12 §10.3) : à false, tout mandat « auto » est traité comme « plan » (aucune
+# enveloppe rt1 signée) et le dashboard le signale. Seule protection que l'API ne peut pas contourner.
+allowed = true
+
+[plan]
+# Actions d'agent exécutées en parallèle par plan d'action (de 1 à 8, défaut 4).
+concurrency = 4
+
+[limits]
+# Plafonds (valeurs par défaut adoptées, docs/plan/09 §2). L'org peut les abaisser, jamais les relever.
+max_steps_per_turn = 25
+max_tokens_per_conversation = 2000000
+max_tokens_per_turn = 300000
+max_turn_duration_secs = 1800
+max_output_tokens_per_call = 4096
+max_tool_result_bytes = 262144
+idle_shutdown_secs = 60
+max_workers_per_user = 3
+max_workers = 8
+# Appliqués par le bac à sable du worker (cgroup v2, lot L06).
+worker_memory_max_mib = 512
+# worker_memory_high_mib : ignoré (memory.high non appliqué, docs/plan/10 §5) ; la clé reste lue
+# sans erreur (ancien fichier) et --check-config avertit si elle est présente.
+worker_cpu_percent = 100
+worker_pids_max = 64
+replay_buffer_events = 2000
+replay_buffer_bytes = 4194304
+worker_signed_requests_per_sec = 20
+worker_signed_requests_burst = 50
+# Délai laissé aux workers pour finir l'étape en cours à l'arrêt (SIGTERM).
+shutdown_grace_secs = 30
+
+[sandbox]
+# Bac à sable des workers (docs/plan/10-bac-a-sable.md). Sans fonction noyau requise (espaces de
+# noms utilisateur, cgroup v2 délégué, landlock, seccomp), le runtime refuse de démarrer ;
+# `run --insecure-no-sandbox` est réservé au développement. Vérification : `sandbox-check`.
+# Base du sous-arbre cgroup délégué (défaut : le cgroup du service, avec Delegate=yes).
+# cgroup_root = "/sys/fs/cgroup/system.slice/synco-ai-runtime.service"
+# Sockets du mandataire LLM, un sous-répertoire 0700 par worker (défaut : <state_dir>/workers).
+# run_dir = "/var/lib/synco-ai-runtime/workers"
+
+# Dashboard web (écoute : listen.dashboard). Il ne démarre que si un mot de passe a été défini par
+# `synco-ai-runtime dashboard-password`. Jamais de contenu de conversation (docs/plan/11).
+[dashboard]
+# Conservation de l'historique des sessions, en jours (1 à 3650).
+retention_days = 90
+# Noms d'hôte admis dans l'en-tête Host derrière un mandataire inverse (en plus de localhost).
+# allowed_hosts = ["runtime-admin.example.com"]
+# Mandataires de confiance devant le dashboard : 0 (défaut, connexion directe : X-Forwarded-For et
+# X-Forwarded-Proto ignorés) ou 1 derrière nginx/Caddy (voir le README du superviseur).
+trust_proxy_hops = 0
+
+# Fournisseurs LLM (décision D1 : les clés vivent ici, jamais dans Synco). L'identifiant est celui
+# de la politique de l'org (openai, mistral, gemini, anthropic, custom, gateway).
+[llm.providers.openai]
+base_url = "https://api.openai.com/v1"
+api_key_file = "/run/credentials/synco-ai-runtime.service/openai"
+input_eur_per_mtok = 2.3
+output_eur_per_mtok = 9.2
+
+# Claude (API Messages d'Anthropic). Base `https://api.anthropic.com/v1` (l'hôte doit être api.anthropic.com) ;
+# le mandataire pose `x-api-key` et `anthropic-version`, le worker ne voit jamais la clé.
+# [llm.providers.anthropic]
+# base_url = "https://api.anthropic.com/v1"
+# api_key_file = "/run/credentials/synco-ai-runtime.service/anthropic"
+
+# Les clés ne sont jamais transmises au worker : son seul accès réseau est le mandataire LLM du
+# superviseur, qui ajoute la clé à chaque appel vers base_url.
+# La passerelle Synco n'a pas de clé : le worker obtient un ticket sgt1 par l'API.
+[llm.providers.gateway]
+
+# Outils web de l'agent (web_search, web_fetch ; docs/plan/10 §4.2). Sans section [web.search], aucun
+# outil web. Le service choisi reçoit le texte des recherches (jamais l'identité de l'utilisateur) :
+# c'est un sous-traitant de l'organisation, qui signe son contrat (DPA). Staan est le défaut recommandé,
+# Mojeek le repli ; searxng (auto-hébergé) et brave sont aussi pris en charge. Chaque membre doit en plus y
+# être autorisé par l'administrateur de l'org (politique « Accès web », fermée par défaut) et l'activer.
+# [web.search]
+# provider = "staan"
+# base_url = "https://api.staan.ai/v2"
+# api_key_file = "/run/credentials/synco-ai-runtime.service/staan"
+#
+# [web.fetch]
+# enabled = true
+#
+# [web]
+# web_fetch refuse déjà l'API, l'URL publique du runtime, la passerelle, et toute adresse de l'hôte du
+# runtime (interfaces lues au démarrage). À LISTER ICI : les autres hôtes de votre déploiement Synco, qui ne
+# se déduisent pas de cette configuration et ne doivent jamais être lus par l'agent :
+#   - le CDN des fichiers chiffrés (synco_cdn),
+#   - le site et l'app web (et leurs variantes www.),
+#   - le keyguard,
+#   - tout service interne joignable par un nom public (supervision, administration).
+# Un nom refuse aussi ses sous-domaines.
+# synco_hosts = ["cdn.example.com", "app.example.com", "www.example.com", "keyguard.example.com"]
+#
+# [web.quotas]
+# search_per_window = 10   # par worker et par fenêtre de max_turn_duration_secs
+# search_per_worker = 50
+# search_per_hour = 200    # tout le runtime
+# fetch_per_window = 20
+# fetch_per_worker = 100
+# fetch_per_hour = 500
+
+# Relais CDN (lecture des fichiers d'espace par l'agent, read_file ; docs/plan/10 §4.3). Sans section [cdn],
+# l'agent ne lit aucun fichier : read_file reste à l'appareil de l'utilisateur. Le worker n'atteint jamais le
+# CDN lui-même : le superviseur relaie UNE lecture à la fois, sur un ticket de 60 s émis par l'API, vers
+# CETTE adresse seulement (https, port 443, nom public). Objet de 256 Kio + 4 Kio au plus. L'hôte du CDN est
+# automatiquement refusé par web_fetch.
+# [cdn]
+# base_url = "https://cdn.example.com"
+#
+# [cdn.quotas]
+# per_window = 20   # par worker et par fenêtre de max_turn_duration_secs
+# per_worker = 100

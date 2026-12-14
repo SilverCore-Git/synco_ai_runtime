@@ -1,0 +1,572 @@
+{
+  "description": "Routeur de modèle (15 §6.4) : mêmes cas rejoués par le worker Rust (crates/worker/src/model_router.rs) et par clientAgent.ts. input.windows : fenêtres de contexte par modèle (absentes = 32 000). strongTokensLeft absent = plafond non atteint.",
+  "version": 1,
+  "cases": [
+    {
+      "name": "tour principal, difficulté absente : main",
+      "input": {
+        "usage": "turn",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        }
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "medium"
+      }
+    },
+    {
+      "name": "tour principal, difficulté low : main",
+      "input": {
+        "usage": "turn",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "difficulty": "low"
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "medium"
+      }
+    },
+    {
+      "name": "tour principal, difficulté medium : main",
+      "input": {
+        "usage": "turn",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "difficulty": "medium"
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "medium"
+      }
+    },
+    {
+      "name": "tour principal, difficulté high : main",
+      "input": {
+        "usage": "turn",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "difficulty": "high"
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "medium"
+      }
+    },
+    {
+      "name": "tour principal, effort de l'org élevé : main, effort high",
+      "input": {
+        "usage": "turn",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "mainEffort": "high"
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "high"
+      }
+    },
+    {
+      "name": "tour principal, effort de l'org faible : main, effort low",
+      "input": {
+        "usage": "turn",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "mainEffort": "low"
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "low"
+      }
+    },
+    {
+      "name": "compactage : light",
+      "input": {
+        "usage": "compaction",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        }
+      },
+      "expect": {
+        "tier": "light",
+        "model": "gpt-mini",
+        "effort": "low"
+      }
+    },
+    {
+      "name": "titre : light",
+      "input": {
+        "usage": "title",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        }
+      },
+      "expect": {
+        "tier": "light",
+        "model": "gpt-mini",
+        "effort": "low"
+      }
+    },
+    {
+      "name": "enfant analyst, low : light",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "analyst",
+        "difficulty": "low"
+      },
+      "expect": {
+        "tier": "light",
+        "model": "gpt-mini",
+        "effort": "low"
+      }
+    },
+    {
+      "name": "enfant analyst, medium : main",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "analyst",
+        "difficulty": "medium"
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "medium"
+      }
+    },
+    {
+      "name": "enfant analyst, difficulté absente = medium : main",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "analyst"
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "medium"
+      }
+    },
+    {
+      "name": "enfant analyst, high : strong",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "analyst",
+        "difficulty": "high"
+      },
+      "expect": {
+        "tier": "strong",
+        "model": "gpt-big",
+        "effort": "high"
+      }
+    },
+    {
+      "name": "enfant synco, low : light",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "synco",
+        "difficulty": "low"
+      },
+      "expect": {
+        "tier": "light",
+        "model": "gpt-mini",
+        "effort": "low"
+      }
+    },
+    {
+      "name": "enfant synco, medium : main",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "synco",
+        "difficulty": "medium"
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "medium"
+      }
+    },
+    {
+      "name": "enfant synco, difficulté absente = medium : main",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "synco"
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "medium"
+      }
+    },
+    {
+      "name": "enfant synco, high : strong",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "synco",
+        "difficulty": "high"
+      },
+      "expect": {
+        "tier": "strong",
+        "model": "gpt-big",
+        "effort": "high"
+      }
+    },
+    {
+      "name": "enfant web, low : main (jamais light)",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "web",
+        "difficulty": "low"
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "medium"
+      }
+    },
+    {
+      "name": "enfant web, medium : main",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "web",
+        "difficulty": "medium"
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "medium"
+      }
+    },
+    {
+      "name": "enfant web, high : strong",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "web",
+        "difficulty": "high"
+      },
+      "expect": {
+        "tier": "strong",
+        "model": "gpt-big",
+        "effort": "high"
+      }
+    },
+    {
+      "name": "high, plafond strong atteint : main sans erreur",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "analyst",
+        "difficulty": "high",
+        "strongTokensLeft": 0
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "medium"
+      }
+    },
+    {
+      "name": "high, plafond strong entamé mais non épuisé : strong",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "analyst",
+        "difficulty": "high",
+        "strongTokensLeft": 1
+      },
+      "expect": {
+        "tier": "strong",
+        "model": "gpt-big",
+        "effort": "high"
+      }
+    },
+    {
+      "name": "contexte à 80 % pile du palier : inchangé",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "analyst",
+        "difficulty": "low",
+        "contextTokens": 12800,
+        "windows": {
+          "gpt-mini": 16000,
+          "gpt-main": 32000,
+          "gpt-big": 128000
+        }
+      },
+      "expect": {
+        "tier": "light",
+        "model": "gpt-mini",
+        "effort": "low"
+      }
+    },
+    {
+      "name": "contexte au-delà de 80 % de light : palier supérieur main",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "analyst",
+        "difficulty": "low",
+        "contextTokens": 12801,
+        "windows": {
+          "gpt-mini": 16000,
+          "gpt-main": 32000,
+          "gpt-big": 128000
+        }
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "medium"
+      }
+    },
+    {
+      "name": "contexte trop grand pour light et main : strong",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "analyst",
+        "difficulty": "low",
+        "contextTokens": 30000,
+        "windows": {
+          "gpt-mini": 16000,
+          "gpt-main": 32000,
+          "gpt-big": 128000
+        }
+      },
+      "expect": {
+        "tier": "strong",
+        "model": "gpt-big",
+        "effort": "high"
+      }
+    },
+    {
+      "name": "contexte trop grand pour tous : même palier, compactage",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "analyst",
+        "difficulty": "low",
+        "contextTokens": 200000,
+        "windows": {
+          "gpt-mini": 16000,
+          "gpt-main": 32000,
+          "gpt-big": 128000
+        }
+      },
+      "expect": {
+        "tier": "light",
+        "model": "gpt-mini",
+        "effort": "low",
+        "needsCompaction": true
+      }
+    },
+    {
+      "name": "fenêtre inconnue : 32 000 par prudence (au-delà de 80 % → palier supérieur impossible, compactage)",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "analyst",
+        "difficulty": "medium",
+        "contextTokens": 26000
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "medium",
+        "needsCompaction": true
+      }
+    },
+    {
+      "name": "contexte trop grand et plafond strong atteint : retombe sur main, compactage",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "profile": "analyst",
+        "difficulty": "low",
+        "contextTokens": 30000,
+        "strongTokensLeft": 0,
+        "windows": {
+          "gpt-mini": 16000,
+          "gpt-main": 32000,
+          "gpt-big": 128000
+        }
+      },
+      "expect": {
+        "tier": "main",
+        "model": "gpt-main",
+        "effort": "medium",
+        "needsCompaction": true
+      }
+    },
+    {
+      "name": "tour principal au-delà de 80 % de main : palier supérieur dont la fenêtre suffit",
+      "input": {
+        "usage": "turn",
+        "models": {
+          "light": "gpt-mini",
+          "main": "gpt-main",
+          "strong": "gpt-big"
+        },
+        "contextTokens": 30000,
+        "windows": {
+          "gpt-mini": 16000,
+          "gpt-main": 32000,
+          "gpt-big": 128000
+        }
+      },
+      "expect": {
+        "tier": "strong",
+        "model": "gpt-big",
+        "effort": "high"
+      }
+    },
+    {
+      "name": "ancienne politique : light = main = strong, enfant high",
+      "input": {
+        "usage": "child",
+        "models": {
+          "light": "seul",
+          "main": "seul",
+          "strong": "seul"
+        },
+        "profile": "analyst",
+        "difficulty": "high"
+      },
+      "expect": {
+        "tier": "strong",
+        "model": "seul",
+        "effort": "high"
+      }
+    },
+    {
+      "name": "ancienne politique : compactage sur le seul modèle",
+      "input": {
+        "usage": "compaction",
+        "models": {
+          "light": "seul",
+          "main": "seul",
+          "strong": "seul"
+        }
+      },
+      "expect": {
+        "tier": "light",
+        "model": "seul",
+        "effort": "low"
+      }
+    }
+  ]
+}

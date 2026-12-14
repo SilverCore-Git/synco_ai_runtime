@@ -5,7 +5,8 @@
 //! normalisés ([`LlmEvent`]) au fil des octets reçus ([`StreamDecoder`]). Le transport est commun
 //! ([`stream_completion`]) : le **mandataire LLM** du superviseur, par le socket Unix du bac à sable
 //! (`crate::llm`, docs/plan/10 §4), qui ajoute lui-même la clé du fournisseur (D1) et n'admet que
-//! `POST /chat/completions` (`/v1/chat/completions` pour la passerelle, `/messages` pour Anthropic) et `GET /models`.
+//! `POST /chat/completions` (`/v1/chat/completions` pour la passerelle, `/messages` pour Anthropic, aussi
+//! `/responses` pour OpenAI) et `GET /models`.
 //!
 //! Comportements attendus de tout adaptateur (mêmes que `synco_api/src/services/ai/providerAdapters/`) :
 //!
@@ -22,6 +23,7 @@ pub mod anthropic;
 pub mod gemini;
 pub mod mistral;
 pub mod openai;
+pub mod openai_responses;
 pub mod think;
 
 use std::path::Path;
@@ -320,12 +322,12 @@ pub fn classify_http_error(status: u16, retry_after_secs: Option<u64>, body: &[u
     }
 }
 
-/// Adaptateur du fournisseur configuré : `openai`, `gateway` et `custom` parlent le dialecte compatible
-/// OpenAI ; Mistral et Gemini (par son endpoint compatible OpenAI) ont leur adaptateur (L07b).
+/// Adaptateur du fournisseur configuré : `openai` parle l'API Responses, `gateway` et `custom` le dialecte
+/// compatible OpenAI ; Mistral et Gemini (par son endpoint compatible OpenAI) ont leur adaptateur (L07b).
 #[must_use]
 pub fn adapter_for(provider: LlmProvider) -> Box<dyn LlmAdapter> {
     match provider {
-        LlmProvider::Openai => Box::new(openai::OpenAiCompatible::openai()),
+        LlmProvider::Openai => Box::new(openai_responses::OpenAiResponses),
         LlmProvider::Gateway => Box::new(openai::OpenAiCompatible::gateway()),
         LlmProvider::Custom => Box::new(openai::OpenAiCompatible::custom()),
         LlmProvider::Mistral => Box::new(mistral::Mistral),

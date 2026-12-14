@@ -1097,7 +1097,9 @@ pub fn init(epoch: u64) -> Init {
         lease_epoch: epoch,
         api_base_url: "https://api.example.com".into(),
         llm: LlmConfig {
-            provider: LlmProvider::Openai,
+            // `custom` : dialecte Chat Completions des faux flux (`openai` passe par l'API Responses,
+            // couverte par les tests de `provider::openai_responses`).
+            provider: LlmProvider::Custom,
             model: "gpt-test".into(),
             base_url: "https://api.openai.com/v1".into(),
             reasoning_effort: ReasoningEffort::Medium,

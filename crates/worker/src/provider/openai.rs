@@ -53,11 +53,23 @@ impl OpenAiCompatible {
     }
 }
 
-/// Modèle OpenAI à raisonnement (accepte `reasoning_effort`).
+/// Modèle OpenAI à raisonnement (accepte `reasoning_effort`) : `o1`, `o3`, `o4`…, `gpt-5` et suivants, sauf
+/// les variantes `-chat` (sans raisonnement).
 #[must_use]
 pub fn is_openai_reasoning_model(model: &str) -> bool {
-    let m = model.rsplit('/').next().unwrap_or(model);
-    ["o1", "o3", "o4", "gpt-5"].iter().any(|p| m == *p || m.starts_with(&format!("{p}-")))
+    let m = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    if m.contains("-chat") {
+        return false;
+    }
+    let generation = |rest: &str| {
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let tail = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        (tail.is_empty() || tail.starts_with(['-', '.'])).then(|| digits.parse::<u32>().ok()).flatten()
+    };
+    if let Some(rest) = m.strip_prefix("gpt-") {
+        return generation(rest).is_some_and(|g| g >= 5);
+    }
+    m.strip_prefix('o').and_then(generation).is_some()
 }
 
 pub(super) const fn effort_str(e: ReasoningEffort) -> &'static str {
@@ -533,6 +545,12 @@ mod tests {
         let c = body(&OpenAiCompatible::custom().build(&req("qwen")).unwrap());
         assert!(c.get("reasoning_effort").is_none());
         assert!(is_openai_reasoning_model("gpt-5-mini") && !is_openai_reasoning_model("gpt-4o-mini"));
+        for m in ["gpt-6-luna", "gpt-5", "gpt-5.1", "o3", "o4-mini", "openai/gpt-6-luna"] {
+            assert!(is_openai_reasoning_model(m), "{m}");
+        }
+        for m in ["gpt-4o", "gpt-4.1-mini", "gpt-5-chat-latest", "omni-moderation-latest", "o"] {
+            assert!(!is_openai_reasoning_model(m), "{m}");
+        }
     }
 
     fn decode(chunks: &[&str]) -> Vec<LlmEvent> {

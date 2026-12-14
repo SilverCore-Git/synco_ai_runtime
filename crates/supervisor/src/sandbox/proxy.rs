@@ -273,7 +273,8 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
 /// Couples (méthode, chemin) admis pour un fournisseur (I2) : chat et liste des modèles, chemins
 /// relatifs à l'URL de base, **sans** chaîne de requête. API compatibles OpenAI : `POST
 /// /chat/completions`, `GET /models` ; passerelle Synco : `POST /v1/chat/completions`, `GET /models`
-/// (`Synco_AI_Gateway/src/app.rs`).
+/// (`Synco_AI_Gateway/src/app.rs`) ; OpenAI : aussi `POST /responses` (outils et raisonnement ensemble,
+/// refusés par Chat Completions pour gpt-6-luna).
 #[must_use]
 pub fn allowed_request(provider: &str, method: &Method, path_and_query: &str) -> bool {
     let chat = match provider {
@@ -281,7 +282,9 @@ pub fn allowed_request(provider: &str, method: &Method, path_and_query: &str) ->
         "anthropic" => "/messages",
         _ => "/chat/completions",
     };
-    (method == Method::POST && path_and_query == chat) || (method == Method::GET && path_and_query == "/models")
+    let responses = provider == "openai" && path_and_query == "/responses";
+    (method == Method::POST && (path_and_query == chat || responses))
+        || (method == Method::GET && path_and_query == "/models")
 }
 
 /// Refus du contrôle de modèle (15 §6.7).
@@ -396,6 +399,11 @@ const FORBIDDEN_KEYS: &[&str] = &[
     "extra_body",
     "betas",
     "fallbacks",
+    // API Responses d'OpenAI : état ou gabarit conservé chez le fournisseur, exécution en tâche de fond.
+    "previous_response_id",
+    "conversation",
+    "prompt",
+    "background",
 ];
 
 /// Valeur JSON lue **en refusant toute clé dupliquée**, à toute profondeur : un bloc
@@ -505,7 +513,22 @@ fn check_block(provider: &str, block: &serde_json::Value, depth: usize) -> Resul
         "image" if anthropic && anthropic_inline_source(o, false) => Ok(()),
         "document" if anthropic && anthropic_inline_source(o, true) => Ok(()),
         "image_url" if !anthropic && data_url(o.get("image_url")) => Ok(()),
+        // API Responses d'OpenAI.
+        "input_text" | "output_text" if !anthropic => Ok(()),
+        "input_image" if !anthropic && data_url(o.get("image_url")) => Ok(()),
         _ => Err("url_content"),
+    }
+}
+
+/// Élément `input[]` de l'API Responses : message (contenu en liste blanche), appel d'outil ou résultat d'outil.
+/// Tout autre type (`item_reference` vers un élément conservé, outils serveur, `reasoning`…) est refusé.
+fn check_input_item(provider: &str, item: &serde_json::Value) -> Result<(), &'static str> {
+    let o = item.as_object().ok_or("input_item_not_object")?;
+    match o.get("type").map(serde_json::Value::as_str) {
+        None | Some(Some("message")) => o.get("content").map_or(Ok(()), |c| check_content(provider, c, 0)),
+        Some(Some("function_call")) => Ok(()),
+        Some(Some("function_call_output")) => o.get("output").map_or(Ok(()), |c| check_content(provider, c, 0)),
+        _ => Err("bad_input_item"),
     }
 }
 
@@ -513,9 +536,10 @@ fn check_block(provider: &str, block: &serde_json::Value, depth: usize) -> Resul
 /// des outils **client** (`function` chez les API compatibles OpenAI, sans `type` ou `custom` chez Anthropic) ;
 /// aucun outil serveur du fournisseur (recherche web, `web_fetch`, exécution de code, grounding Gemini, connecteurs
 /// Mistral, MCP…) ni `container`/`mcp_servers`/`service_tier`/`speed`/`inference_geo`/`extra_body`. Plafonne
-/// `max_tokens` (et `max_completion_tokens`) à `max_output` (0 = pas de plafond configuré). Clés dupliquées : refus,
-/// à toute profondeur. Contenus de `messages[]` (et `system` chez Anthropic) en liste blanche, jamais désignés par
-/// URL (L20 SR2, [`check_content`]).
+/// `max_tokens` (et `max_completion_tokens`, `max_output_tokens`) à `max_output` (0 = pas de plafond configuré). Clés
+/// dupliquées : refus, à toute profondeur. Contenus de `messages[]` (et `system` chez Anthropic) en liste blanche,
+/// jamais désignés par URL (L20 SR2, [`check_content`]). API Responses : `input[]` contrôlé élément par élément
+/// ([`check_input_item`]), `instructions` en texte, `store` absent ou `false`.
 ///
 /// # Errors
 /// `Err(raison)` : motif court (jamais le contenu du corps) quand le corps est refusé.
@@ -544,7 +568,10 @@ pub fn check_body(provider: &str, body: &[u8], max_output: u64) -> Result<(), &'
             }
         }
     }
-    for key in ["max_tokens", "max_completion_tokens"] {
+    if get("store").is_some_and(|v| v != &serde_json::Value::Bool(false)) {
+        return Err("store_forbidden");
+    }
+    for key in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
         if let Some(v) = get(key) {
             let Some(n) = v.as_u64() else { return Err("bad_max_tokens") };
             if max_output > 0 && n > max_output {
@@ -563,6 +590,16 @@ pub fn check_body(provider: &str, body: &[u8], max_output: u64) -> Result<(), &'
     }
     if let Some(system) = full.get("system") {
         check_content(provider, system, 0)?;
+    }
+    if let Some(instructions) = full.get("instructions")
+        && !instructions.is_string()
+    {
+        return Err("bad_instructions");
+    }
+    match full.get("input") {
+        None | Some(serde_json::Value::String(_)) => {}
+        Some(serde_json::Value::Array(items)) => items.iter().try_for_each(|i| check_input_item(provider, i))?,
+        Some(_) => return Err("bad_input"),
     }
     Ok(())
 }
@@ -859,7 +896,8 @@ impl Meter {
                 _ => return,
             }
             self.usage = Some(self.anthropic.0.saturating_add(self.anthropic.1));
-        } else if let Some(t) = usage_tokens(&v) {
+        } else if let Some(t) = usage_tokens(&v).or_else(|| v.get("response").and_then(usage_tokens)) {
+            // `response.usage` : évènement `response.completed` de l'API Responses.
             self.usage = Some(self.usage.map_or(t, |u| u.max(t)));
         }
     }
@@ -1262,12 +1300,65 @@ mod tests {
     }
 
     #[test]
+    fn api_responses_openai() {
+        assert!(allowed_request("openai", &Method::POST, "/responses"));
+        for p in ["mistral", "gemini", "custom", "gateway", "anthropic"] {
+            assert!(!allowed_request(p, &Method::POST, "/responses"), "{p}");
+        }
+        assert!(!allowed_request("openai", &Method::GET, "/responses"));
+        let ok = r#"{"model":"gpt-6-luna","instructions":"sys","store":false,"max_output_tokens":100,
+            "reasoning":{"effort":"high"},"tools":[{"type":"function","name":"f","parameters":{}}],
+            "input":[{"role":"user","content":"a"},{"role":"assistant","content":"b"},
+            {"role":"user","content":[{"type":"input_text","text":"x"},{"type":"input_image","image_url":"data:image/png;base64,AA"}]},
+            {"type":"function_call","call_id":"c","name":"f","arguments":"{}"},
+            {"type":"function_call_output","call_id":"c","output":"r"}]}"#;
+        assert_eq!(check_body("openai", ok.as_bytes(), 100), Ok(()));
+        let refus = |body: &str| check_body("openai", body.as_bytes(), 100);
+        assert_eq!(refus(r#"{"model":"m","max_output_tokens":101}"#), Err("max_tokens_too_high"));
+        assert_eq!(refus(r#"{"model":"m","store":true}"#), Err("store_forbidden"));
+        assert_eq!(refus(r#"{"model":"m","previous_response_id":"resp_1"}"#), Err("forbidden_field"));
+        assert_eq!(refus(r#"{"model":"m","conversation":"conv_1"}"#), Err("forbidden_field"));
+        assert_eq!(refus(r#"{"model":"m","prompt":{"id":"pmpt_1"}}"#), Err("forbidden_field"));
+        assert_eq!(refus(r#"{"model":"m","background":true}"#), Err("forbidden_field"));
+        assert_eq!(refus(r#"{"model":"m","instructions":[]}"#), Err("bad_instructions"));
+        assert_eq!(refus(r#"{"model":"m","input":{}}"#), Err("bad_input"));
+        assert_eq!(refus(r#"{"model":"m","tools":[{"type":"web_search"}]}"#), Err("server_tool"));
+        assert_eq!(refus(r#"{"model":"m","input":[{"type":"item_reference","id":"msg_1"}]}"#), Err("bad_input_item"));
+        assert_eq!(refus(r#"{"model":"m","input":[{"type":"web_search_call"}]}"#), Err("bad_input_item"));
+        for block in [
+            r#"{"type":"input_image","image_url":"https://evil.example/a.png"}"#,
+            r#"{"type":"input_image","file_id":"file_1"}"#,
+            r#"{"type":"input_file","file_url":"https://evil.example/a.pdf"}"#,
+        ] {
+            let body = format!(r#"{{"model":"m","input":[{{"role":"user","content":[{block}]}}]}}"#);
+            assert_eq!(refus(&body), Err("url_content"), "{block}");
+        }
+        let body = r#"{"model":"m","input":[{"type":"function_call_output","call_id":"c","output":[{"type":"input_file","file_url":"https://e.example"}]}]}"#;
+        assert_eq!(refus(body), Err("url_content"));
+        // Chat Completions n'accepte pas les blocs de l'API Responses chez Anthropic.
+        assert_eq!(
+            check_body(
+                "anthropic",
+                br#"{"model":"m","messages":[{"role":"user","content":[{"type":"input_text","text":"x"}]}]}"#,
+                0
+            ),
+            Err("url_content")
+        );
+    }
+
+    #[test]
     fn lecture_de_usage() {
         let v: serde_json::Value = serde_json::from_str(r#"{"usage":{"total_tokens":42}}"#).unwrap();
         assert_eq!(usage_tokens(&v), Some(42));
         let v: serde_json::Value =
             serde_json::from_str(r#"{"usage":{"prompt_tokens":10,"completion_tokens":5}}"#).unwrap();
         assert_eq!(usage_tokens(&v), Some(15));
+        // `response.completed` de l'API Responses : `usage` sous `response`, lu par `Meter::scan_line`.
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"type":"response.completed","response":{"usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":4},"output_tokens":5,"total_tokens":15}}}"#,
+        )
+        .unwrap();
+        assert_eq!(v.get("response").and_then(usage_tokens), Some(15));
         assert_eq!(usage_tokens(&serde_json::json!({})), None);
     }
 }

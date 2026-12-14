@@ -78,7 +78,7 @@ async fn tour_simple() {
         req["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
     assert!(tools.contains(&"create_task") && tools.contains(&"search_messages") && tools.contains(&"ask_question"));
     assert!(!tools.contains(&"create_file") && !tools.contains(&"read_documentation"), "{tools:?}");
-    assert_eq!(req["max_completion_tokens"], 4096);
+    assert_eq!(req["max_tokens"], 4096);
 
     // Évènements : running, deltas chiffrés (ws:text:<epoch>:<seq>), usage, idle ; seq croissant.
     let ev = peer.events();
@@ -1250,7 +1250,6 @@ async fn flux_coupe_reessaye_pour_tous_les_fournisseurs() {
     let role = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n".to_owned();
     let partial = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Bon\"}}]}\n\n".to_owned();
     for (provider, model) in [
-        (LlmProvider::Openai, "gpt-test"),
         (LlmProvider::Custom, "llama3"),
         (LlmProvider::Mistral, "mistral-small-latest"),
         (LlmProvider::Gemini, "gemini-2.5-flash"),

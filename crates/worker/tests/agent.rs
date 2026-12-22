@@ -709,6 +709,49 @@ async fn outil_e2ee_create_thread_enveloppe_rt1_et_entree() {
     }
 }
 
+/// E2EE v5 (P1, D19 + D5) : un membre à clé ML-KEM-1024 reçoit un scellé `pq1` lié à
+/// `thread:<id>` et à la version 1 ; l'identifiant du salon est un UUID v4 tiré par le runtime.
+#[tokio::test]
+async fn create_thread_membre_ml_kem_scelle_pq1() {
+    let seed = [0x5a; 64];
+    let kem = synco_e2ee::pq::kem_public_key_from_seed(&seed).unwrap();
+    let api = FakeApi::new();
+    let llm = FakeLlm::start();
+    api.with(|st| {
+        st.members = json!([
+            { "userId": USER, "publicKey": rsa_fixture()["publicJwk"].to_string() },
+            { "userId": MEMBER, "publicKey": kem },
+        ]);
+    });
+    api.deposit_message(M1, "Crée Projets");
+    llm.push(Script::ok(sse_tool(
+        "call_t",
+        "create_thread",
+        &json!({ "threads": [{ "name": "Projets", "type": "text" }] }),
+        (10, 3),
+    )));
+    llm.push(Script::ok(sse_text(&["Fait."], (10, 3))));
+    let mut ini = init(1);
+    ini.tool_policy = policy(&[("create_thread", ToolPolicy::Auto)]);
+    let (peer, _t) = spawn_worker(&api, &llm, ini, default_keys(false));
+    assert_eq!(peer.wait_done().await, DoneReason::Idle);
+    let created = api.with(|st| st.threads_created.clone());
+    assert_eq!(created.len(), 1);
+    let tid = created[0]["id"].as_str().unwrap();
+    assert!(runtime_protocol::ids::is_uuid(tid) && tid.as_bytes()[14] == b'4', "{tid}");
+    let keys = created[0]["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    let rsa_sealed = synco_e2ee::encoding::from_b64(keys[0]["encryptedKey"].as_str().unwrap()).unwrap();
+    let raw = rsa_private().decrypt(rsa::Oaep::<rsa::sha2::Sha256>::new(), &rsa_sealed).unwrap();
+    let pq_sealed = keys[1]["encryptedKey"].as_str().unwrap();
+    assert!(pq_sealed.starts_with("pq1:"));
+    let ctx = format!("thread:{tid}");
+    let opened = synco_e2ee::pq::open_with_seed(pq_sealed, &seed, &ctx, 1).unwrap();
+    assert_eq!(opened.as_slice(), raw.as_slice(), "même clé de salon pour les deux générations");
+    assert!(synco_e2ee::pq::open_with_seed(pq_sealed, &seed, &ctx, 2).is_err(), "version liée");
+    assert!(synco_e2ee::pq::open_with_seed(pq_sealed, &seed, "thread:autre", 1).is_err(), "salon lié");
+}
+
 /// Le fixture croisé (relu par le TS de synco_app) reste lisible par le worker lui-même.
 #[test]
 fn fixture_croise_relu_par_le_worker() {

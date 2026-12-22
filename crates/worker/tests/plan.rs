@@ -430,7 +430,9 @@ async fn mode_autonome_thread_create_par_le_runtime() {
     });
     let r = plan_result(&api);
     assert_eq!(state_of(&r, 1), "done");
-    assert!(r["actions"][0]["output"]["id"].as_str().unwrap().starts_with("cm3threadnew"));
+    // D19 : identifiant tiré par le runtime (UUID v4 minuscule), repris tel quel par l'API.
+    let tid = r["actions"][0]["output"]["id"].as_str().unwrap();
+    assert!(runtime_protocol::ids::is_uuid(tid) && tid.as_bytes()[14] == b'4', "{tid}");
 
     // Autonome mais `create_thread` en `auto` : hors plan, l'outil reste appelé directement.
     let api = FakeApi::new();

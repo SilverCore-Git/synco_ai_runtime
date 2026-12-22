@@ -627,9 +627,13 @@ async fn add_members(p: &Planned<'_>) -> Exec {
         let public = list
             .iter()
             .find(|m| m.get("userId").and_then(Value::as_str) == Some(u))
-            .and_then(|m| super::threads::rsa_public_from_jwk(m.get("publicKey")?));
+            .and_then(|m| super::threads::member_key_from_jwk(m.get("publicKey")?));
         // Membre sans clé exploitable : rien n'est écrit (12 §4.2 `member_without_key`, abandon sans envoi).
-        let Some(sealed) = public.and_then(|k| super::threads::seal_for_member(&k, &key)) else {
+        // Scellé `pq1` lié à la clé du salon et à sa version pour un membre v5 (D5).
+        let seal_ctx = synco_e2ee::keys::thread_context(thread);
+        let Some(sealed) =
+            public.and_then(|k| super::threads::seal_for_member(&k, &key, &seal_ctx, u64::from(key_version)))
+        else {
             return Exec::Failed("key_unavailable".into());
         };
         members.push(json!({ "userId": u, "encryptedKey": sealed }));

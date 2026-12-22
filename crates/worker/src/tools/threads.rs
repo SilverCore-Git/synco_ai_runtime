@@ -4,10 +4,11 @@
 //! Pour chaque salon demandé :
 //!
 //! 1. clé de salon tirée (AES-256) ;
-//! 2. scellée en RSA-OAEP-SHA256 pour chaque destinataire (`encryptThreadKeyForMember`), avec les
-//!    clés publiques de `GET /e2ee/members/keys` ;
-//! 3. `POST /e2ee/threads` (champs de `createThreadSchema` + `spaceId?` + `leaseEpoch`, sans
-//!    `commitment` ni `signature`) → id du salon ;
+//! 2. identifiant du salon tiré ici (UUID v4, E2EE v5 D19), puis clé scellée pour chaque
+//!    destinataire selon sa clé publique (`GET /e2ee/members/keys`) : RSA-OAEP-SHA256
+//!    (`encryptThreadKeyForMember`) ou `pq1` ML-KEM-1024 lié à `thread:<id>`, version 1 (D5) ;
+//! 3. `POST /e2ee/threads` (champs de `createThreadSchema`, `id` compris, + `spaceId?` +
+//!    `leaseEpoch`, sans `commitment` ni `signature`) → le salon porte l'identifiant tiré ;
 //! 4. trame `created_key` au superviseur (seul détenteur de `csk` et `DK`) → engagement, signature
 //!    `rt1` et entrée chiffrée ;
 //! 5. `POST /e2ee/threads/:threadId/key-envelope` ;
@@ -34,6 +35,7 @@ use rsa::{BoxedUint, Oaep, PublicKey};
 use runtime_protocol::pipe::HttpMethod;
 use serde_json::{Value, json};
 use synco_e2ee::encoding::{b64, from_b64u};
+use synco_e2ee::pq::{EncryptionKeyKind, canonical_encryption_key, encryption_key_kind, seal_to};
 use synco_e2ee::{OsRandom, RandomSource, SymmetricKey};
 
 use super::{Outcome, ToolCtx, error};
@@ -98,9 +100,45 @@ pub fn rsa_public_from_jwk(jwk: &Value) -> Option<PublicKey> {
     .ok()
 }
 
-/// `encryptThreadKeyForMember` : RSA-OAEP-SHA256 de la clé brute, `b64`.
-pub fn seal_for_member(public: &PublicKey, key: &SymmetricKey) -> Option<String> {
-    public.encrypt(&mut SysRng, Oaep::<Sha256>::new(), key.as_bytes()).ok().map(|c| b64(&c))
+/// Clé publique de chiffrement d'un membre : RSA (comptes v4 et antérieurs) ou ML-KEM-1024 (v5).
+#[derive(Debug, Clone)]
+pub enum MemberKey {
+    /// RSA-OAEP, au moins [`MIN_RSA_BITS`].
+    Rsa(PublicKey),
+    /// ML-KEM-1024, forme canonique `{"alg","kty","pub"}`.
+    MlKem(String),
+}
+
+/// Clé de chiffrement d'un membre depuis son JWK (chaîne JSON ou objet) ; `None` si illisible.
+pub fn member_key_from_jwk(jwk: &Value) -> Option<MemberKey> {
+    if let Some(rsa) = rsa_public_from_jwk(jwk) {
+        return Some(MemberKey::Rsa(rsa));
+    }
+    let text = match jwk {
+        Value::String(s) => s.clone(),
+        Value::Object(_) => jwk.to_string(),
+        _ => return None,
+    };
+    (encryption_key_kind(&text).ok()? == EncryptionKeyKind::MlKem1024)
+        .then(|| canonical_encryption_key(&text).ok().map(MemberKey::MlKem))
+        .flatten()
+}
+
+/// `encryptThreadKeyForMember` : RSA-OAEP-SHA256 de la clé brute (`b64`), ou scellé `pq1` lié au
+/// contexte et à la version (spéc §5, D5) pour un membre v5. `None` si le scellé échoue (clé
+/// ML-KEM refusée au contrôle de modulus, par exemple).
+pub fn seal_for_member(public: &MemberKey, key: &SymmetricKey, ctx: &str, version: u64) -> Option<String> {
+    match public {
+        MemberKey::Rsa(rsa) => rsa.encrypt(&mut SysRng, Oaep::<Sha256>::new(), key.as_bytes()).ok().map(|c| b64(&c)),
+        MemberKey::MlKem(jwk) => seal_to(jwk, key.as_bytes(), ctx, version, &mut OsRandom).ok(),
+    }
+}
+
+/// Identifiant de salon tiré par le runtime (UUID v4 en minuscules, D19).
+fn new_thread_id() -> Option<String> {
+    let mut b = [0u8; 16];
+    OsRandom.fill(&mut b).ok()?;
+    Some(runtime_protocol::ids::uuid_v4_from_bytes(b))
 }
 
 fn unknown_with(created: Vec<Value>) -> Outcome {
@@ -139,7 +177,7 @@ fn api_failure(r: &crate::api::ApiResponse) -> Outcome {
 }
 
 /// Membres à la clé lisible, et nombre d'écartés.
-type Directory = (Vec<(String, PublicKey)>, usize);
+type Directory = (Vec<(String, MemberKey)>, usize);
 
 /// Annuaire des destinataires possibles d'une cible : membres de l'org (accueil) ou de l'espace
 /// (`?spaceId=`, Q23). Réponse déjà passée par le contrôle d'épinglage du superviseur
@@ -163,12 +201,12 @@ async fn directory(ctx: &ToolCtx<'_>, space: Option<&str>) -> Result<Directory, 
         return Err(api_failure(&members));
     }
     let list = members.body.get("members").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    let usable: Vec<(String, PublicKey)> = list
+    let usable: Vec<(String, MemberKey)> = list
         .iter()
         .filter_map(|m| {
             let id = m.get("userId")?.as_str()?;
             runtime_protocol::ids::is_identifier(id).then_some(())?;
-            Some((id.to_owned(), rsa_public_from_jwk(m.get("publicKey")?)?))
+            Some((id.to_owned(), member_key_from_jwk(m.get("publicKey")?)?))
         })
         .collect();
     // Membres écartés (clé illisible ou trop courte) : signalés au modèle, jamais en silence.
@@ -230,8 +268,10 @@ pub async fn run(ctx: &ToolCtx<'_>, args: &Value) -> Outcome {
         let Some((members, skipped_here)) = directories.get(&space) else { return error("tool_failed") };
         skipped = skipped.saturating_add(*skipped_here);
         let Ok(key) = SymmetricKey::generate(&mut OsRandom) else { return error("tool_failed") };
+        let Some(new_id) = new_thread_id() else { return error("tool_failed") };
+        let seal_ctx = synco_e2ee::keys::thread_context(&new_id);
         // Accueil : tous les membres de l'org ; espace : ses membres (l'API ne rend que ceux-là).
-        let recipients: Vec<&(String, PublicKey)> = members.iter().collect();
+        let recipients: Vec<&(String, MemberKey)> = members.iter().collect();
         if recipients.len() > MAX_RECIPIENTS {
             // Corps du canal ≤ 256 Kio (04 §4.3) : erreur explicite plutôt qu'un écartement.
             return Outcome::Failed(
@@ -240,7 +280,7 @@ pub async fn run(ctx: &ToolCtx<'_>, args: &Value) -> Outcome {
         }
         let mut keys = Vec::new();
         for (id, public) in recipients {
-            match seal_for_member(public, &key) {
+            match seal_for_member(public, &key, &seal_ctx, 1) {
                 Some(enc) => keys.push(json!({ "userId": id, "encryptedKey": enc })),
                 None => continue,
             }
@@ -248,7 +288,7 @@ pub async fn run(ctx: &ToolCtx<'_>, args: &Value) -> Outcome {
         if keys.is_empty() {
             return error("no_recipient_key");
         }
-        let mut body = json!({ "name": name, "type": kind, "index": 0, "keys": keys, "leaseEpoch": ctx.lease_epoch });
+        let mut body = json!({ "id": new_id, "name": name, "type": kind, "index": 0, "keys": keys, "leaseEpoch": ctx.lease_epoch });
         if let Some(s) = space {
             crate::json_set(&mut body, "spaceId", json!(s));
         }
@@ -279,9 +319,8 @@ pub async fn run(ctx: &ToolCtx<'_>, args: &Value) -> Outcome {
                 Outcome::Failed(failure(r.code().unwrap_or("tool_failed"), Some(&created)))
             };
         }
-        let Some(thread_id) =
-            r.body.get("id").and_then(Value::as_str).filter(|i| runtime_protocol::ids::is_identifier(i))
-        else {
+        // Le salon doit porter l'identifiant tiré : les scellés `pq1` y sont liés.
+        let Some(thread_id) = r.body.get("id").and_then(Value::as_str).filter(|i| *i == new_id) else {
             // Créé (2xx) mais sans identifiant lisible : issue inconnue.
             return unknown_with(created);
         };

@@ -395,7 +395,8 @@ impl FakeApi {
                         if !p.ready(&a) || a.executor != "agent" {
                             return err(409, "plan_phase_mismatch");
                         }
-                        let id = format!("cm3threadnew{n:013}");
+                        // D19 : l'API garde l'identifiant tiré par le client (UUID minuscule) s'il est fourni.
+                        let id = json["id"].as_str().map_or_else(|| format!("cm3threadnew{n:013}"), str::to_owned);
                         let action = &mut p.actions[usize::try_from(n - 1).unwrap()];
                         action.state = "done".into();
                         action.output = Some(json!({ "id": id, "spaceId": json.get("spaceId") }));
@@ -404,7 +405,8 @@ impl FakeApi {
                         st.threads_created.push(json.clone());
                         return (201, json!({ "id": id, "name": json["name"], "type": json["type"], "workspaceId": json.get("spaceId") }));
                     }
-                    let id = format!("cm3threadnew{n:013}");
+                    // D19 : l'API garde l'identifiant tiré par le client (UUID minuscule) s'il est fourni.
+                        let id = json["id"].as_str().map_or_else(|| format!("cm3threadnew{n:013}"), str::to_owned);
                     st.threads_created.push(json.clone());
                     (201, json!({ "id": id, "name": json["name"], "type": json["type"], "workspaceId": json.get("spaceId") }))
                 })

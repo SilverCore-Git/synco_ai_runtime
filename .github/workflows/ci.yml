@@ -31,6 +31,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Les tests du bac à sable qui exigent des espaces de noms / cgroups délégués sont #[ignore]
       # (sandbox-host.sh sur un hôte réel) ; le reste tourne ici, y compris le bac à sable de repli.
+      # Vecteurs NIST ACVP (ML-KEM-1024, ML-DSA-44/87) figés par SHA-256, rejoués par tests/pq_acvp.rs.
+      - name: Vecteurs ACVP (E2EE v5)
+        run: node scripts/fetch-acvp.mjs
       - name: Tests
         run: cargo test --workspace --locked
 

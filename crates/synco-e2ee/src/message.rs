@@ -33,8 +33,11 @@ pub const RT1_AUTHOR_PREFIX: &str = "rt1:";
 pub const TD_PREFIX: &str = "td1:";
 /// Mentions au plus par message de l'agent (borne de l'outil `send_message`, alignée sur l'app : 10).
 pub const MAX_MENTIONS: usize = 10;
-/// Longueur maximale d'un segment `td` (borne de l'API avant tout décodage).
-pub const MAX_TD_LENGTH: usize = 2_048;
+/// Longueur maximale d'un segment `td` (borne de l'API avant tout décodage) : quelques centaines
+/// d'octets de déclaration et une signature ML-DSA-87 de 6 170 caractères (E2EE v5, D29).
+pub const MAX_TD_LENGTH: usize = 8_192;
+/// Longueurs de signature d'une déclaration : ECDSA P-256 P1363 (64), ML-DSA-87 (4 627, identité v5).
+const TD_SIGNATURE_LENGTHS: [usize; 2] = [64, 4_627];
 
 const HEX_LOWER: &[u8] = b"0123456789abcdef";
 
@@ -404,7 +407,7 @@ pub struct ParsedTd {
     pub declaration: TextDeclaration,
     /// `utf8(JCS(déclaration))`, tel que signé.
     pub canonical: String,
-    /// Signature P1363 (64 octets).
+    /// Signature : ECDSA P1363 (64 octets) ou ML-DSA-87 (4 627 octets).
     pub signature: Vec<u8>,
 }
 
@@ -478,7 +481,7 @@ pub fn declaration_signed_bytes(d: &TextDeclaration) -> Result<String> {
 }
 
 /// Lit un segment `td1:` : `b64u` stricts, JSON dont la sérialisation JCS redonne les mêmes octets, forme
-/// de la déclaration, signature de 64 octets ; `None` sinon.
+/// de la déclaration, signature de 64 ou 4 627 octets ; `None` sinon.
 #[must_use]
 pub fn parse_td(td: &str) -> Option<ParsedTd> {
     if td.len() > MAX_TD_LENGTH || !is_td_segment(td) {
@@ -486,7 +489,7 @@ pub fn parse_td(td: &str) -> Option<ParsedTd> {
     }
     let (body, sig) = td.strip_prefix(TD_PREFIX)?.split_once(':')?;
     let bytes = from_b64u(body).ok()?;
-    let signature = from_b64u(sig).ok().filter(|s| s.len() == 64)?;
+    let signature = from_b64u(sig).ok().filter(|s| TD_SIGNATURE_LENGTHS.contains(&s.len()))?;
     // `b64u` canonique (aucun bit de fin parasite) : la réécriture redonne le même texte.
     if b64u(&bytes) != body || b64u(&signature) != sig {
         return None;
@@ -503,7 +506,7 @@ pub fn parse_td(td: &str) -> Option<ParsedTd> {
 /// Segment `td1:` d'une déclaration et de sa signature (P1363) ; sert aux tests et aux vecteurs : seule
 /// l'app signe une déclaration, avec la clé d'identité de l'utilisateur.
 pub fn format_td(d: &TextDeclaration, signature: &[u8]) -> Result<String> {
-    if signature.len() != 64 {
+    if !TD_SIGNATURE_LENGTHS.contains(&signature.len()) {
         return Err(Error::InvalidInput);
     }
     Ok(format!("{TD_PREFIX}{}:{}", b64u(jcs(&declaration_value(d))?.as_bytes()), b64u(signature)))

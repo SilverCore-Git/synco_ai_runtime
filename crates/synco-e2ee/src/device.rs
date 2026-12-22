@@ -1,5 +1,5 @@
 //! Appareil E2EE v4 : enveloppe d'AK vers la clé ECDH d'un appareil et certificat d'appareil
-//! (`e2eeV4.ts:149-185`, `:423-457`).
+//! (`e2eeV4.ts:149-185`, `:423-457`). E2EE v5 : enveloppe `pq1` vers une clé ML-KEM-1024 (D15, D30).
 //!
 //! Ces formats gardent l'ordre JSON historique `{"kty","crv","x","y"}` de `canonicalJwk`
 //! (docs/plan/00-vue-ensemble.md §3.1, piège L01). L'ouverture d'une enveloppe sert aux tests de
@@ -75,6 +75,35 @@ pub fn seal_device_envelope(
     let key = envelope_key(&shared, user_id, device_id, device_public, &eph_public)?;
     let blob = primitives::seal(&key, envelope_aad(user_id, device_id).as_bytes(), ak.as_bytes(), rng)?;
     Ok(format!("{}.{}", b64(eph_public.to_legacy_json().as_bytes()), b64(&blob)))
+}
+
+/// Contexte du scellé `pq1` de l'enveloppe d'AK d'un appareil v5 (D15, D30) ; version `0`.
+#[must_use]
+pub fn device_envelope_context(user_id: &str, device_id: &str) -> String {
+    format!("device:{user_id}:{device_id}")
+}
+
+/// Ouvre l'enveloppe d'AK d'un appareil v5 : scellé `pq1` vers sa clé ML-KEM-1024, lié à
+/// `device:<userId>:<deviceId>` en version `0`. Toute erreur donne [`Error::EnvelopeUnusable`].
+pub fn open_device_envelope_pq(seed: &[u8], envelope: &str, user_id: &str, device_id: &str) -> Result<AccountKey> {
+    let ak = crate::pq::open_with_seed(envelope, seed, &device_envelope_context(user_id, device_id), 0)
+        .map_err(|_| Error::EnvelopeUnusable)?;
+    AccountKey::from_slice(&ak).map_err(|_| Error::EnvelopeUnusable)
+}
+
+/// Enveloppe AK vers la clé ML-KEM-1024 d'un appareil v5 (`pq1`).
+///
+/// Réservé aux vecteurs de compatibilité (fonctionnalité `legacy-seal`) : le runtime ne scelle
+/// jamais AK.
+#[cfg(feature = "legacy-seal")]
+pub fn seal_device_envelope_pq(
+    device_public_jwk: &str,
+    ak: &AccountKey,
+    user_id: &str,
+    device_id: &str,
+    rng: &mut impl crate::RandomSource,
+) -> Result<String> {
+    crate::pq::seal_to(device_public_jwk, ak.as_bytes(), &device_envelope_context(user_id, device_id), 0, rng)
 }
 
 /// Octets signés d'un certificat d'appareil (`deviceCertBytes`).

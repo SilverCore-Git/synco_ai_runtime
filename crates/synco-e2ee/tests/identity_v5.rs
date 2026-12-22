@@ -225,3 +225,21 @@ fn declaration_td1_a_signature_ml_dsa_87() {
     ));
     assert!(format_td(&d, &[0u8; 100]).is_err(), "longueur de signature inconnue");
 }
+
+#[test]
+fn enveloppe_d_appareil_pq1() {
+    use synco_e2ee::device::{device_envelope_context, open_device_envelope_pq};
+    let seed = [0x6b; 64];
+    let device = kem_public_key_from_seed(&seed).unwrap();
+    let ak = [0x2a; 32];
+    assert_eq!(device_envelope_context(USER, "dev1"), format!("device:{USER}:dev1"));
+    let env = synco_e2ee::pq::seal_to(&device, &ak, &device_envelope_context(USER, "dev1"), 0, &mut OsRandom).unwrap();
+    assert!(env.starts_with("pq1:"));
+    let opened = open_device_envelope_pq(&seed, &env, USER, "dev1").unwrap();
+    assert_eq!(opened.as_bytes(), &ak);
+    // Lié à l'utilisateur et à l'appareil ; autre graine refusée ; ancienne forme ECDH refusée.
+    for (s, u, d) in [(&seed, USER, "dev2"), (&seed, "autre", "dev1"), (&[0x6c; 64], USER, "dev1")] {
+        assert_eq!(open_device_envelope_pq(s, &env, u, d).unwrap_err(), synco_e2ee::Error::EnvelopeUnusable, "{u} {d}");
+    }
+    assert!(open_device_envelope_pq(&seed, "eph.blob", USER, "dev1").is_err());
+}

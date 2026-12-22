@@ -2094,3 +2094,21 @@ Branche `syncoai/L20-cloture` (runtime, API, app). Fiches : `synco_api/audits/sy
   `thinking` (Mistral) compris : seuls texte, raisonnement, outils client et contenus inclus (`base64`, `data:`)
   passent, chez tous les fournisseurs. Tests : `contenus_par_url_refuses_par_fournisseur` (unitaire, cinq fournisseurs)
   et `tests/proxy.rs` `contenus_par_url_refuses_sans_appel` (faux fournisseur jamais appelé) ; échouent sans le contrôle.
+
+### E2EE v5, P0 (fondations post-quantiques de synco-e2ee) — 2026-12-22
+
+Branche `feat/pq-ml-kem` (runtime, app, API). Spécification hors dépôts : `.claude/specs/synco_pq_scellement_ml-kem.md`
+(décisions D1 à D25), plan `synco_e2ee_v5_plan.md`.
+
+- **Module `pq`** : scellé ML-KEM-1024 `pq1` (HKDF-SHA-256, AES-256-GCM, AAD `synco-pq-seal-v1|<contexte>|v<version>`),
+  clés publiques AKP canoniques (RFC 9964), vérification et signature ML-DSA-87 / ML-DSA-44 (« hedged », contexte FIPS
+  204 = domaine `synco-e5-…` obligatoire). Code d'erreur `pq_seal_unusable`. Rien n'est branché sur le runtime.
+- **Dépendances ajoutées** (épinglées, dates crates.io relevées le 2026-12-22) : `ml-kem` 0.3.8 (2026-12-12), `ml-dsa`
+  0.1.3 (2026-12-09), sans fonctionnalité par défaut. Transitives : module-lattice 0.2.7 (2026-12-12), keccak 0.2.3
+  (2026-12-10 ; la 0.2.4 du 2026-12-16 est écartée par la règle des 7 jours), cpufeatures 0.3.1 → 0.3.2 (2026-12-09,
+  exigée par keccak), sha3 0.12.0 et shake 0.1.0 (2026-05-15), sponge-cursor 0.1.0 (2026-05-08), kem 0.3.0
+  (2026-04-03). Aucune des deux crates n'a d'audit indépendant (D23) : elles entrent dans l'audit externe d'avant P2.
+- **Tests** : `pq_v5.rs` (unitaires), `pq_acvp.rs` (260 vecteurs NIST ACVP, fichiers figés par
+  `tests/vectors/acvp.lock.json`, téléchargés par `scripts/fetch-acvp.mjs`, étape CI ajoutée), `pq_cross.rs`
+  (`pq-v5.json` de l'app : mêmes scellés et mêmes signatures à l'octet pour le même aléa) ; sens inverse
+  `examples/emit_pq_vectors.rs` → `pq-from-rust.json`, rejoué par l'app et l'API.

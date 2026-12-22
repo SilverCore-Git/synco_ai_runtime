@@ -37,7 +37,9 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use synco_e2ee::encoding::{b64u, from_b64u, hex};
-use synco_e2ee::identity::{IdentityTransition, ec_canonical_json, identity_chain_path, rsa_canonical_json};
+use synco_e2ee::identity::{IdentityTransition, identity_chain_path, rsa_canonical_json};
+use synco_e2ee::identity_key::IdentitySignKey;
+use synco_e2ee::pq::{EncryptionKeyKind, canonical_encryption_key, encryption_key_kind};
 use synco_e2ee::primitives::sha256;
 
 use crate::error::{Error, Result};
@@ -141,10 +143,18 @@ fn bit_len(magnitude: &[u8]) -> usize {
 }
 
 impl MemberKey {
-    /// Empreintes d'un JWK RSA (chaîne JSON). `None` : illisible, ou taille hors de 2048..=8192
-    /// bits, ou exposant impossible (pair, ≤ 1, > 64 bits) — le worker écarte ces membres lui-même.
+    /// Empreintes d'un JWK RSA ou ML-KEM-1024 (chaîne JSON). `None` : illisible, ou (RSA) taille
+    /// hors de 2048..=8192 bits, ou exposant impossible (pair, ≤ 1, > 64 bits) — le worker écarte ces
+    /// membres lui-même.
+    ///
+    /// E2EE v5 (spéc §3.2) : pour une clé ML-KEM-1024, les deux empreintes valent `SHA-256` de la
+    /// forme canonique `{"alg","kty","pub"}` (celle de `computeKeyFingerprint` côté app).
     #[must_use]
     pub fn from_jwk_str(jwk: &str) -> Option<Self> {
+        if encryption_key_kind(jwk).ok()? == EncryptionKeyKind::MlKem1024 {
+            let digest = hex(&sha256(canonical_encryption_key(jwk).ok()?.as_bytes()));
+            return Some(Self { thumbprint: digest.to_uppercase(), fingerprint: digest });
+        }
         let canonical = rsa_canonical_json(jwk).ok()?;
         let value: Value = serde_json::from_str(&canonical).ok()?;
         let n = from_b64u(value.get("n")?.as_str()?).ok()?;
@@ -214,7 +224,11 @@ pub fn chain_vouches(
     pinned_rsa: &str,
     key: &MemberKey,
 ) -> bool {
-    let Ok(canon) = history.keys.iter().map(|k| ec_canonical_json(k)).collect::<core::result::Result<Vec<_>, _>>()
+    let Ok(canon) = history
+        .keys
+        .iter()
+        .map(|k| IdentitySignKey::from_jwk(k).map(|key| key.canonical().to_owned()))
+        .collect::<core::result::Result<Vec<_>, _>>()
     else {
         return false;
     };
@@ -956,6 +970,64 @@ mod tests {
         assert!(!s.rotate("o", "u1", &k3_rsa.fingerprint, &k3_rsa), "même clé");
         assert!(s.rotate("o", "u1", &k3_rsa.fingerprint, &k2_rsa), "clé jamais épinglée");
         assert!(!s.rotate("o", "u1", &k2_rsa.fingerprint, &k3_rsa), "R3 → R2 → R3 : R3 est précédente");
+    }
+
+    /// E2EE v5 : clé de membre ML-KEM-1024 ; empreintes = SHA-256 de la forme canonique AKP.
+    #[test]
+    fn empreintes_ml_kem() {
+        use synco_e2ee::pq::kem_public_key_from_seed;
+        let kem = kem_public_key_from_seed(&[3; 64]).unwrap();
+        let k = MemberKey::from_jwk_str(&kem).unwrap();
+        let digest = hex(&sha256(kem.as_bytes()));
+        assert_eq!(k.fingerprint, digest);
+        assert_eq!(k.thumbprint, digest.to_uppercase());
+        let v: Value = serde_json::from_str(&kem).unwrap();
+        let reordered = format!(r#"{{"pub":"{}","kty":"AKP","alg":"ML-KEM-1024"}}"#, v["pub"].as_str().unwrap());
+        assert_eq!(MemberKey::from_jwk_str(&reordered).unwrap(), k, "forme canonique");
+        assert_eq!(MemberKey::from_jwk(&v).unwrap(), k, "objet JSON");
+        assert_ne!(MemberKey::from_jwk_str(&kem_public_key_from_seed(&[4; 64]).unwrap()).unwrap(), k);
+        assert!(MemberKey::from_jwk_str(&kem.replace("ML-KEM-1024", "ML-KEM-768")).is_none());
+    }
+
+    /// E2EE v5 : rotation v4 → v5 (maillon ECDSA) puis v5 → v5 (maillon ML-DSA-87, domaine D29).
+    #[test]
+    fn rotation_vers_une_identite_v5() {
+        use synco_e2ee::encoding::b64;
+        use synco_e2ee::identity::identity_transition_bytes;
+        use synco_e2ee::identity_key::IdentityFamily;
+        use synco_e2ee::pq::{PqSignAlg, kem_public_key_from_seed, pq_sign, pq_sign_public_key_from_seed};
+        let k1 = EcSigningKey::generate(&mut OsRandom).unwrap();
+        let k1_pub = k1.public_key().unwrap().to_canonical();
+        let (s2, s3) = ([0x21u8; 32], [0x31u8; 32]);
+        let sign2 = pq_sign_public_key_from_seed(PqSignAlg::MlDsa87, &s2).unwrap();
+        let sign3 = pq_sign_public_key_from_seed(PqSignAlg::MlDsa87, &s3).unwrap();
+        let (kem2, kem3) =
+            (kem_public_key_from_seed(&[0x22; 64]).unwrap(), kem_public_key_from_seed(&[0x32; 64]).unwrap());
+        let bytes1 = identity_transition_bytes("u1", 0, &k1_pub, &kem2, &sign2);
+        let t1 = IdentityTransition {
+            seq: 0,
+            old_public_sign_key: k1_pub.clone(),
+            new_public_key: kem2.clone(),
+            new_public_sign_key: sign2.clone(),
+            signature: b64(&k1.sign(bytes1.as_bytes())),
+        };
+        let bytes2 = identity_transition_bytes("u1", 1, &sign2, &kem3, &sign3);
+        let sig2 =
+            |domain: &str| b64(&pq_sign(PqSignAlg::MlDsa87, &s2, bytes2.as_bytes(), domain, &mut OsRandom).unwrap());
+        let t2 = IdentityTransition {
+            seq: 1,
+            old_public_sign_key: sign2.clone(),
+            new_public_key: kem3.clone(),
+            new_public_sign_key: sign3,
+            signature: sig2(IdentityFamily::IdentityTransition.domain()),
+        };
+        let (m2, m3) = (MemberKey::from_jwk_str(&kem2).unwrap(), MemberKey::from_jwk_str(&kem3).unwrap());
+        let keys = [k1_pub];
+        let history = SignHistory { keys: &keys, bound_rsa: None };
+        assert!(chain_vouches("u1", &history, std::slice::from_ref(&t1), "épinglée", &m2), "v4 → v5");
+        assert!(chain_vouches("u1", &history, &[t1.clone(), t2.clone()], "épinglée", &m3), "v4 → v5 → v5");
+        let wrong = IdentityTransition { signature: sig2(IdentityFamily::KeyEnvelope.domain()), ..t2 };
+        assert!(!chain_vouches("u1", &history, &[t1, wrong], "épinglée", &m3), "domaine d'une autre famille");
     }
 
     #[test]

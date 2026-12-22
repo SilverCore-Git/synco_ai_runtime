@@ -20,3 +20,6 @@ dashboard.pass
 *.secret
 .env
 .env.*
+
+# Vecteurs NIST ACVP téléchargés (scripts/fetch-acvp.mjs)
+/crates/synco-e2ee/tests/vectors/acvp/

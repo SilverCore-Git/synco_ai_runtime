@@ -14,6 +14,7 @@
 //! | [`session`] | Champs `gcm1:` des conversations (AAD `session:message:champ`) |
 //! | [`delegation`] | Enveloppe de tête `srd1`, mandat v1 et v2, entrées `sre1` |
 //! | [`plan`] | Plan d'action : JCS, AAD, chiffrement sous `CK`, condensats, validation, graphe |
+//! | [`pq`] | E2EE v5 : scellé ML-KEM-1024 `pq1`, clés AKP, signatures ML-DSA-87 et ML-DSA-44 |
 //! | [`runtime_cert`] | Empreinte, code d'appairage, URL canonique, certificat, défi de possession |
 //!
 //! Principes : aucune entrée/sortie, aucun `async`, aucun état global ; l'aléa est injecté
@@ -37,6 +38,7 @@ pub mod identity;
 pub mod keys;
 pub mod message;
 pub mod plan;
+pub mod pq;
 pub mod primitives;
 pub mod rng;
 pub mod runtime_cert;

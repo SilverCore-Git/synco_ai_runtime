@@ -65,6 +65,8 @@ pub enum Error {
     /// Maillon de chaîne de clés `skc1` refusé : forme, version, contexte, clé ou longueur du clair
     /// (docs/plan/14 §3.2). Code interne, jamais transmis à l'API.
     ChainInvalid,
+    /// Scellé `pq1` (E2EE v5) illisible : préfixe, encodage, longueur, contexte ou tag GCM.
+    PqSealUnusable,
 }
 
 impl Error {
@@ -100,6 +102,7 @@ impl Error {
             Self::FileUnusable => "file_unusable",
             Self::FileSubstituted => "file_substituted",
             Self::ChainInvalid => "chain_invalid",
+            Self::PqSealUnusable => "pq_seal_unusable",
         }
     }
 }

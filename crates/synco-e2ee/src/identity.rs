@@ -11,9 +11,9 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::account::AccountKey;
-use crate::ec::EcPublicKey;
 use crate::encoding::{b64, from_b64};
 use crate::error::{Error, Result};
+use crate::identity_key::{Generation, IdentityFamily, IdentitySignKey, canonical_encryption_key_gen};
 use crate::primitives;
 
 /// Usage d'une clé privée d'identité.
@@ -86,22 +86,24 @@ pub fn seal_identity_key(
 pub struct IdentityTransition {
     /// Rang du maillon.
     pub seq: u64,
-    /// Clé de signature remplacée (JWK EC, chaîne JSON).
+    /// Clé de signature remplacée (JWK EC ou AKP ML-DSA-87, chaîne JSON).
     pub old_public_sign_key: String,
-    /// Nouvelle clé publique RSA (JWK, chaîne JSON).
+    /// Nouvelle clé publique de chiffrement (RSA ou ML-KEM-1024, chaîne JSON).
     pub new_public_key: String,
-    /// Nouvelle clé de signature (JWK EC, chaîne JSON).
+    /// Nouvelle clé de signature (EC ou ML-DSA-87, chaîne JSON).
     pub new_public_sign_key: String,
-    /// Signature `b64` P1363 par l'ancienne clé de signature.
+    /// Signature `b64` par l'ancienne clé : ECDSA P1363, ou ML-DSA-87 (domaine
+    /// `synco-e5-identity-transition`, D29).
     pub signature: String,
 }
 
-/// Identité traversée par la chaîne : JWK canoniques (`ecCanonical`, `rsaCanonical`).
+/// Identité traversée par la chaîne : formes canoniques (RSA `{"e","kty","n"}` ou ML-KEM
+/// `{"alg","kty","pub"}` ; EC `{"crv","kty","x","y"}` ou ML-DSA-87 `{"alg","kty","pub"}`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityKeys {
-    /// Clé publique RSA, `{"e","kty","n"}`.
+    /// Clé publique de chiffrement canonique.
     pub public_key: String,
-    /// Clé de signature, `{"crv","kty","x","y"}`.
+    /// Clé de signature canonique.
     pub public_sign_key: String,
 }
 
@@ -152,15 +154,22 @@ struct Link {
     new_sign: String,
 }
 
-/// `transitionSignedByOld` : maillon valide s'il est signé par la clé qu'il remplace.
+/// `transitionSignedByOld` : maillon valide s'il est signé par la clé qu'il remplace. E2EE v5 :
+/// la nouvelle paire est d'une seule génération, et une identité v5 ne redescend jamais en v4.
 fn transition_signed_by_old(user_id: &str, t: &IdentityTransition) -> Option<Link> {
-    let old_sign = ec_canonical_json(&t.old_public_sign_key).ok()?;
-    let new_pub = rsa_canonical_json(&t.new_public_key).ok()?;
-    let new_sign = ec_canonical_json(&t.new_public_sign_key).ok()?;
-    let key = EcPublicKey::from_jwk(&old_sign).ok()?;
+    let old = IdentitySignKey::from_jwk(&t.old_public_sign_key).ok()?;
+    let (new_pub, pub_gen) = canonical_encryption_key_gen(&t.new_public_key).ok()?;
+    let new = IdentitySignKey::from_jwk(&t.new_public_sign_key).ok()?;
+    if pub_gen != new.generation() || (old.generation() == Generation::V5 && new.generation() != Generation::V5) {
+        return None;
+    }
     let sig = from_b64(&t.signature).ok()?;
-    let bytes = identity_transition_bytes(user_id, t.seq, &old_sign, &new_pub, &new_sign);
-    key.verify(bytes.as_bytes(), &sig).then_some(Link { old_sign, new_pub, new_sign })
+    let bytes = identity_transition_bytes(user_id, t.seq, old.canonical(), &new_pub, new.canonical());
+    old.verify(IdentityFamily::IdentityTransition, bytes.as_bytes(), &sig).then(|| Link {
+        old_sign: old.canonical().to_owned(),
+        new_pub,
+        new_sign: new.canonical().to_owned(),
+    })
 }
 
 /// Suit la chaîne depuis la clé de signature **épinglée** (jamais depuis une valeur de l'API) et
@@ -172,7 +181,7 @@ pub fn identity_chain_path(
     pinned_public_sign_key: &str,
     chain: &[IdentityTransition],
 ) -> Result<Vec<IdentityKeys>> {
-    let mut current = ec_canonical_json(pinned_public_sign_key)?;
+    let mut current = IdentitySignKey::from_jwk(pinned_public_sign_key)?.canonical().to_owned();
     let mut sorted: Vec<&IdentityTransition> = chain.iter().collect();
     sorted.sort_by_key(|t| t.seq);
     let mut path = Vec::new();

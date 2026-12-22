@@ -9,6 +9,7 @@ use crate::account::AccountKey;
 use crate::ec::{EcPublicKey, EcSigningKey, EcdhSecret};
 use crate::encoding::{b64, from_b64};
 use crate::error::{Error, Result};
+use crate::identity_key::{IdentityFamily, IdentitySignKey, canonical_device_key};
 use crate::primitives;
 use zeroize::Zeroizing;
 
@@ -106,4 +107,36 @@ pub fn verify_device_certificate(
     let sig = from_b64(certificate).map_err(|_| Error::BadSignature)?;
     let bytes = device_cert_bytes(user_id, device_id, platform, device_public);
     if identity_sign_public.verify(bytes.as_bytes(), &sig) { Ok(()) } else { Err(Error::BadSignature) }
+}
+
+/// Octets signés d'un certificat d'appareil pour une clé d'appareil donnée en JWK : EC P-256 dans
+/// l'ordre historique, ou ML-KEM-1024 canonique (E2EE v5, D15).
+pub fn device_cert_bytes_jwk(
+    user_id: &str,
+    device_id: &str,
+    platform: &str,
+    device_public_jwk: &str,
+) -> Result<String> {
+    let (key, _) = canonical_device_key(device_public_jwk)?;
+    Ok(format!("synco-e4-device-cert|{user_id}|{device_id}|{platform}|{key}"))
+}
+
+/// Vérifie un certificat d'appareil des deux générations avec la clé d'identité **épinglée** : une
+/// identité ML-DSA-87 certifie une clé ML-KEM-1024 (domaine `synco-e5-device-cert`), une identité
+/// EC une clé EC ; les générations ne se mélangent pas.
+pub fn verify_device_certificate_any(
+    identity: &IdentitySignKey,
+    certificate: &str,
+    user_id: &str,
+    device_id: &str,
+    platform: &str,
+    device_public_jwk: &str,
+) -> Result<()> {
+    let (_, generation) = canonical_device_key(device_public_jwk).map_err(|_| Error::BadSignature)?;
+    if generation != identity.generation() {
+        return Err(Error::BadSignature);
+    }
+    let sig = from_b64(certificate).map_err(|_| Error::BadSignature)?;
+    let bytes = device_cert_bytes_jwk(user_id, device_id, platform, device_public_jwk)?;
+    if identity.verify(IdentityFamily::DeviceCert, bytes.as_bytes(), &sig) { Ok(()) } else { Err(Error::BadSignature) }
 }

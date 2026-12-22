@@ -35,6 +35,7 @@ pub mod encoding;
 pub mod error;
 pub mod file;
 pub mod identity;
+pub mod identity_key;
 pub mod keys;
 pub mod message;
 pub mod plan;

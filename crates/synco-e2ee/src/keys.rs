@@ -5,6 +5,7 @@
 use crate::ec::{EcPublicKey, EcSigningKey};
 use crate::encoding::{b64, check_id, check_uint, from_b64};
 use crate::error::{Error, Result};
+use crate::identity_key::{IdentityFamily, VerifyIdentity};
 use crate::primitives::{self, sha256};
 use crate::rng::RandomSource;
 use crate::secret::SymmetricKey;
@@ -85,18 +86,23 @@ pub fn sign_key_envelope(sign_key: &EcSigningKey, raw_key: &[u8], ctx: &str, ver
     KeyEnvelopeSignature { commitment, signature }
 }
 
-/// `verifyKeyEnvelope` : commitment puis signature par la clé (déjà épinglée) du créateur.
-pub fn verify_key_envelope(
+/// `verifyKeyEnvelope` : commitment puis signature par la clé (déjà épinglée) du créateur :
+/// ECDSA P-256, ou ML-DSA-87 avec le domaine `synco-e5-key-envelope` pour une identité v5 (D29).
+pub fn verify_key_envelope<K: VerifyIdentity + ?Sized>(
     raw_key: &[u8],
     ctx: &str,
     version: u64,
     envelope: &KeyEnvelopeSignature,
-    creator_sign_key: &EcPublicKey,
+    creator_sign_key: &K,
 ) -> Result<()> {
     check_commitment(raw_key, ctx, version, &envelope.commitment)?;
     let sig = from_b64(&envelope.signature).map_err(|_| Error::KeyBadSignature)?;
     let bytes = key_envelope_bytes(ctx, version, &envelope.commitment);
-    if creator_sign_key.verify(bytes.as_bytes(), &sig) { Ok(()) } else { Err(Error::KeyBadSignature) }
+    if creator_sign_key.verify_identity(IdentityFamily::KeyEnvelope, bytes.as_bytes(), &sig) {
+        Ok(())
+    } else {
+        Err(Error::KeyBadSignature)
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -18,6 +18,9 @@ base64 = { version = "=0.23.1", default-features = false, features = ["alloc"] }
 serde_json = { version = "=1.0.151", default-features = false, features = ["std"] }
 zeroize = { version = "=1.9.0", default-features = false, features = ["alloc"] }
 getrandom = { version = "=0.4.3", optional = true }
+# E2EE v5 (P0) : ML-KEM-1024 et ML-DSA-44/87, RustCrypto, versions figées (règle des 7 jours).
+ml-kem = { version = "=0.3.8", default-features = false }
+ml-dsa = { version = "=0.1.3", default-features = false }
 
 [features]
 default = ["os-rng"]

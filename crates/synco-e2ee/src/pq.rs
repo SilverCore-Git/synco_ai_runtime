@@ -385,3 +385,130 @@ pub fn pq_sign(
         PqSignAlg::MlDsa44 => sign_with::<MlDsa44>(&seed, message, ctx, &rnd),
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Encapsulation brute et clés secrètes du runtime (P3, D37, D39, D40)
+// ---------------------------------------------------------------------------------------------
+
+/// Encapsulation ML-KEM-1024 vers `public_key` : chiffré (1 568 octets) et secret partagé (32 octets).
+/// L'aléa d'encapsulation (32 octets) est tiré de `rng` (comme noble côté app).
+pub fn kem_encapsulate(public_key: &str, rng: &mut impl RandomSource) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
+    let ek = encapsulation_key(public_key)?;
+    let mut m = Zeroizing::new([0u8; 32]);
+    rng.fill(m.as_mut())?;
+    let (ct, mut shared) = ek.encapsulate_deterministic(&(*m).into());
+    let mut ss = Zeroizing::new([0u8; 32]);
+    ss.copy_from_slice(&shared);
+    shared.zeroize();
+    Ok((ct.to_vec(), ss))
+}
+
+/// Décapsulation avec la graine ML-KEM (64 octets). Un chiffré altéré donne un secret faux (rejet
+/// implicite, FIPS 203) : c'est le contrôle suivant (GCM, HMAC) qui échoue.
+pub fn kem_decapsulate(seed: &[u8], ct: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    let ct = ct.try_into().map_err(|_| Error::InvalidInput)?;
+    let dk = decapsulation_key(seed)?;
+    let mut shared = dk.decapsulate(ct);
+    let mut ss = Zeroizing::new([0u8; 32]);
+    ss.copy_from_slice(&shared);
+    shared.zeroize();
+    Ok(ss)
+}
+
+/// Clé secrète ML-KEM-1024 (graine de 64 octets) et sa clé publique canonique ; effacée à la libération.
+pub struct KemSecret {
+    seed: Zeroizing<[u8; KEM_SEED_LENGTH]>,
+    public: String,
+}
+
+impl core::fmt::Debug for KemSecret {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KemSecret").field("public", &self.public).finish_non_exhaustive()
+    }
+}
+
+impl KemSecret {
+    /// Depuis une graine de 64 octets.
+    pub fn from_seed(seed: &[u8]) -> Result<Self> {
+        let seed: [u8; KEM_SEED_LENGTH] = seed.try_into().map_err(|_| Error::InvalidKey)?;
+        let seed = Zeroizing::new(seed);
+        let public = kem_public_key_from_seed(seed.as_ref())?;
+        Ok(Self { seed, public })
+    }
+
+    /// Tire une graine.
+    pub fn generate(rng: &mut impl RandomSource) -> Result<Self> {
+        let mut seed = Zeroizing::new([0u8; KEM_SEED_LENGTH]);
+        rng.fill(seed.as_mut())?;
+        Self::from_seed(seed.as_ref())
+    }
+
+    /// Graine (à ne jamais journaliser).
+    #[must_use]
+    pub fn seed(&self) -> &[u8; KEM_SEED_LENGTH] {
+        &self.seed
+    }
+
+    /// Clé publique AKP canonique.
+    #[must_use]
+    pub fn public_key(&self) -> &str {
+        &self.public
+    }
+
+    /// Décapsule `ct` (voir [`kem_decapsulate`]).
+    pub fn decapsulate(&self, ct: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        kem_decapsulate(self.seed.as_ref(), ct)
+    }
+}
+
+/// Clé secrète ML-DSA (graine ξ de 32 octets) et sa clé publique canonique ; effacée à la libération.
+pub struct PqSigningKey {
+    alg: PqSignAlg,
+    seed: Zeroizing<[u8; SIGN_SEED_LENGTH]>,
+    public: String,
+}
+
+impl core::fmt::Debug for PqSigningKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PqSigningKey").field("alg", &self.alg).field("public", &self.public).finish_non_exhaustive()
+    }
+}
+
+impl PqSigningKey {
+    /// Depuis une graine de 32 octets.
+    pub fn from_seed(alg: PqSignAlg, seed: &[u8]) -> Result<Self> {
+        let seed = sign_seed(seed)?;
+        let public = pq_sign_public_key_from_seed(alg, seed.as_ref())?;
+        Ok(Self { alg, seed, public })
+    }
+
+    /// Tire une graine.
+    pub fn generate(alg: PqSignAlg, rng: &mut impl RandomSource) -> Result<Self> {
+        let mut seed = Zeroizing::new([0u8; SIGN_SEED_LENGTH]);
+        rng.fill(seed.as_mut())?;
+        Self::from_seed(alg, seed.as_ref())
+    }
+
+    /// Niveau ML-DSA.
+    #[must_use]
+    pub const fn alg(&self) -> PqSignAlg {
+        self.alg
+    }
+
+    /// Graine (à ne jamais journaliser).
+    #[must_use]
+    pub fn seed(&self) -> &[u8; SIGN_SEED_LENGTH] {
+        &self.seed
+    }
+
+    /// Clé publique AKP canonique.
+    #[must_use]
+    pub fn public_key(&self) -> &str {
+        &self.public
+    }
+
+    /// Signature « hedged » pour `domain` (voir [`pq_sign`]).
+    pub fn sign(&self, message: &[u8], domain: &str, rng: &mut impl RandomSource) -> Result<Vec<u8>> {
+        pq_sign(self.alg, self.seed.as_ref(), message, domain, rng)
+    }
+}

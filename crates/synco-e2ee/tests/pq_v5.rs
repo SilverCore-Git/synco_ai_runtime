@@ -175,3 +175,35 @@ fn domaines_controles() {
     }
     assert_eq!(pq_sign(PqSignAlg::MlDsa44, &[1u8; 32], b"m", "x", &mut OsRandom), Err(Error::InvalidInput));
 }
+
+// --- P3 : encapsulation brute et clés secrètes du runtime -------------------------------------
+
+#[test]
+fn kem_encapsulate_decapsulate_round_trip() {
+    let secret = pq::KemSecret::generate(&mut OsRandom).unwrap();
+    let (ct, ss) = pq::kem_encapsulate(secret.public_key(), &mut OsRandom).unwrap();
+    assert_eq!(ct.len(), pq::KEM_CIPHERTEXT_LENGTH);
+    assert_eq!(*secret.decapsulate(&ct).unwrap(), *ss);
+    // Chiffré altéré : secret différent (rejet implicite), jamais d'erreur.
+    let mut bad = ct.clone();
+    bad[0] ^= 1;
+    assert_ne!(*secret.decapsulate(&bad).unwrap(), *ss);
+    // Longueur fausse : erreur.
+    assert!(secret.decapsulate(&ct[..100]).is_err());
+    // Même graine → même clé publique.
+    let again = pq::KemSecret::from_seed(secret.seed()).unwrap();
+    assert_eq!(again.public_key(), secret.public_key());
+    assert_eq!(kem_public_key_from_seed(secret.seed()).unwrap(), secret.public_key());
+}
+
+#[test]
+fn pq_signing_key_signs_for_its_domain() {
+    let key = pq::PqSigningKey::generate(PqSignAlg::MlDsa87, &mut OsRandom).unwrap();
+    let sig = key.sign(b"msg", "synco-e5-rt-challenge", &mut OsRandom).unwrap();
+    assert_eq!(sig.len(), 4627);
+    assert!(pq_verify(key.public_key(), &sig, b"msg", "synco-e5-rt-challenge", Some(PqSignAlg::MlDsa87)).unwrap());
+    assert!(!pq_verify(key.public_key(), &sig, b"msg", "synco-e5-rt-entry", Some(PqSignAlg::MlDsa87)).unwrap());
+    let again = pq::PqSigningKey::from_seed(PqSignAlg::MlDsa87, key.seed()).unwrap();
+    assert_eq!(again.public_key(), key.public_key());
+    assert!(!format!("{key:?}").contains(&b64(key.seed())));
+}

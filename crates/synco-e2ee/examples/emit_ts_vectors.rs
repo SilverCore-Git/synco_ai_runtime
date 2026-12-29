@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let keys = RuntimePublicKeys::new([0x45; 32], kex.public_key()?, csk.public_key()?);
     let fpr = runtime_cert::fingerprint(runtime_id, &keys)?;
     let fpr_hex = hex(&fpr);
-    let keys_json = json!({ "sig": keys.sig_b64u(), "kex": keys.kex.to_canonical(), "csk": keys.csk.to_canonical() });
+    let keys_json = json!({ "sig": keys.sig_b64u(), "kex": keys.kex.canonical(), "csk": keys.csk.canonical() });
 
     // Certificat.
     let admin = EcSigningKey::from_scalar(&fill(0x46, 32))?;
@@ -95,7 +95,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         exp: 1_795_100_000 + 3 * 86_400,
     };
     let dk = DelegationKey::from_bytes([0x89; 32]);
-    let wrap = delegation::seal_delegation(&ctx, &keys.kex, &dk, &mut Fixed(vec![fill(0x9a, 32), fill(0xab, 12)]))?;
+    let wrap =
+        delegation::seal_delegation(&ctx, &kex.public_key()?, &dk, &mut Fixed(vec![fill(0x9a, 32), fill(0xab, 12)]))?;
     let mandate_signature = delegation::sign_mandate(&user, &ctx, &fpr_hex, &wrap)?;
     let mut entries = Vec::new();
     for (kind, reference, version, key_byte, iv_byte) in [

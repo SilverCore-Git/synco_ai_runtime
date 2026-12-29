@@ -88,8 +88,8 @@ fn identite_du_runtime() {
     // Les clés publiques se dérivent des scalaires de test.
     let kex = EcdhSecret::from_scalar(&bytes(f, "kexScalarHex")).unwrap();
     let csk = EcSigningKey::from_scalar(&bytes(f, "cskScalarHex")).unwrap();
-    assert_eq!(kex.public_key().unwrap(), keys.kex);
-    assert_eq!(csk.public_key().unwrap(), keys.csk);
+    assert_eq!(kex.public_key().unwrap(), *keys.kex.as_ec().unwrap());
+    assert_eq!(csk.public_key().unwrap(), *keys.csk.as_ec().unwrap());
 
     assert_eq!(runtime_cert::fingerprint_input(runtime_id, &keys).unwrap(), s(f, "fprInput"));
     let fpr = runtime_cert::fingerprint(runtime_id, &keys).unwrap();
@@ -211,7 +211,7 @@ fn defi_de_possession() {
     assert_eq!(transcript, s(&v, "transcript"));
     let shared = kex.shared_secret(&request.client_eph);
     assert_eq!(hex(shared.as_ref()), s(&v, "sharedHex"));
-    assert_eq!(hex(client.shared_secret(&keys.kex).as_ref()), s(&v, "sharedHex"));
+    assert_eq!(hex(client.shared_secret(keys.kex.as_ec().unwrap()).as_ref()), s(&v, "sharedHex"));
     let kch = hkdf32(shared.as_ref(), runtime_cert::CHALLENGE_LABEL.as_bytes(), transcript.as_bytes()).unwrap();
     assert_eq!(hex(kch.as_ref()), s(&v, "kchHex"));
 

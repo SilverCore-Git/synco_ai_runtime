@@ -89,7 +89,7 @@ fn delegation_aller_retour_et_refus() {
     let fpr_hex = runtime_cert::fingerprint_hex(&ctx().runtime_id, &keys).unwrap();
     let dk = DelegationKey::generate(&mut rng).unwrap();
     let c = ctx();
-    let wrap = delegation::seal_delegation(&c, &keys.kex, &dk, &mut rng).unwrap();
+    let wrap = delegation::seal_delegation(&c, keys.kex.as_ec().unwrap(), &dk, &mut rng).unwrap();
     assert_eq!(delegation::open_delegation(&c, &kex, &wrap).unwrap(), dk);
 
     // Mandat.
@@ -210,9 +210,9 @@ fn enveloppes_fc4_et_rt1() {
 
     let (_, csk, keys_pub) = runtime_keys();
     let rt = keys::sign_rt1_envelope(&csk, &raw, "thread:t1", 1, "d1").unwrap();
-    keys::verify_rt1_envelope(&keys_pub.csk, &raw, "thread:t1", 1, "d1", &rt).unwrap();
+    keys::verify_rt1_envelope(keys_pub.csk.as_ec().unwrap(), &raw, "thread:t1", 1, "d1", &rt).unwrap();
     assert_eq!(
-        keys::verify_rt1_envelope(&keys_pub.csk, &raw, "thread:t1", 1, "d2", &rt).unwrap_err(),
+        keys::verify_rt1_envelope(keys_pub.csk.as_ec().unwrap(), &raw, "thread:t1", 1, "d2", &rt).unwrap_err(),
         Error::KeyBadSignature
     );
     assert_eq!(keys::sign_rt1_envelope(&csk, &raw, "dm:t1", 1, "d1").unwrap_err(), Error::InvalidInput);
@@ -351,12 +351,17 @@ fn enveloppe_forgee_avec_mandat_authentique_refusee() {
     let user_pub = user.public_key().unwrap();
     let c = ctx();
     let fpr_hex = runtime_cert::fingerprint_hex(&c.runtime_id, &keys).unwrap();
-    let wrap =
-        delegation::seal_delegation(&c, &keys.kex, &DelegationKey::generate(&mut rng).unwrap(), &mut rng).unwrap();
+    let wrap = delegation::seal_delegation(
+        &c,
+        keys.kex.as_ec().unwrap(),
+        &DelegationKey::generate(&mut rng).unwrap(),
+        &mut rng,
+    )
+    .unwrap();
     let signature = delegation::sign_mandate(&user, &c, &fpr_hex, &wrap).unwrap();
 
     let api_dk = DelegationKey::from_bytes([0x66; 32]);
-    let forged = delegation::seal_delegation(&c, &keys.kex, &api_dk, &mut rng).unwrap();
+    let forged = delegation::seal_delegation(&c, keys.kex.as_ec().unwrap(), &api_dk, &mut rng).unwrap();
 
     // Composition vulnérable : mandat vérifié sur le hash SERVI, puis ouverture de l'enveloppe forgée.
     delegation::verify_mandate_offline_from_wrap_hash(
@@ -396,8 +401,13 @@ fn accept_delegation_controle_tout_le_contexte() {
     let user = EcSigningKey::from_scalar(&[0x55; 32]).unwrap();
     let c = ctx();
     let fpr_hex = runtime_cert::fingerprint_hex(&c.runtime_id, &keys).unwrap();
-    let wrap =
-        delegation::seal_delegation(&c, &keys.kex, &DelegationKey::generate(&mut rng).unwrap(), &mut rng).unwrap();
+    let wrap = delegation::seal_delegation(
+        &c,
+        keys.kex.as_ec().unwrap(),
+        &DelegationKey::generate(&mut rng).unwrap(),
+        &mut rng,
+    )
+    .unwrap();
     let sig = delegation::sign_mandate(&user, &c, &fpr_hex, &wrap).unwrap();
     let other_fpr = "0".repeat(64);
     let base = delegation::RuntimeSelf {

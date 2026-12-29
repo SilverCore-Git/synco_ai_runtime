@@ -42,6 +42,7 @@ fn served(c: &Value) -> ServedMandate<'_> {
         version: c.get("mandateVersion").map(|v| v.as_u64().unwrap()),
         mode: c.get("mode").and_then(Value::as_str),
         owner_rsa_spki_hex: c.get("ownerRsaSpkiHex").and_then(Value::as_str),
+        owner_enc_key_fp: c.get("ownerEncKeyFp").and_then(Value::as_str),
     }
 }
 
@@ -97,8 +98,9 @@ fn cas_de_mandat() {
                 let m = r.unwrap_or_else(|e| panic!("{name} : {e}"));
                 assert_eq!(m.mode.as_str(), s(c, "expectMode"), "{name}");
                 match m.version {
-                    MandateVersion::V2 => assert_eq!(m.owner_rsa_spki_hex.as_deref(), Some(s(c, "ownerRsaSpkiHex"))),
-                    MandateVersion::V1 => assert_eq!(m.owner_rsa_spki_hex, None, "{name}"),
+                    MandateVersion::V2 => assert_eq!(m.owner_enc_key_fp.as_deref(), Some(s(c, "ownerRsaSpkiHex"))),
+                    MandateVersion::V1 => assert_eq!(m.owner_enc_key_fp, None, "{name}"),
+                    MandateVersion::V3 => panic!("{name} : pas de v3 dans ces vecteurs"),
                 }
             }
             code => assert_eq!(r.map(|_| ()).unwrap_err().code(), code, "{name}"),
@@ -121,9 +123,9 @@ fn politique_rt1() {
             };
             let mode = match version {
                 MandateVersion::V1 => MandateMode::Plan,
-                MandateVersion::V2 => MandateMode::parse(s(c, "mode")).unwrap(),
+                MandateVersion::V2 | MandateVersion::V3 => MandateMode::parse(s(c, "mode")).unwrap(),
             };
-            Some(VerifiedMandate { version, mode, owner_rsa_spki_hex: None })
+            Some(VerifiedMandate { version, mode, owner_enc_key_fp: None })
         };
         // `production` absent : production (le défaut de l'app).
         let production = c.get("production").is_none_or(|p| p.as_bool().unwrap());
@@ -147,13 +149,14 @@ fn acceptation_par_le_runtime() {
         runtime_id: &ctx.runtime_id,
         org_id: &ctx.org_id,
         fpr_hex: s(&v, "fprHex"),
-        kex: &kex,
+        kex: delegation::RuntimeKexSecret::Ec(&kex),
         max_lifetime_secs: 604_800,
     };
     let now = ctx.iat + 10;
     let user = EcPublicKey::from_canonical(s(&v, "userSignKey")).unwrap();
     let owner = s(&v["keys"], "ownerRsaSpkiHex");
-    let auto = ServedMandate { version: Some(2), mode: Some("auto"), owner_rsa_spki_hex: Some(owner) };
+    let auto =
+        ServedMandate { version: Some(2), mode: Some("auto"), owner_rsa_spki_hex: Some(owner), owner_enc_key_fp: None };
     let (dk, m) =
         delegation::accept_delegation_versioned(&me, now, &ctx, &user, s(&v, "wrap"), s(&v, "signatureAuto"), &auto)
             .unwrap();
@@ -178,7 +181,7 @@ fn acceptation_par_le_runtime() {
         &v1_user,
         s(&v, "wrap"),
         s(&v, "signatureV1"),
-        &ServedMandate { version: None, mode: Some("auto"), owner_rsa_spki_hex: None },
+        &ServedMandate { version: None, mode: Some("auto"), owner_rsa_spki_hex: None, owner_enc_key_fp: None },
     )
     .unwrap();
     assert_eq!((m.version, m.mode), (MandateVersion::V1, MandateMode::Plan));

@@ -1,6 +1,7 @@
-//! Délégation des clés au runtime (docs/plan/03-delegation.md) : enveloppe de tête `srd1`, mandat
-//! signé par l'utilisateur (v1, et v2 avec l'empreinte RSA du propriétaire et le mode, 03 §4.1) et
-//! entrées `sre1`.
+//! Délégation des clés au runtime (docs/plan/03-delegation.md) : enveloppe de tête `srd1` (ECDH,
+//! runtime v1) ou `srd2` (ML-KEM-1024, runtime v2, D40), mandat signé par l'utilisateur (v1 ; v2 avec
+//! l'empreinte RSA du propriétaire et le mode, 03 §4.1 ; v3 avec l'empreinte de sa clé de
+//! chiffrement, RSA ou ML-KEM, signé ECDSA ou ML-DSA-87, D41) et entrées `sre1`.
 //!
 //! Ordre de vérification côté runtime (03 §9) : mandat ([`verify_mandate`]) → enveloppe de tête
 //! ([`open_delegation`]) → entrées ([`open_entry`]). Tout refus est [`Error::DelegationUnusable`]
@@ -11,12 +12,18 @@ use core::fmt;
 use crate::ec::{EcPublicKey, EcSigningKey, EcdhSecret};
 use crate::encoding::{b64, b64u, check_fpr_hex, check_id, check_uint, from_b64, from_b64u};
 use crate::error::{Error, Result};
+use crate::identity_key::{IdentityFamily, VerifyIdentity};
+use crate::pq::{self, KemSecret, PqSignAlg, PqSigningKey};
 use crate::primitives::{self, IV_LENGTH, TAG_LENGTH, sha256};
 use crate::rng::RandomSource;
 use crate::secret::{KEY_LENGTH, SymmetricKey};
 
 /// Préfixe de l'enveloppe de tête.
 pub const WRAP_PREFIX: &str = "srd1";
+/// Préfixe de l'enveloppe de tête ML-KEM (D40).
+pub const WRAP_PREFIX_V2: &str = "srd2";
+/// Étiquette (et sel HKDF) de l'enveloppe de tête ML-KEM (D40).
+pub const WRAP_LABEL_V2: &str = "synco-rt-delegation-v2";
 /// Préfixe d'une entrée.
 pub const ENTRY_PREFIX: &str = "sre1";
 /// Étiquette (et sel HKDF) de l'enveloppe de tête.
@@ -103,6 +110,22 @@ impl DelegationContext {
             self.exp,
             kex.to_canonical(),
             epk.to_canonical()
+        ))
+    }
+
+    /// `ctx` de l'enveloppe `srd2` (D40) : `kex` = clé ML-KEM-1024 du runtime, forme AKP canonique.
+    pub fn wrap_context_v2(&self, kex: &str) -> Result<String> {
+        self.validate()?;
+        let kex = pq::canonical_encryption_key(kex)?;
+        Ok(format!(
+            "{WRAP_LABEL_V2}|{}|{}|{}|{}|{}|{}|{}|{kex}",
+            self.user_id,
+            self.org_id,
+            self.runtime_id,
+            self.delegation_id,
+            self.scope.as_str(),
+            self.iat,
+            self.exp,
         ))
     }
 
@@ -220,6 +243,72 @@ fn open_delegation_inner(ctx: &DelegationContext, kex: &EcdhSecret, wrap: &str) 
     Some(DelegationKey::from_bytes(arr))
 }
 
+fn wrap_kek_v2(shared: &[u8; 32], ctx: &str) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+    primitives::hkdf32(shared, WRAP_LABEL_V2.as_bytes(), ctx.as_bytes())
+}
+
+/// Produit l'enveloppe `srd2.<b64u(ct)>.<b64u(iv ‖ GCM(KEK, DK, aad ctx))>` vers la `kex` ML-KEM-1024
+/// du runtime (D40 ; côté client, présent ici pour les vecteurs et les outils).
+pub fn seal_delegation_v2(
+    ctx: &DelegationContext,
+    runtime_kex: &str,
+    dk: &DelegationKey,
+    rng: &mut impl RandomSource,
+) -> Result<String> {
+    let context = ctx.wrap_context_v2(runtime_kex)?;
+    let (ct, ss) = pq::kem_encapsulate(runtime_kex, rng)?;
+    let kek = wrap_kek_v2(&ss, &context)?;
+    let blob = primitives::seal(&kek, context.as_bytes(), dk.as_bytes(), rng)?;
+    Ok(format!("{WRAP_PREFIX_V2}.{}.{}", b64u(&ct), b64u(&blob)))
+}
+
+/// Ouvre une enveloppe `srd2` avec la graine `kex` du runtime ; `ctx` recalculé avec **sa propre**
+/// clé publique.
+pub fn open_delegation_v2(ctx: &DelegationContext, kex: &KemSecret, wrap: &str) -> Result<DelegationKey> {
+    open_delegation_v2_inner(ctx, kex, wrap).ok_or(Error::DelegationUnusable)
+}
+
+fn open_delegation_v2_inner(ctx: &DelegationContext, kex: &KemSecret, wrap: &str) -> Option<DelegationKey> {
+    let mut parts = wrap.split('.');
+    let (Some(WRAP_PREFIX_V2), Some(ct_b64u), Some(blob_b64u), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let ct = from_b64u(ct_b64u).ok()?;
+    if ct.len() != pq::KEM_CIPHERTEXT_LENGTH {
+        return None;
+    }
+    let blob = from_b64u(blob_b64u).ok()?;
+    if blob.len() != IV_LENGTH.saturating_add(KEY_LENGTH).saturating_add(TAG_LENGTH) {
+        return None;
+    }
+    let context = ctx.wrap_context_v2(kex.public_key()).ok()?;
+    let ss = kex.decapsulate(&ct).ok()?;
+    let kek = wrap_kek_v2(&ss, &context).ok()?;
+    let dk = primitives::open(&kek, context.as_bytes(), &blob)?;
+    let arr: [u8; KEY_LENGTH] = dk.as_slice().try_into().ok()?;
+    Some(DelegationKey::from_bytes(arr))
+}
+
+/// Clé privée `kex` du runtime qui reçoit une délégation : ECDH (v1, `srd1`) ou ML-KEM (v2, `srd2`).
+#[derive(Debug, Clone, Copy)]
+pub enum RuntimeKexSecret<'a> {
+    /// ECDH P-256 : n'ouvre que `srd1`.
+    Ec(&'a EcdhSecret),
+    /// ML-KEM-1024 : n'ouvre que `srd2`.
+    MlKem(&'a KemSecret),
+}
+
+/// Ouvre l'enveloppe de tête selon la clé du runtime ; un préfixe d'une autre génération est
+/// refusé ([`Error::DelegationUnusable`]).
+pub fn open_delegation_any(ctx: &DelegationContext, kex: RuntimeKexSecret<'_>, wrap: &str) -> Result<DelegationKey> {
+    match kex {
+        RuntimeKexSecret::Ec(k) => open_delegation(ctx, k, wrap),
+        RuntimeKexSecret::MlKem(k) => open_delegation_v2(ctx, k, wrap),
+    }
+}
+
 /// `wrapHash` = `b64u(SHA-256(utf8(wrap)))`, engagé par le mandat.
 #[must_use]
 pub fn wrap_hash(wrap: &str) -> String {
@@ -242,7 +331,7 @@ pub fn sign_mandate(
 /// avant d'ouvrir `wrap` (de préférence via [`accept_delegation`]). `fpr_hex` = empreinte du runtime ;
 /// la clé de l'utilisateur doit venir de l'épinglage TOFU (03 §4 étape 2).
 pub fn verify_mandate(
-    user_sign_key: &EcPublicKey,
+    user_sign_key: &(impl VerifyIdentity + ?Sized),
     ctx: &DelegationContext,
     fpr_hex: &str,
     wrap: &str,
@@ -259,7 +348,7 @@ pub fn verify_mandate(
 /// servir une autre enveloppe scellée vers `kex` avec une `DK` qu'elle connaît). Le runtime utilise
 /// [`verify_mandate`] ou [`accept_delegation`].
 pub fn verify_mandate_offline_from_wrap_hash(
-    user_sign_key: &EcPublicKey,
+    user_sign_key: &(impl VerifyIdentity + ?Sized),
     ctx: &DelegationContext,
     fpr_hex: &str,
     wrap_hash: &str,
@@ -267,7 +356,11 @@ pub fn verify_mandate_offline_from_wrap_hash(
 ) -> Result<()> {
     let bytes = ctx.mandate_bytes(fpr_hex, wrap_hash).map_err(|_| Error::DelegationUnusable)?;
     let sig = from_b64(signature).map_err(|_| Error::DelegationUnusable)?;
-    if user_sign_key.verify(bytes.as_bytes(), &sig) { Ok(()) } else { Err(Error::DelegationUnusable) }
+    if user_sign_key.verify_identity(IdentityFamily::RtMandate, bytes.as_bytes(), &sig) {
+        Ok(())
+    } else {
+        Err(Error::DelegationUnusable)
+    }
 }
 
 /// Identité et politique du runtime qui reçoit une délégation.
@@ -280,7 +373,7 @@ pub struct RuntimeSelf<'a> {
     /// Sa propre empreinte `fprHex` (calculée depuis ses clés, jamais reçue).
     pub fpr_hex: &'a str,
     /// Sa clé privée `kex`.
-    pub kex: &'a EcdhSecret,
+    pub kex: RuntimeKexSecret<'a>,
     /// Durée maximale d'une délégation selon sa configuration (09 §1).
     pub max_lifetime_secs: u64,
 }
@@ -296,7 +389,7 @@ pub fn accept_delegation(
     me: &RuntimeSelf<'_>,
     now: u64,
     ctx: &DelegationContext,
-    user_sign_key: &EcPublicKey,
+    user_sign_key: &(impl VerifyIdentity + ?Sized),
     wrap: &str,
     mandate_signature: &str,
 ) -> Result<DelegationKey> {
@@ -307,7 +400,7 @@ pub fn accept_delegation(
     }
     ctx.check_time(now, me.max_lifetime_secs)?;
     verify_mandate(user_sign_key, ctx, me.fpr_hex, wrap, mandate_signature)?;
-    open_delegation(ctx, me.kex, wrap)
+    open_delegation_any(ctx, me.kex, wrap)
 }
 
 /// Mode signé par un mandat v2 (03 §4.1, 12 §10).
@@ -346,6 +439,17 @@ pub enum MandateVersion {
     V1,
     /// `synco-rt-mandate-v2` (03 §4.1).
     V2,
+    /// `synco-rt-mandate-v3` (D41) : empreinte de la clé de chiffrement du propriétaire (RSA ou
+    /// ML-KEM), signé ECDSA (compte v4) ou ML-DSA-87 (compte v5).
+    V3,
+}
+
+impl MandateVersion {
+    /// Version qui peut porter le mode `auto` (v2 et v3).
+    #[must_use]
+    pub const fn carries_mode(self) -> bool {
+        matches!(self, Self::V2 | Self::V3)
+    }
 }
 
 /// `ownerRsaSpkiHex` = `hex(SHA-256(SPKI DER))` de la clé RSA d'identité du propriétaire (03 §4.1).
@@ -369,6 +473,57 @@ impl DelegationContext {
         let tail = v1.strip_prefix("synco-rt-mandate-v1|").ok_or(Error::InvalidInput)?;
         Ok(format!("synco-rt-mandate-v2|{tail}|{owner_rsa_spki_hex}|{}", mode.as_str()))
     }
+
+    /// `mandateBytes v3` (D41) : les neuf champs du v1, `ownerEncKeyFp` (64 caractères `[0-9a-f]`,
+    /// empreinte de l'épingle de membre du propriétaire) et le mode.
+    pub fn mandate_bytes_v3(
+        &self,
+        fpr_hex: &str,
+        wrap_hash: &str,
+        owner_enc_key_fp: &str,
+        mode: MandateMode,
+    ) -> Result<String> {
+        let v1 = self.mandate_bytes(fpr_hex, wrap_hash)?;
+        check_fpr_hex(owner_enc_key_fp)?;
+        let tail = v1.strip_prefix("synco-rt-mandate-v1|").ok_or(Error::InvalidInput)?;
+        Ok(format!("synco-rt-mandate-v3|{tail}|{owner_enc_key_fp}|{}", mode.as_str()))
+    }
+}
+
+/// `ownerEncKeyFp` d'une clé ML-KEM-1024 (D41) : SHA-256 hex de sa forme AKP canonique (pour une clé
+/// RSA, c'est [`owner_rsa_spki_hex`]).
+pub fn owner_ml_kem_fp(jwk: &str) -> Result<String> {
+    Ok(crate::encoding::hex(&sha256(pq::canonical_encryption_key(jwk)?.as_bytes())))
+}
+
+/// Signe un mandat v3 avec l'identité ECDSA d'un compte v4 (`b64` P1363).
+pub fn sign_mandate_v3(
+    user_sign_key: &EcSigningKey,
+    ctx: &DelegationContext,
+    fpr_hex: &str,
+    wrap: &str,
+    owner_enc_key_fp: &str,
+    mode: MandateMode,
+) -> Result<String> {
+    let bytes = ctx.mandate_bytes_v3(fpr_hex, &wrap_hash(wrap), owner_enc_key_fp, mode)?;
+    Ok(b64(&user_sign_key.sign(bytes.as_bytes())))
+}
+
+/// Signe un mandat v3 avec l'identité ML-DSA-87 d'un compte v5 (domaine `synco-e5-rt-mandate`).
+pub fn sign_mandate_v3_pq(
+    user_sign_key: &PqSigningKey,
+    ctx: &DelegationContext,
+    fpr_hex: &str,
+    wrap: &str,
+    owner_enc_key_fp: &str,
+    mode: MandateMode,
+    rng: &mut impl RandomSource,
+) -> Result<String> {
+    if user_sign_key.alg() != PqSignAlg::MlDsa87 {
+        return Err(Error::InvalidKey);
+    }
+    let bytes = ctx.mandate_bytes_v3(fpr_hex, &wrap_hash(wrap), owner_enc_key_fp, mode)?;
+    Ok(b64(&user_sign_key.sign(bytes.as_bytes(), IdentityFamily::RtMandate.domain(), rng)?))
 }
 
 /// Signe un mandat v2 (seule version écrite par les clients, 03 §4.1).
@@ -392,8 +547,10 @@ pub struct ServedMandate<'a> {
     pub version: Option<u64>,
     /// `mode` servi (ignoré pour un v1).
     pub mode: Option<&'a str>,
-    /// `ownerRsaSpkiHex` servi (ignoré pour un v1).
+    /// `ownerRsaSpkiHex` servi (mandat v2 seulement).
     pub owner_rsa_spki_hex: Option<&'a str>,
+    /// `ownerEncKeyFp` servi (mandat v3 seulement).
+    pub owner_enc_key_fp: Option<&'a str>,
 }
 
 /// Mandat dont la signature a été vérifiée : seule source du mode retenu.
@@ -403,14 +560,16 @@ pub struct VerifiedMandate {
     pub version: MandateVersion,
     /// Mode signé (`plan` pour un v1 : échec fermé).
     pub mode: MandateMode,
-    /// Empreinte RSA signée du propriétaire (v2 seulement), épingle de 12 §10.3 (PC46).
-    pub owner_rsa_spki_hex: Option<String>,
+    /// Empreinte signée de la clé de chiffrement du propriétaire (`ownerRsaSpkiHex` d'un v2,
+    /// `ownerEncKeyFp` d'un v3), épingle de 12 §10.3 (PC46) ; même valeur que l'empreinte de son
+    /// épingle de membre.
+    pub owner_enc_key_fp: Option<String>,
 }
 
 /// Vérification d'un mandat v1 ou v2 (03 §4.1) sur l'enveloppe de tête **elle-même** (hash recalculé
 /// depuis `wrap`). Le mode rendu est celui des octets vérifiés, jamais le champ servi seul.
 pub fn verify_mandate_versioned(
-    user_sign_key: &EcPublicKey,
+    user_sign_key: &(impl VerifyIdentity + ?Sized),
     ctx: &DelegationContext,
     fpr_hex: &str,
     wrap: &str,
@@ -424,7 +583,7 @@ pub fn verify_mandate_versioned(
 /// vérifie une enveloppe `rt1`, 12 §10.2). Mêmes réserves que
 /// [`verify_mandate_offline_from_wrap_hash`] : ne conditionne jamais l'ouverture d'une enveloppe.
 pub fn verify_mandate_versioned_offline_from_wrap_hash(
-    user_sign_key: &EcPublicKey,
+    user_sign_key: &(impl VerifyIdentity + ?Sized),
     ctx: &DelegationContext,
     fpr_hex: &str,
     wrap_hash: &str,
@@ -436,18 +595,28 @@ pub fn verify_mandate_versioned_offline_from_wrap_hash(
         None | Some(1) => {
             // Mode et empreinte servis ignorés : une délégation v1 ne devient jamais autonome.
             let bytes = ctx.mandate_bytes(fpr_hex, wrap_hash).map_err(|_| fail)?;
-            (bytes, VerifiedMandate { version: MandateVersion::V1, mode: MandateMode::Plan, owner_rsa_spki_hex: None })
+            (bytes, VerifiedMandate { version: MandateVersion::V1, mode: MandateMode::Plan, owner_enc_key_fp: None })
         }
         Some(2) => {
             let owner = served.owner_rsa_spki_hex.ok_or(fail)?;
             let mode = MandateMode::parse(served.mode.ok_or(fail)?).map_err(|_| fail)?;
             let bytes = ctx.mandate_bytes_v2(fpr_hex, wrap_hash, owner, mode).map_err(|_| fail)?;
-            (bytes, VerifiedMandate { version: MandateVersion::V2, mode, owner_rsa_spki_hex: Some(owner.to_owned()) })
+            (bytes, VerifiedMandate { version: MandateVersion::V2, mode, owner_enc_key_fp: Some(owner.to_owned()) })
+        }
+        Some(3) => {
+            let owner = served.owner_enc_key_fp.ok_or(fail)?;
+            let mode = MandateMode::parse(served.mode.ok_or(fail)?).map_err(|_| fail)?;
+            let bytes = ctx.mandate_bytes_v3(fpr_hex, wrap_hash, owner, mode).map_err(|_| fail)?;
+            (bytes, VerifiedMandate { version: MandateVersion::V3, mode, owner_enc_key_fp: Some(owner.to_owned()) })
         }
         Some(_) => return Err(fail),
     };
     let sig = from_b64(signature).map_err(|_| fail)?;
-    if user_sign_key.verify(bytes.as_bytes(), &sig) { Ok(verified) } else { Err(fail) }
+    if user_sign_key.verify_identity(IdentityFamily::RtMandate, bytes.as_bytes(), &sig) {
+        Ok(verified)
+    } else {
+        Err(fail)
+    }
 }
 
 /// [`accept_delegation`] pour un mandat v1 ou v2 : mêmes contrôles et même ordre, puis ouverture ;
@@ -456,7 +625,7 @@ pub fn accept_delegation_versioned(
     me: &RuntimeSelf<'_>,
     now: u64,
     ctx: &DelegationContext,
-    user_sign_key: &EcPublicKey,
+    user_sign_key: &(impl VerifyIdentity + ?Sized),
     wrap: &str,
     mandate_signature: &str,
     served: &ServedMandate<'_>,
@@ -468,15 +637,15 @@ pub fn accept_delegation_versioned(
     }
     ctx.check_time(now, me.max_lifetime_secs)?;
     let mandate = verify_mandate_versioned(user_sign_key, ctx, me.fpr_hex, wrap, mandate_signature, served)?;
-    Ok((open_delegation(ctx, me.kex, wrap)?, mandate))
+    Ok((open_delegation_any(ctx, me.kex, wrap)?, mandate))
 }
 
 /// Sort d'une enveloppe `rt1` chez un client à jour (12 §10.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rt1Verdict {
-    /// Mandat v2 `auto` et enveloppe valide.
+    /// Mandat v2 ou v3 `auto` et enveloppe valide.
     Verified,
-    /// Enveloppe fausse, mandat illisible, ou mandat v2 `plan`.
+    /// Enveloppe fausse, mandat illisible, ou mandat v2 / v3 `plan`.
     Rejected,
     /// Mandat v1 et enveloppe valide, **hors production** seulement (PC32) : acceptée avec
     /// avertissement.
@@ -504,8 +673,8 @@ impl Rt1Verdict {
 pub fn rt1_verdict(mandate: Option<&VerifiedMandate>, envelope_valid: bool, production: bool) -> Rt1Verdict {
     match (mandate, envelope_valid) {
         (Some(m), true) => match (m.version, m.mode) {
-            (MandateVersion::V2, MandateMode::Auto) => Rt1Verdict::Verified,
-            (MandateVersion::V2, MandateMode::Plan) => Rt1Verdict::Rejected,
+            (MandateVersion::V2 | MandateVersion::V3, MandateMode::Auto) => Rt1Verdict::Verified,
+            (MandateVersion::V2 | MandateVersion::V3, MandateMode::Plan) => Rt1Verdict::Rejected,
             (MandateVersion::V1, _) if production => Rt1Verdict::Rejected,
             (MandateVersion::V1, _) => Rt1Verdict::TofuWarning,
         },

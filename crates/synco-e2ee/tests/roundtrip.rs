@@ -210,9 +210,9 @@ fn enveloppes_fc4_et_rt1() {
 
     let (_, csk, keys_pub) = runtime_keys();
     let rt = keys::sign_rt1_envelope(&csk, &raw, "thread:t1", 1, "d1").unwrap();
-    keys::verify_rt1_envelope(keys_pub.csk.as_ec().unwrap(), &raw, "thread:t1", 1, "d1", &rt).unwrap();
+    keys::verify_rt1_envelope(&keys_pub.csk, &raw, "thread:t1", 1, "d1", &rt).unwrap();
     assert_eq!(
-        keys::verify_rt1_envelope(keys_pub.csk.as_ec().unwrap(), &raw, "thread:t1", 1, "d2", &rt).unwrap_err(),
+        keys::verify_rt1_envelope(&keys_pub.csk, &raw, "thread:t1", 1, "d2", &rt).unwrap_err(),
         Error::KeyBadSignature
     );
     assert_eq!(keys::sign_rt1_envelope(&csk, &raw, "dm:t1", 1, "d1").unwrap_err(), Error::InvalidInput);
@@ -383,7 +383,7 @@ fn enveloppe_forgee_avec_mandat_authentique_refusee() {
         runtime_id: &c.runtime_id,
         org_id: &c.org_id,
         fpr_hex: &fpr_hex,
-        kex: &kex,
+        kex: delegation::RuntimeKexSecret::Ec(&kex),
         max_lifetime_secs: 7 * 86_400,
     };
     let now = c.iat + 10;
@@ -414,7 +414,7 @@ fn accept_delegation_controle_tout_le_contexte() {
         runtime_id: &c.runtime_id,
         org_id: &c.org_id,
         fpr_hex: &fpr_hex,
-        kex: &kex,
+        kex: delegation::RuntimeKexSecret::Ec(&kex),
         max_lifetime_secs: 7 * 86_400,
     };
     let now = c.iat + 10;

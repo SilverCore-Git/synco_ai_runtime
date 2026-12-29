@@ -6,6 +6,7 @@ use crate::ec::{EcPublicKey, EcSigningKey};
 use crate::encoding::{b64, check_id, check_uint, from_b64};
 use crate::error::{Error, Result};
 use crate::identity_key::{IdentityFamily, VerifyIdentity};
+use crate::pq::{PqSignAlg, PqSigningKey};
 use crate::primitives::{self, sha256};
 use crate::rng::RandomSource;
 use crate::secret::SymmetricKey;
@@ -148,10 +149,48 @@ pub fn sign_rt1_envelope(
     Ok(KeyEnvelopeSignature { commitment, signature: b64(&csk.sign(bytes.as_bytes())) })
 }
 
-/// Vérifie l'enveloppe `rt1` (03 §10 étape 5) avec la `csk` du certificat. Le mandat de la
-/// délégation se vérifie à part ([`crate::delegation::verify_mandate`]).
+/// Signe l'enveloppe `rt1` avec la `csk` ML-DSA-87 d'un runtime v2 (D42, domaine
+/// `synco-e5-rt-entry`) ; octets signés inchangés.
+pub fn sign_rt1_envelope_pq(
+    csk: &PqSigningKey,
+    raw_key: &[u8],
+    ctx: &str,
+    version: u64,
+    delegation_id: &str,
+    rng: &mut impl RandomSource,
+) -> Result<KeyEnvelopeSignature> {
+    if csk.alg() != PqSignAlg::MlDsa87 {
+        return Err(Error::InvalidKey);
+    }
+    let commitment = key_commitment(raw_key, ctx, version);
+    let bytes = rt1_envelope_bytes(ctx, version, &commitment, delegation_id)?;
+    let signature = b64(&csk.sign(bytes.as_bytes(), IdentityFamily::RtEntry.domain(), rng)?);
+    Ok(KeyEnvelopeSignature { commitment, signature })
+}
+
+/// Clé publique `csk` d'un runtime, vue par la vérification d'une enveloppe `rt1` : ECDSA P1363
+/// (v1, sans domaine) ou ML-DSA-87 au domaine `synco-e5-rt-entry` (v2, D42).
+pub trait VerifyRuntimeEntry {
+    /// Vérifie `signature` sur `message`.
+    fn verify_rt_entry(&self, message: &[u8], signature: &[u8]) -> bool;
+}
+
+impl VerifyRuntimeEntry for EcPublicKey {
+    fn verify_rt_entry(&self, message: &[u8], signature: &[u8]) -> bool {
+        self.verify(message, signature)
+    }
+}
+
+impl VerifyRuntimeEntry for crate::runtime_cert::RuntimeCsk {
+    fn verify_rt_entry(&self, message: &[u8], signature: &[u8]) -> bool {
+        self.verify(message, signature, IdentityFamily::RtEntry.domain())
+    }
+}
+
+/// Vérifie l'enveloppe `rt1` (03 §10 étape 5) avec la `csk` du certificat (l'algorithme suit son
+/// type, D42). Le mandat de la délégation se vérifie à part ([`crate::delegation::verify_mandate`]).
 pub fn verify_rt1_envelope(
-    csk_public: &EcPublicKey,
+    csk_public: &(impl VerifyRuntimeEntry + ?Sized),
     raw_key: &[u8],
     ctx: &str,
     version: u64,
@@ -162,7 +201,7 @@ pub fn verify_rt1_envelope(
         rt1_envelope_bytes(ctx, version, &envelope.commitment, delegation_id).map_err(|_| Error::KeyBadSignature)?;
     check_commitment(raw_key, ctx, version, &envelope.commitment)?;
     let sig = from_b64(&envelope.signature).map_err(|_| Error::KeyBadSignature)?;
-    if csk_public.verify(bytes.as_bytes(), &sig) { Ok(()) } else { Err(Error::KeyBadSignature) }
+    if csk_public.verify_rt_entry(bytes.as_bytes(), &sig) { Ok(()) } else { Err(Error::KeyBadSignature) }
 }
 
 // ---------------------------------------------------------------------------

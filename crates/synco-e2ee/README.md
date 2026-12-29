@@ -54,15 +54,17 @@ Silvercore uniquement. Dépendance git, épinglée sur un commit :
 synco-e2ee = { git = "https://github.com/SilverCore-Git/synco_ai_runtime.git", rev = "<commit>" }
 ```
 
-Exemple minimal : le runtime vérifie le mandat, ouvre l'enveloppe de tête puis une entrée.
+Exemple minimal : le runtime (v2, `kex` ML-KEM-1024) vérifie le mandat, ouvre l'enveloppe de tête
+`srd2` puis une entrée.
 
 ```rust
-use synco_e2ee::delegation::{self, DelegationContext, Scope};
-use synco_e2ee::ec::{EcPublicKey, EcdhSecret};
+use synco_e2ee::delegation::{self, DelegationContext, RuntimeKexSecret, Scope};
+use synco_e2ee::identity_key::IdentitySignKey;
+use synco_e2ee::pq::KemSecret;
 
 fn ouvrir(
-    kex: &EcdhSecret,          // clé privée kex du runtime
-    user_sign_key: &EcPublicKey, // clé de signature de l'utilisateur, épinglée (TOFU)
+    kex: &KemSecret,           // clé privée kex du runtime
+    user_sign_key: &IdentitySignKey, // identité de l'utilisateur (ECDSA ou ML-DSA-87), épinglée
     fpr_hex: &str,             // empreinte du runtime
     wrap: &str,
     mandate_signature: &str,
@@ -81,7 +83,7 @@ fn ouvrir(
         runtime_id: "7d3f2c1e-8a4b-4c6d-9e0f-1a2b3c4d5e6f",
         org_id: "cm3orgexample0000000000001",
         fpr_hex,
-        kex,
+        kex: RuntimeKexSecret::MlKem(kex),
         max_lifetime_secs: 7 * 86_400,
     };
     // Contrôles de 03 §4 (identité, horloge, empreinte, mandat sur CETTE enveloppe) puis ouverture.

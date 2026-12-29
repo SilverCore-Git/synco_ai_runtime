@@ -482,16 +482,25 @@ mod tests {
     fn la_cle_de_memoire_ne_touche_jamais_le_disque_et_part_avec_la_delegation() {
         use crate::vault::{OpenDelegation, Vault};
         use runtime_protocol::pipe::KeyKind;
-        use synco_e2ee::delegation::{self, DelegationContext, DelegationKey, EntryKind, RuntimeSelf, Scope};
-        use synco_e2ee::ec::{EcSigningKey, EcdhSecret};
+        use synco_e2ee::delegation::{
+            self, DelegationContext, DelegationKey, EntryKind, RuntimeKexSecret, RuntimeSelf, Scope,
+        };
+        use synco_e2ee::ec::EcSigningKey;
+        use synco_e2ee::pq::KemSecret;
         use synco_e2ee::{OsRandom, SymmetricKey};
 
         let mk = [0x6d_u8; 32];
         let keys = crate::keys::generate().unwrap();
         let dir = setup(&keys);
-        let kex = EcdhSecret::generate(&mut OsRandom).unwrap();
+        let kex = KemSecret::generate(&mut OsRandom).unwrap();
         let fpr = "ab".repeat(32);
-        let me = RuntimeSelf { runtime_id: "rt1", org_id: "org1", fpr_hex: &fpr, kex: &kex, max_lifetime_secs: 86_400 };
+        let me = RuntimeSelf {
+            runtime_id: "rt1",
+            org_id: "org1",
+            fpr_hex: &fpr,
+            kex: RuntimeKexSecret::MlKem(&kex),
+            max_lifetime_secs: 86_400,
+        };
         let ctx = DelegationContext {
             user_id: "u1".into(),
             org_id: "org1".into(),
@@ -503,7 +512,7 @@ mod tests {
         };
         let user = EcSigningKey::generate(&mut OsRandom).unwrap();
         let dk = DelegationKey::generate(&mut OsRandom).unwrap();
-        let wrap = delegation::seal_delegation(&ctx, &kex.public_key().unwrap(), &dk, &mut OsRandom).unwrap();
+        let wrap = delegation::seal_delegation_v2(&ctx, kex.public_key(), &dk, &mut OsRandom).unwrap();
         let sig = delegation::sign_mandate(&user, &ctx, &fpr, &wrap).unwrap();
         let ct =
             delegation::seal_entry(&dk, &ctx, EntryKind::Memory, "u1", 1, &SymmetricKey::from_bytes(mk), &mut OsRandom)

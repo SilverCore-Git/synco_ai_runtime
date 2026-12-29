@@ -253,7 +253,7 @@ impl Runtime {
     async fn try_repair(&self, repair: &Repair, net_down: &AtomicBool) -> Verdict {
         let (thread_id, user_id, delegation_id) = (&repair.thread_id, &repair.user_id, &repair.delegation_id);
         let ctx = synco_e2ee::keys::thread_context(thread_id);
-        let body = {
+        let key = {
             let mut st = self.state.lock().await;
             if st.org_id.is_none() {
                 return Verdict::Drop;
@@ -301,27 +301,38 @@ impl Runtime {
                 return Verdict::Pending;
             }
             // (3) Clé du salon détenue dans cette délégation.
-            let Some(key) = delegation.thread_key(thread_id, 1) else {
+            let Some(key) = delegation.thread_key(thread_id, 1).cloned() else {
                 drop(st);
                 self.warn_limited("envelope_reset_key_missing", "clé du salon non détenue");
                 return Verdict::Pending;
             };
-            let Ok(sig) = synco_e2ee::keys::sign_rt1_envelope(self.keys.csk(), key.as_bytes(), &ctx, 1, delegation_id)
-            else {
-                drop(st);
-                self.warn_limited("envelope_reset_sign_failed", "signature impossible");
-                return Verdict::Drop;
-            };
+            // Doublon écarté avant de signer : la signature ML-DSA-87 est coûteuse.
             if !st.repose_inflight.insert(thread_id.clone()) {
                 return Verdict::Busy;
             }
-            serde_json::json!({
-                "delegationId": delegation_id, "ctx": ctx, "version": 1,
-                "commitment": sig.commitment, "signature": sig.signature,
-            })
-            .to_string()
-            .into_bytes()
+            key
         };
+        // Signature hors du verrou d'état (ML-DSA-87, D42).
+        let signed = synco_e2ee::keys::sign_rt1_envelope_pq(
+            self.keys.csk(),
+            key.as_bytes(),
+            &ctx,
+            1,
+            delegation_id,
+            &mut synco_e2ee::OsRandom,
+        );
+        drop(key);
+        let Ok(sig) = signed else {
+            self.state.lock().await.repose_inflight.remove(thread_id);
+            self.warn_limited("envelope_reset_sign_failed", "signature impossible");
+            return Verdict::Drop;
+        };
+        let body = serde_json::json!({
+            "delegationId": delegation_id, "ctx": ctx, "version": 1,
+            "commitment": sig.commitment, "signature": sig.signature,
+        })
+        .to_string()
+        .into_bytes();
         // Pannes passagères (réseau, 5xx) : jusqu'à trois essais, puis la demande reste dans la file
         // (rejouée à la reconnexion) ; tout refus de l'API est définitif (`envelope_exists`,
         // `forbidden`, `not_found`… : un humain ou une autre réparation a déjà tranché).

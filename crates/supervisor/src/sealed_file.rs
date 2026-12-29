@@ -52,12 +52,43 @@ impl MacKey {
     /// Dérive la clé du fichier `label` (une étiquette distincte par fichier : un fichier ne se
     /// substitue pas à un autre).
     pub fn derive(keys: &RuntimeKeys, label: &str) -> Result<Self> {
-        let secret = keys.to_secret_bytes();
+        Self::derive_from_secret(&keys.to_secret_bytes(), label)
+    }
+
+    /// Comme [`Self::derive`], depuis les octets déscellés d'un coffre (y compris un `SRK1` en cours
+    /// de mise à niveau, [`reseal_bytes`]).
+    pub fn derive_from_secret(secret: &[u8], label: &str) -> Result<Self> {
         let info = format!("file:{label}");
-        hkdf32(secret.as_slice(), SALT, info.as_bytes())
+        hkdf32(secret, SALT, info.as_bytes())
             .map(Self)
             .map_err(|_| Error::KeyStore("dérivation de la clé de MAC".into()))
     }
+}
+
+/// Forme scellée stricte (exactement `v`, `org`, `body`, `mac`, `v` courant) et MAC valide sous `key`.
+fn open_sealed(bytes: &[u8], key: &MacKey) -> Option<Sealed> {
+    let value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    let sealed_shape = value.as_object().is_some_and(|o| {
+        o.len() == 4 && o.contains_key("v") && o.contains_key("org") && o.contains_key("body") && o.contains_key("mac")
+    });
+    if !sealed_shape {
+        return None;
+    }
+    let sealed = serde_json::from_value::<Sealed>(value).ok()?;
+    let valid = sealed.v == FORMAT
+        && from_b64u(&sealed.mac)
+            .is_ok_and(|tag| hmac_sha256_verify(key.0.as_slice(), &mac_input(&sealed.org, &sealed.body), &tag));
+    valid.then_some(sealed)
+}
+
+/// Re-scelle un fichier lu sous `old` avec `new`, contenu inchangé (mise à niveau du coffre
+/// `SRK1` → `SRK2`, D37). `None` : MAC invalide sous `old` (le fichier reste tel quel ; son
+/// chargement le mettra de côté avec l'alerte habituelle).
+#[must_use]
+pub fn reseal_bytes(bytes: &[u8], old: &MacKey, new: &MacKey) -> Option<Vec<u8>> {
+    let Sealed { v, org, body, .. } = open_sealed(bytes, old)?;
+    let tag = hmac_sha256(new.0.as_slice(), &mac_input(&org, &body)).ok()?;
+    serde_json::to_vec(&Sealed { v, org, body, mac: b64u(&tag) }).ok()
 }
 
 /// Entrée du MAC : l'org (précédée de sa longueur, pour que org et corps ne se confondent pas) puis le corps.
@@ -153,30 +184,10 @@ impl SealedFile {
     }
 
     fn decode<T: DeserializeOwned>(&mut self, bytes: &[u8]) -> Loaded<T> {
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-            return Loaded::Tampered;
-        };
         // Forme scellée : exactement `v`, `org`, `body`, `mac`. Toute autre forme est refusée.
-        let sealed_shape = value.as_object().is_some_and(|o| {
-            o.len() == 4
-                && o.contains_key("v")
-                && o.contains_key("org")
-                && o.contains_key("body")
-                && o.contains_key("mac")
-        });
-        if !sealed_shape {
-            return Loaded::Tampered;
-        }
-        let Ok(sealed) = serde_json::from_value::<Sealed>(value) else {
+        let Some(sealed) = open_sealed(bytes, &self.key) else {
             return Loaded::Tampered;
         };
-        let valid = sealed.v == FORMAT
-            && from_b64u(&sealed.mac).is_ok_and(|tag| {
-                hmac_sha256_verify(self.key.0.as_slice(), &mac_input(&sealed.org, &sealed.body), &tag)
-            });
-        if !valid {
-            return Loaded::Tampered;
-        }
         match serde_json::from_str(&sealed.body) {
             Ok(v) => {
                 self.org = Some(sealed.org);
@@ -273,6 +284,26 @@ mod tests {
     }
 
     type M = BTreeMap<String, String>;
+
+    #[test]
+    fn rescelle_sous_une_autre_cle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = file(dir.path(), "a");
+        assert!(f.bind_org("org1"));
+        f.mark_dirty();
+        let mut m = M::new();
+        m.insert("t".into(), "u".into());
+        f.flush(&m).unwrap();
+        let path = dir.path().join("x.json");
+        let key = |l: &str| MacKey(Zeroizing::new(synco_e2ee::primitives::sha256(l.as_bytes())));
+        let resealed = reseal_bytes(&std::fs::read(&path).unwrap(), &key("a"), &key("b")).unwrap();
+        std::fs::write(&path, resealed).unwrap();
+        assert_eq!(file(dir.path(), "a").load::<M>().unwrap(), Loaded::Tampered, "ancienne clé refusée");
+        assert_eq!(file(dir.path(), "b").load::<M>().unwrap(), Loaded::Sealed(m));
+        // MAC invalide sous l'ancienne clé : rien n'est rescellé.
+        assert!(reseal_bytes(&std::fs::read(&path).unwrap(), &key("a"), &key("c")).is_none());
+        assert!(reseal_bytes(b"pas du json", &key("a"), &key("c")).is_none());
+    }
 
     #[test]
     fn scelle_puis_relu_et_altere() {

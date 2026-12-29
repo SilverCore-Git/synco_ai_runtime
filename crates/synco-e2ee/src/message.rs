@@ -156,6 +156,10 @@ pub fn thread_aad_v3(thread_id: &str, sender_id: &str, client_msg_id: &str, auth
     format!("synco-msg-v3|{thread_id}|{sender_id}|{client_msg_id}|{author}|rev:{rev}")
 }
 
+/// Domaine FIPS 204 de la signature ML-DSA-87 de la `csk` d'un runtime v2 sur un message `m3` d'auteur
+/// `rt1:` (D44, octets de [`thread_signed_v3`] inchangés).
+pub const RT_MESSAGE_DOMAIN: &str = "synco-e5-rt-message";
+
 /// Octets signés d'un `m3` ; `td` (auteur `rt1:`) est couvert par la signature `csk` (PC97).
 #[allow(clippy::too_many_arguments, reason = "octets du format, champ par champ comme la spec")]
 #[must_use]

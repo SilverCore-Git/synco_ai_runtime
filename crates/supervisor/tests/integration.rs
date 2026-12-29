@@ -25,8 +25,8 @@ use synco_ai_runtime::config::Config;
 use synco_ai_runtime::launcher::InProcessStubLauncher;
 use synco_ai_runtime::seal::{self, Backend, KdfParams, PassphraseSource};
 use synco_e2ee::delegation::{self, DelegationContext, DelegationKey, EntryKind, Scope};
-use synco_e2ee::ec::{EcSigningKey, EcdhSecret};
-use synco_e2ee::runtime_cert::{self, ChallengePurpose, ChallengeRequest, RuntimeCertificate, UrlPolicy};
+use synco_e2ee::ec::EcSigningKey;
+use synco_e2ee::runtime_cert::{self, ChallengePurpose, ChallengeRequestV2, RuntimeCertificate, RuntimeCsk, UrlPolicy};
 use synco_e2ee::session::{self, FieldName};
 use synco_e2ee::{OsRandom, SymmetricKey};
 use tokio_tungstenite::tungstenite::Message;
@@ -99,7 +99,7 @@ fn owner_pin() -> &'static str {
 /// Délégation : mandat signé par `signer`, enveloppe vers `kex`, entrées `conv` et `thread`.
 #[allow(clippy::too_many_arguments, reason = "paramètres indépendants d'un banc d'essai")]
 fn delegation_record(
-    kex: &synco_e2ee::ec::EcPublicKey,
+    kex: &str,
     fpr: &str,
     runtime_id: &str,
     user: &str,
@@ -119,7 +119,7 @@ fn delegation_record(
         exp: iat + 7 * 86_400,
     };
     let dk = DelegationKey::generate(&mut OsRandom).unwrap();
-    let wrap = delegation::seal_delegation(&ctx, kex, &dk, &mut OsRandom).unwrap();
+    let wrap = delegation::seal_delegation_v2(&ctx, kex, &dk, &mut OsRandom).unwrap();
     let sig = match mandate {
         Mandate::V1 => delegation::sign_mandate(signer, &ctx, fpr, &wrap).unwrap(),
         Mandate::V2(mode, pin) => delegation::sign_mandate_v2(signer, &ctx, fpr, &wrap, pin, mode).unwrap(),
@@ -235,17 +235,17 @@ async fn setup_hops_mandate(
         serial: 1,
     };
     let signature = cert.sign(&admin, UrlPolicy::Production).unwrap();
-    let jwk = |k: &synco_e2ee::ec::EcPublicKey| serde_json::from_str::<Value>(&k.to_canonical()).unwrap();
+    let jwk = |k: String| serde_json::from_str::<Value>(&k).unwrap();
     let certificate = json!({
-        "v": 1, "orgId": ORG, "runtimeId": keys.runtime_id(), "url": PUBLIC_URL,
-        "keys": { "sig": keys.public().sig_b64u(), "kex": jwk(&keys.public().kex), "csk": jwk(&keys.public().csk) },
+        "v": 2, "orgId": ORG, "runtimeId": keys.runtime_id(), "url": PUBLIC_URL,
+        "keys": { "sig": keys.public().sig_b64u(), "kex": jwk(keys.public().kex.canonical()), "csk": jwk(keys.public().csk.canonical()) },
         "adminId": cert.admin_id, "issuedAt": cert.issued_at, "serial": 1, "signature": signature,
     });
 
     // Utilisateur légitime ; un second dont l'API sert une délégation altérée (`exp`).
     let user_key = EcSigningKey::generate(&mut OsRandom).unwrap();
     let bad_key = EcSigningKey::generate(&mut OsRandom).unwrap();
-    let kex = keys.public().kex.clone();
+    let kex = keys.public().kex.canonical();
     let fpr = keys.fingerprint_hex().to_owned();
     let (mut good, mut good_entries) =
         delegation_record(&kex, &fpr, keys.runtime_id(), USER, "d-good", &user_key, 0, mandate);
@@ -503,34 +503,39 @@ async fn aller_retour(env: Env, expected: &str) {
         http.get(format!("{base}/v1/identity")).header("origin", "https://evil.example.com").send().await.unwrap();
     assert!(other.headers().get("access-control-allow-origin").is_none());
 
-    // Défi de possession (01 §5) vérifié côté client avec les clés publiées.
-    let eph = EcdhSecret::generate(&mut OsRandom).unwrap();
-    let request = ChallengeRequest {
-        purpose: ChallengePurpose::Delegate,
-        org_id: ORG.into(),
-        user_id: USER.into(),
-        nonce: [7; 32],
-        client_eph: eph.public_key().unwrap(),
-    };
-    let body = json!({
-        "v": 1, "purpose": "delegate", "orgId": ORG, "userId": USER,
-        "nonce": synco_e2ee::encoding::b64u(&[7; 32]),
-        "clientEph": serde_json::from_str::<Value>(&request.client_eph.to_canonical()).unwrap(),
-    });
+    // Défi de possession v2 (D39) vérifié côté client avec les clés publiées.
+    assert_eq!(identity["v"], 2);
+    let kex = identity["keys"]["kex"].to_string();
+    let (request, ss) = ChallengeRequestV2::new(ChallengePurpose::Delegate, ORG, USER, &kex, &mut OsRandom).unwrap();
     let answer: Value = serde_json::from_str(
-        &http.post(format!("{base}/v1/challenge")).body(body.to_string()).send().await.unwrap().text().await.unwrap(),
+        &http
+            .post(format!("{base}/v1/challenge"))
+            .body(request.to_json().to_string())
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
     )
     .unwrap();
-    runtime_cert::verify_challenge_response(
+    assert_eq!(answer["v"], 2);
+    runtime_cert::verify_challenge_response_v2(
         &request,
         rt.keys.runtime_id(),
         rt.keys.fingerprint_hex(),
-        &eph,
+        &ss,
         rt.keys.public(),
         answer["mac"].as_str().unwrap(),
         answer["sig"].as_str().unwrap(),
     )
     .expect("défi correct");
+    // Défi v1 (app d'avant la P3) : refus explicite, un runtime v2 n'a plus de clés EC.
+    let v1 = json!({ "v": 1, "purpose": "delegate", "orgId": ORG, "userId": USER, "nonce": "x", "clientEph": {} });
+    let old = http.post(format!("{base}/v1/challenge")).body(v1.to_string()).send().await.unwrap();
+    assert_eq!(old.status(), 400);
+    let old: Value = serde_json::from_str(&old.text().await.unwrap()).unwrap();
+    assert_eq!(old["error"], "challenge_version_unsupported");
     let refused = http.post(format!("{base}/v1/challenge")).body("{}").send().await.unwrap();
     assert_eq!(refused.status(), 400);
 
@@ -646,8 +651,10 @@ fn all_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 fn assert_no_private_key_on_disk(env: &Env) {
-    let privates: Vec<&[u8]> = env.keys_secret[4 + 1 + 36..].chunks(32).collect();
-    assert_eq!(privates.len(), 3);
+    // sig (32), graine kex (64), graine csk (32) : D37.
+    let rest = &env.keys_secret[4 + 1 + 36..];
+    let privates: Vec<&[u8]> = vec![&rest[..32], &rest[32..96], &rest[96..]];
+    assert_eq!(privates[2].len(), 32);
     let mut files = 0;
     for path in all_files(&env.state_dir) {
         let bytes = std::fs::read(path).unwrap();
@@ -1124,7 +1131,7 @@ async fn enveloppe_rt1_reposee_apres_reinitialisation() {
         commitment: body["commitment"].as_str().unwrap().to_owned(),
         signature: body["signature"].as_str().unwrap().to_owned(),
     };
-    let csk = rt.keys.csk().public_key().unwrap();
+    let csk = rt.keys.public().csk.clone();
     synco_e2ee::keys::verify_rt1_envelope(
         &csk,
         &THREAD_KEY,
@@ -1574,7 +1581,7 @@ async fn reparation_avec_delegation_renouvelee() {
         commitment: body["commitment"].as_str().unwrap().to_owned(),
         signature: body["signature"].as_str().unwrap().to_owned(),
     };
-    let csk = rt.keys.csk().public_key().unwrap();
+    let csk = rt.keys.public().csk.clone();
     assert_eq!(body["delegationId"], "d-good");
     synco_e2ee::keys::verify_rt1_envelope(&csk, &THREAD_KEY, &ctx, 1, "d-good", &envelope)
         .expect("délégation de la trame");
@@ -1582,12 +1589,14 @@ async fn reparation_avec_delegation_renouvelee() {
         synco_e2ee::keys::verify_rt1_envelope(&csk, &THREAD_KEY, &ctx, 1, "d-creatrice", &envelope).is_err(),
         "l'enveloppe ne vaut pas pour la délégation du créateur"
     );
-    // Signature déterministe : l'API (qui compare la signature) répond `updated: 0` à un rejeu.
-    let again = synco_e2ee::keys::sign_rt1_envelope(rt.keys.csk(), &THREAD_KEY, &ctx, 1, "d-good").unwrap();
-    assert_eq!(
-        (again.commitment.as_str(), again.signature.as_str()),
-        (envelope.commitment.as_str(), envelope.signature.as_str())
-    );
+    // ML-DSA « hedged » (D24) : une nouvelle signature diffère mais reste valide. L'API répond alors
+    // `envelope_exists` à un rejeu (au lieu de `updated: 0`), refus définitif qui retire l'entrée :
+    // l'enveloppe est déjà posée.
+    let again =
+        synco_e2ee::keys::sign_rt1_envelope_pq(rt.keys.csk(), &THREAD_KEY, &ctx, 1, "d-good", &mut OsRandom).unwrap();
+    assert_eq!(again.commitment, envelope.commitment);
+    assert_ne!(again.signature, envelope.signature);
+    synco_e2ee::keys::verify_rt1_envelope(&csk, &THREAD_KEY, &ctx, 1, "d-good", &again).unwrap();
     if std::env::var_os("L08C_WRITE_FIXTURES").is_some() {
         let fixture = json!({
             "description": "Réparation d'enveloppe rt1 avec délégation renouvelée (produit par le superviseur, relu par verifyRt1Envelope de synco_app).",
@@ -1596,7 +1605,7 @@ async fn reparation_avec_delegation_renouvelee() {
                 "commitment": envelope.commitment, "signature": envelope.signature,
                 "delegationId": "d-good", "creatorDelegationId": "d-creatrice",
                 "keyHex": synco_e2ee::encoding::hex(&THREAD_KEY),
-                "cskPublic": serde_json::from_str::<Value>(&csk.to_canonical()).unwrap(),
+                "cskPublic": serde_json::from_str::<Value>(&csk.canonical()).unwrap(),
             },
         });
         std::fs::write(
@@ -1613,7 +1622,12 @@ async fn reparation_avec_delegation_renouvelee() {
 fn vecteur_croise_delegation_renouvelee_relu_par_rust() {
     let f: Value = serde_json::from_str(include_str!("fixtures/repose-delegation-renouvelee.json")).unwrap();
     let t = &f["thread"];
-    let csk = synco_e2ee::ec::EcPublicKey::from_canonical(&t["cskPublic"].to_string()).unwrap();
+    // Fixture d'un runtime v1 (csk EC) ou v2 (csk ML-DSA-87, D42) : l'algorithme suit la clé.
+    let csk_text = t["cskPublic"].to_string();
+    let csk = synco_e2ee::ec::EcPublicKey::from_canonical(&csk_text)
+        .map(RuntimeCsk::Ec)
+        .or_else(|_| RuntimeCsk::ml_dsa87(&csk_text))
+        .unwrap();
     let key = synco_e2ee::encoding::from_hex(t["keyHex"].as_str().unwrap()).unwrap();
     let envelope = synco_e2ee::keys::KeyEnvelopeSignature {
         commitment: t["commitment"].as_str().unwrap().to_owned(),
@@ -2291,13 +2305,7 @@ fn sign_cases() -> Vec<SignCase> {
 /// réponses, les demandes et la `csk` du runtime.
 async fn sign_under_mandate(
     mandate: Mandate,
-) -> (
-    Option<String>,
-    Vec<wire::MessageSignatureMsg>,
-    Vec<wire::SignMessageReq>,
-    Vec<(&'static str, u16)>,
-    synco_e2ee::ec::EcPublicKey,
-) {
+) -> (Option<String>, Vec<wire::MessageSignatureMsg>, Vec<wire::SignMessageReq>, Vec<(&'static str, u16)>, RuntimeCsk) {
     type Seen =
         (Option<Option<String>>, Vec<wire::MessageSignatureMsg>, Vec<wire::SignMessageReq>, Vec<(&'static str, u16)>);
     let seen = Arc::new(std::sync::Mutex::new(Seen::default()));
@@ -2397,7 +2405,7 @@ async fn sign_under_mandate(
     authorize(&env).await;
     env.api.push(json!({ "type": "conversation.wake", "sessionId": SESSION, "authId": AUTH, "reason": "inbox" }));
     wait_until("signatures rendues", || seen.lock().unwrap().0.is_some()).await;
-    let csk = env.running.runtime.keys.csk().public_key().unwrap();
+    let csk = env.running.runtime.keys.public().csk.clone();
     let (deleg, out, reqs, relayed) = seen.lock().unwrap().clone();
     synco_ai_runtime::app::shutdown(&env.running.runtime).await;
     (deleg.flatten(), out, reqs, relayed, csk)
@@ -2454,10 +2462,13 @@ async fn sign_message_lie_le_contenu_signe_a_l_action() {
         Some(&ok.td),
     );
     let sig = synco_e2ee::encoding::from_b64(out[0].signature.as_deref().unwrap()).unwrap();
-    assert!(csk.verify(bytes.as_bytes(), &sig), "octets reconstruits par le superviseur, td compris");
+    let domain = synco_e2ee::message::RT_MESSAGE_DOMAIN;
+    assert!(csk.verify(bytes.as_bytes(), &sig, domain), "octets reconstruits par le superviseur, td compris");
+    // D44 : ML-DSA-87 au domaine des messages, pas à celui des enveloppes rt1.
+    assert!(!csk.verify(bytes.as_bytes(), &sig, "synco-e5-rt-entry"));
     // Sans `td` dans les octets, la signature ne vaut rien (la csk couvre la déclaration).
     let without = bytes.rsplit_once('|').unwrap().0;
-    assert!(!csk.verify(without.as_bytes(), &sig));
+    assert!(!csk.verify(without.as_bytes(), &sig, domain));
     // Relecture M5 : seules les écritures dont les `references` sont exactement les jetons du texte
     // déclaré partent vers l'API (0 = refusé au relais, sans appel).
     let passed: Vec<(&str, bool)> = relayed.iter().map(|(n, s)| (*n, *s != 0)).collect();

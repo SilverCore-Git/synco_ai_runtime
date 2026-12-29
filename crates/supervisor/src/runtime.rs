@@ -13,7 +13,7 @@ use runtime_protocol::pipe::{
 };
 use runtime_protocol::stream::{ApiEvent, EntryKindName};
 use runtime_protocol::ticket::RevokedUser;
-use synco_e2ee::delegation::{DelegationContext, MandateMode, MandateVersion, RuntimeSelf, Scope, ServedMandate};
+use synco_e2ee::delegation::{DelegationContext, MandateMode, RuntimeKexSecret, RuntimeSelf, Scope, ServedMandate};
 use synco_e2ee::identity::IdentityTransition;
 use tokio::sync::{Mutex, Notify, watch};
 use zeroize::Zeroizing;
@@ -287,13 +287,14 @@ impl Runtime {
             runtime_id: self.keys.runtime_id(),
             org_id: &org_id,
             fpr_hex: self.keys.fingerprint_hex(),
-            kex: self.keys.kex(),
+            kex: RuntimeKexSecret::MlKem(self.keys.kex()),
             max_lifetime_secs: self.config.delegation.max_lifetime_secs(),
         };
         let served = ServedMandate {
             version: record.mandate_version,
             mode: record.mode.as_deref(),
             owner_rsa_spki_hex: record.owner_rsa_spki_hex.as_deref(),
+            owner_enc_key_fp: record.owner_enc_key_fp.as_deref(),
         };
         let mut opened = OpenDelegation::accept_versioned(
             &me,
@@ -306,7 +307,7 @@ impl Runtime {
         )
         .map_err(|_| unusable)?;
         if !self.config.autonomy.allowed
-            && opened.mandate().version == MandateVersion::V2
+            && opened.mandate().version.carries_mode()
             && opened.mandate().mode == MandateMode::Auto
         {
             // 12 §10.3 : traité comme `plan`, aucune signature `rt1` ; signalé au dashboard.

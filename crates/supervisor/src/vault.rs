@@ -13,8 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use runtime_protocol::pipe::{KeyEntry, KeyKind};
 use synco_e2ee::SymmetricKey;
 use synco_e2ee::delegation::{
-    self, DelegationContext, DelegationKey, EntryKind, MandateMode, MandateVersion, RuntimeSelf, ServedMandate,
-    VerifiedMandate,
+    self, DelegationContext, DelegationKey, EntryKind, MandateMode, RuntimeSelf, ServedMandate, VerifiedMandate,
 };
 use synco_e2ee::ec::EcPublicKey;
 use zeroize::Zeroizing;
@@ -100,7 +99,7 @@ impl OpenDelegation {
     /// configuration l'autorise (`autonomy.allowed`) ; sinon `plan`.
     #[must_use]
     pub fn effective_mode(&self, autonomy_allowed: bool) -> MandateMode {
-        if autonomy_allowed && self.mandate.version == MandateVersion::V2 && self.mandate.mode == MandateMode::Auto {
+        if autonomy_allowed && self.mandate.version.carries_mode() && self.mandate.mode == MandateMode::Auto {
             MandateMode::Auto
         } else {
             MandateMode::Plan
@@ -256,11 +255,11 @@ impl Vault {
         self.by_user.values_mut().find(|d| d.ctx.delegation_id == delegation_id)
     }
 
-    /// Épingle RSA du propriétaire signée dans son mandat v2 courant (12 §10.3, PC46) ; `None` pour un
-    /// mandat v1 ou sans délégation ouverte.
+    /// Épingle de la clé de chiffrement du propriétaire (RSA ou ML-KEM) signée dans son mandat v2 ou v3
+    /// courant (12 §10.3, PC46, D41) ; `None` pour un mandat v1 ou sans délégation ouverte.
     #[must_use]
     pub fn owner_pin(&self, user_id: &str, now: u64) -> Option<&str> {
-        self.by_user.get(user_id).filter(|d| d.ctx.exp > now)?.mandate.owner_rsa_spki_hex.as_deref()
+        self.by_user.get(user_id).filter(|d| d.ctx.exp > now)?.mandate.owner_enc_key_fp.as_deref()
     }
 
     /// Retire (efface) la délégation d'un utilisateur.
@@ -411,11 +410,13 @@ impl Vault {
 mod tests {
     use super::*;
     use synco_e2ee::OsRandom;
+    use synco_e2ee::delegation::RuntimeKexSecret;
     use synco_e2ee::delegation::Scope;
-    use synco_e2ee::ec::{EcSigningKey, EcdhSecret};
+    use synco_e2ee::ec::EcSigningKey;
+    use synco_e2ee::pq::KemSecret;
 
     pub(crate) struct Fixture {
-        pub kex: EcdhSecret,
+        pub kex: KemSecret,
         pub fpr: String,
     }
 
@@ -436,7 +437,7 @@ mod tests {
             runtime_id: "7d3f2c1e-8a4b-4c6d-9e0f-1a2b3c4d5e6f",
             org_id: "org1",
             fpr_hex: &f.fpr,
-            kex: &f.kex,
+            kex: RuntimeKexSecret::MlKem(&f.kex),
             max_lifetime_secs: 30 * 86_400,
         }
     }
@@ -448,7 +449,7 @@ mod tests {
         entries: &[(&str, &str, [u8; 32])],
     ) -> (String, String, Vec<(String, String, String)>) {
         let dk = DelegationKey::generate(&mut OsRandom).unwrap();
-        let wrap = delegation::seal_delegation(c, &f.kex.public_key().unwrap(), &dk, &mut OsRandom).unwrap();
+        let wrap = delegation::seal_delegation_v2(c, f.kex.public_key(), &dk, &mut OsRandom).unwrap();
         let sig = delegation::sign_mandate(user_key, c, &f.fpr, &wrap).unwrap();
         let entries = entries
             .iter()
@@ -470,7 +471,7 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
-        Fixture { kex: EcdhSecret::generate(&mut OsRandom).unwrap(), fpr: "ab".repeat(32) }
+        Fixture { kex: KemSecret::generate(&mut OsRandom).unwrap(), fpr: "ab".repeat(32) }
     }
 
     #[test]

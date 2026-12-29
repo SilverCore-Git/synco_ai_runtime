@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use runtime_protocol::client::MAX_CLIENT_FRAME_BYTES;
 use runtime_protocol::ids::is_identifier;
-use synco_e2ee::runtime_cert::{ChallengeRequest, respond_challenge};
+use synco_e2ee::runtime_cert::{ChallengeRequestV2, challenge_version, respond_challenge_v2};
 use tokio::sync::Mutex;
 
 use crate::ratelimit::{KeyedWindows, Window};
@@ -190,12 +190,24 @@ async fn challenge(
     }
     let invalid = || json(StatusCode::BAD_REQUEST, &serde_json::json!({ "error": "challenge_invalid" }));
     let Ok(text) = core::str::from_utf8(&body) else { return invalid() };
-    let Ok(request) = ChallengeRequest::from_json(text) else { return invalid() };
+    // Clés v2 seulement (D37) : un défi v1 (app d'avant la P3) ne peut pas recevoir de réponse.
+    if challenge_version(text) == Ok(1) {
+        return json(StatusCode::BAD_REQUEST, &serde_json::json!({ "error": "challenge_version_unsupported" }));
+    }
+    let Ok(request) = ChallengeRequestV2::from_json(text) else { return invalid() };
     let keys = &state.rt.keys;
-    match respond_challenge(&request, keys.runtime_id(), keys.fingerprint_hex(), keys.kex(), keys.csk()) {
+    let response = respond_challenge_v2(
+        &request,
+        keys.runtime_id(),
+        keys.fingerprint_hex(),
+        keys.kex(),
+        keys.csk(),
+        &mut synco_e2ee::OsRandom,
+    );
+    match response {
         Ok(r) => json(
             StatusCode::OK,
-            &serde_json::json!({ "v": 1, "runtimeId": keys.runtime_id(), "mac": r.mac_b64u(), "sig": r.sig_b64u() }),
+            &serde_json::json!({ "v": 2, "runtimeId": keys.runtime_id(), "mac": r.mac_b64u(), "sig": r.sig_b64u() }),
         ),
         Err(_) => invalid(),
     }

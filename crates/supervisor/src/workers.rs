@@ -350,7 +350,14 @@ pub(crate) async fn created_key(
     };
     let ctx = synco_e2ee::keys::thread_context(&reference);
     let delegation_id = delegation.delegation_id().to_owned();
-    let signed = synco_e2ee::keys::sign_rt1_envelope(rt.keys.csk(), key.as_bytes(), &ctx, 1, &delegation_id);
+    let signed = synco_e2ee::keys::sign_rt1_envelope_pq(
+        rt.keys.csk(),
+        key.as_bytes(),
+        &ctx,
+        1,
+        &delegation_id,
+        &mut synco_e2ee::OsRandom,
+    );
     let sealed = delegation.seal_created_thread_entry(&reference, &key);
     match (signed, sealed) {
         (Ok(sig), Ok(ciphertext)) => {
@@ -459,11 +466,18 @@ pub(crate) async fn sign_message(
         req.rev,
         Some(&req.td),
     );
-    let signature = synco_e2ee::encoding::b64(&rt.keys.csk().sign(bytes.as_bytes()));
-    if let Some(WorkerState::Running(w)) = st.convs.get_mut(session).map(|c| &mut c.worker) {
+    drop(st);
+    // D44 : octets inchangés, ML-DSA-87 de la `csk` au domaine `synco-e5-rt-message`, hors du verrou
+    // d'état (signature coûteuse). Le worker n'a pas encore la réponse : l'ordre est préservé.
+    let Ok(signature) =
+        rt.keys.csk().sign(bytes.as_bytes(), synco_e2ee::message::RT_MESSAGE_DOMAIN, &mut synco_e2ee::OsRandom)
+    else {
+        return refuse("sign_refused");
+    };
+    let signature = synco_e2ee::encoding::b64(&signature);
+    if let Some(WorkerState::Running(w)) = rt.state.lock().await.convs.get_mut(session).map(|c| &mut c.worker) {
         w.signed_references.insert(signature.clone(), mentions);
     }
-    drop(st);
     pipe::MessageSignatureMsg { id: req.id.clone(), signature: Some(signature), error: None }
 }
 

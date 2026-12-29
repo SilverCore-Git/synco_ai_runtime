@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 use crate::config::{KeySealing, SealingMode};
 use crate::error::{Error, Result};
 use crate::keys::RuntimeKeys;
+use crate::sealed_file::MacKey;
 
 /// Fichier scellé par phrase de passe.
 pub const PASSPHRASE_FILE: &str = "keys.sealed";
@@ -197,7 +198,8 @@ fn existing(dir: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
     (p.exists().then_some(p), c.exists().then_some(c))
 }
 
-/// Ouvre les clés existantes, ou `None` s'il n'y en a pas.
+/// Ouvre les clés existantes, ou `None` s'il n'y en a pas. Un coffre `SRK1` est mis à niveau en
+/// `SRK2` (D37, [`resolve`]) ; il faut alors pouvoir réécrire le coffre.
 pub fn load(dir: &Path, backend: &Backend) -> Result<Option<RuntimeKeys>> {
     match existing(dir) {
         (Some(_), Some(_)) => Err(ks(format!("{PASSPHRASE_FILE} et {CRED_FILE} coexistent : en garder un seul"))),
@@ -207,15 +209,106 @@ pub fn load(dir: &Path, backend: &Backend) -> Result<Option<RuntimeKeys>> {
                 Backend::Passphrase { source, .. } => source,
                 Backend::SystemdCreds { .. } => &PassphraseSource::Terminal,
             };
-            let secret = open_passphrase_file(&path, source)?;
-            Ok(Some(RuntimeKeys::from_secret_bytes(&secret)?))
+            let doc = std::fs::read(&path).map_err(|e| Error::Io(format!("{} : {}", path.display(), e.kind())))?;
+            let passphrase = read_passphrase(source, false)?;
+            let secret = open_with_passphrase(&doc, &passphrase)?;
+            resolve(dir, &secret, |new_secret| {
+                let params = doc_params(&doc)?;
+                let sealed = seal_with_passphrase(new_secret, &passphrase, params, &mut OsRandom)?;
+                write_atomic(&path, &sealed)
+            })
+            .map(Some)
         }
         (None, Some(path)) => {
             let user = matches!(backend, Backend::SystemdCreds { user: true });
             let secret = systemd_decrypt(&path, user)?;
-            Ok(Some(RuntimeKeys::from_secret_bytes(&secret)?))
+            resolve(dir, &secret, |new_secret| systemd_encrypt(new_secret, &path, user)).map(Some)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Mise à niveau SRK1 → SRK2 (E2EE v5, D37)
+// ---------------------------------------------------------------------------
+
+/// Fichiers d'état dont la clé de MAC dérive du coffre ([`crate::sealed_file::MacKey`]).
+const MAC_SEALED_FILES: [&str; 2] = [crate::created_threads::CREATED_THREADS_FILE, crate::repair_queue::REPAIRS_FILE];
+
+fn staged(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.srk2"))
+}
+
+/// Interprète un coffre déscellé. `SRK2` : lu, et une mise à niveau interrompue est achevée. `SRK1` :
+/// `kex` / `csk` remplacées, puis, dans cet ordre, pour survivre à un arrêt à tout moment :
+/// 1. les fichiers d'état sont re-scellés sous la nouvelle clé dans des copies `<nom>.srk2` ;
+/// 2. le coffre est réécrit en `SRK2` (`rewrite`, écriture atomique) ;
+/// 3. les copies remplacent les originaux.
+///
+/// Arrêt avant 2 : coffre `SRK1` et originaux intacts, les copies sont jetées au démarrage suivant.
+/// Arrêt après 2 : coffre `SRK2`, les copies sont mises en place au démarrage suivant. Échec de 2
+/// (droits de `systemd-creds` d'un service, par exemple) : copies jetées et erreur ; la mise à
+/// niveau se fait alors par `synco-ai-runtime pair`.
+fn resolve(dir: &Path, secret: &[u8], rewrite: impl FnOnce(&[u8]) -> Result<()>) -> Result<RuntimeKeys> {
+    if !RuntimeKeys::is_v1_secret(secret) {
+        let keys = RuntimeKeys::from_secret_bytes(secret)?;
+        commit_staged(dir)?;
+        return Ok(keys);
+    }
+    discard_staged(dir);
+    let keys = RuntimeKeys::upgrade_v1(secret, &mut OsRandom)?;
+    stage_state_files(dir, secret, &keys)?;
+    if let Err(e) = rewrite(&keys.to_secret_bytes()) {
+        discard_staged(dir);
+        return Err(ks(format!(
+            "clés v1 à mettre à niveau, coffre non réécrit ({e}) : lancer `synco-ai-runtime pair` avec les droits du coffre"
+        )));
+    }
+    commit_staged(dir)?;
+    tracing::warn!(
+        code = "runtime_keys_upgraded",
+        runtime_id = keys.runtime_id(),
+        "clés kex / csk passées en ML-KEM-1024 / ML-DSA-87 : empreinte et code d'appairage changés, réappairage nécessaire"
+    );
+    Ok(keys)
+}
+
+fn stage_state_files(dir: &Path, old_secret: &[u8], keys: &RuntimeKeys) -> Result<()> {
+    for name in MAC_SEALED_FILES {
+        let path = dir.join(name);
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::Io(format!("{name} : {}", e.kind()))),
+        };
+        let old = MacKey::derive_from_secret(old_secret, name)?;
+        let new = MacKey::derive(keys, name)?;
+        // MAC invalide sous l'ancienne clé : laissé tel quel, son chargement le mettra de côté.
+        if let Some(resealed) = crate::sealed_file::reseal_bytes(&bytes, &old, &new) {
+            write_atomic(&staged(dir, name), &resealed)?;
+        }
+    }
+    Ok(())
+}
+
+fn discard_staged(dir: &Path) {
+    for name in MAC_SEALED_FILES {
+        let _ = std::fs::remove_file(staged(dir, name));
+    }
+}
+
+fn commit_staged(dir: &Path) -> Result<()> {
+    let mut moved = false;
+    for name in MAC_SEALED_FILES {
+        let from = staged(dir, name);
+        if from.exists() {
+            std::fs::rename(&from, dir.join(name)).map_err(|e| Error::Io(format!("{name} : {}", e.kind())))?;
+            moved = true;
+        }
+    }
+    if moved {
+        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| Error::Io(format!("fsync : {}", e.kind())))?;
+    }
+    Ok(())
 }
 
 /// Génère les clés (premier démarrage) et les scelle.
@@ -315,10 +408,10 @@ pub fn open_with_passphrase(doc: &[u8], passphrase: &str) -> Result<Zeroizing<Ve
         .ok_or_else(|| ks("phrase de passe incorrecte ou fichier altéré"))
 }
 
-fn open_passphrase_file(path: &Path, source: &PassphraseSource) -> Result<Zeroizing<Vec<u8>>> {
-    let doc = std::fs::read(path).map_err(|e| Error::Io(format!("{} : {}", path.display(), e.kind())))?;
-    let passphrase = read_passphrase(source, false)?;
-    open_with_passphrase(&doc, &passphrase)
+/// Paramètres Argon2id d'un document scellé (réécriture à l'identique).
+fn doc_params(doc: &[u8]) -> Result<KdfParams> {
+    let file: SealedFile = serde_json::from_slice(doc).map_err(|_| ks(format!("{PASSPHRASE_FILE} illisible")))?;
+    Ok(file.kdf.params())
 }
 
 /// Fichier secret (phrase de passe) : fichier ordinaire, propriétaire = utilisateur du processus,
@@ -571,6 +664,93 @@ mod tests {
         assert!(open_with_passphrase(&altered, "une phrase assez longue").is_err());
     }
 
+    fn srk1(runtime_id: &str) -> Vec<u8> {
+        let mut v1 = b"SRK1".to_vec();
+        v1.push(36);
+        v1.extend_from_slice(runtime_id.as_bytes());
+        v1.extend_from_slice(&[7; 32]);
+        v1.extend_from_slice(&[0x24; 32]);
+        v1.extend_from_slice(&[0x35; 32]);
+        v1
+    }
+
+    /// Coffre SRK1 et fichier d'état scellé sous sa clé de MAC.
+    fn v1_state(state: &Path) -> Vec<u8> {
+        ensure_state_dir(state).unwrap();
+        let secret = srk1("7d3f2c1e-8a4b-4c6d-9e0f-1a2b3c4d5e6f");
+        let doc = seal_with_passphrase(&secret, "une phrase assez longue", FAST, &mut OsRandom).unwrap();
+        write_atomic(&state.join(PASSPHRASE_FILE), &doc).unwrap();
+        let name = crate::created_threads::CREATED_THREADS_FILE;
+        let mut f =
+            crate::sealed_file::SealedFile::new(state, name, MacKey::derive_from_secret(&secret, name).unwrap());
+        assert!(f.bind_org("org1"));
+        f.mark_dirty();
+        f.flush(&serde_json::json!({ "t1": "u1" })).unwrap();
+        secret
+    }
+
+    fn read_state(state: &Path, keys: &RuntimeKeys) -> crate::sealed_file::Loaded<serde_json::Value> {
+        let name = crate::created_threads::CREATED_THREADS_FILE;
+        crate::sealed_file::SealedFile::new(state, name, MacKey::derive(keys, name).unwrap()).load().unwrap()
+    }
+
+    #[test]
+    fn mise_a_niveau_srk1_vers_srk2() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("etat");
+        v1_state(&state);
+        let keys = load(&state, &provided("une phrase assez longue")).unwrap().unwrap();
+        assert!(keys.upgraded_from_v1());
+        assert_eq!(keys.runtime_id(), "7d3f2c1e-8a4b-4c6d-9e0f-1a2b3c4d5e6f");
+        // Fichier d'état re-scellé sous la nouvelle clé, sans copie résiduelle.
+        assert_eq!(read_state(&state, &keys), crate::sealed_file::Loaded::Sealed(serde_json::json!({ "t1": "u1" })));
+        assert!(!staged(&state, crate::created_threads::CREATED_THREADS_FILE).exists());
+        // Le coffre est en SRK2 : relu à l'identique, sans nouvelle mise à niveau.
+        let again = load(&state, &provided("une phrase assez longue")).unwrap().unwrap();
+        assert!(!again.upgraded_from_v1());
+        assert_eq!(again.fingerprint_hex(), keys.fingerprint_hex());
+    }
+
+    #[test]
+    fn mise_a_niveau_interrompue_avant_le_coffre() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("etat");
+        let secret = v1_state(&state);
+        // Arrêt après l'étape 1 : copie re-scellée sous des clés perdues, coffre toujours SRK1.
+        let lost = RuntimeKeys::upgrade_v1(&secret, &mut OsRandom).unwrap();
+        stage_state_files(&state, &secret, &lost).unwrap();
+        let keys = load(&state, &provided("une phrase assez longue")).unwrap().unwrap();
+        assert!(keys.upgraded_from_v1());
+        assert_ne!(keys.fingerprint_hex(), lost.fingerprint_hex());
+        assert_eq!(read_state(&state, &keys), crate::sealed_file::Loaded::Sealed(serde_json::json!({ "t1": "u1" })));
+    }
+
+    #[test]
+    fn mise_a_niveau_interrompue_apres_le_coffre() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("etat");
+        let secret = v1_state(&state);
+        // Arrêt après l'étape 2 : coffre SRK2 écrit, copies pas encore en place.
+        let keys = RuntimeKeys::upgrade_v1(&secret, &mut OsRandom).unwrap();
+        stage_state_files(&state, &secret, &keys).unwrap();
+        let doc =
+            seal_with_passphrase(&keys.to_secret_bytes(), "une phrase assez longue", FAST, &mut OsRandom).unwrap();
+        write_atomic(&state.join(PASSPHRASE_FILE), &doc).unwrap();
+        let loaded = load(&state, &provided("une phrase assez longue")).unwrap().unwrap();
+        assert_eq!(loaded.fingerprint_hex(), keys.fingerprint_hex());
+        assert_eq!(read_state(&state, &loaded), crate::sealed_file::Loaded::Sealed(serde_json::json!({ "t1": "u1" })));
+    }
+
+    #[test]
+    fn mise_a_niveau_sans_reecriture_possible() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("etat");
+        let secret = v1_state(&state);
+        let err = resolve(&state, &secret, |_| Err(ks("refusé"))).unwrap_err();
+        assert!(err.to_string().contains("synco-ai-runtime pair"), "{err}");
+        assert!(!staged(&state, crate::created_threads::CREATED_THREADS_FILE).exists(), "copies jetées");
+    }
+
     /// Clés **jamais** en clair dans le répertoire d'état : on cherche chaque clé privée (brute,
     /// hexadécimale, base64, base64url) dans tous les fichiers.
     #[test]
@@ -580,8 +760,11 @@ mod tests {
         let keys = create(&state, &provided("une phrase assez longue")).unwrap();
         let secret = keys.to_secret_bytes();
         let (_, rest) = secret.split_at(4 + 1 + 36);
-        let privates: Vec<&[u8]> = rest.chunks(32).collect();
-        assert_eq!(privates.len(), 3);
+        // sig (32), graine kex (64), graine csk (32) : D37.
+        let (sig, rest) = rest.split_at(32);
+        let (kex, csk) = rest.split_at(64);
+        assert_eq!(csk.len(), 32);
+        let privates: Vec<&[u8]> = vec![sig, kex, csk];
         let mut needles: Vec<Vec<u8>> = Vec::new();
         for p in &privates {
             needles.push(p.to_vec());

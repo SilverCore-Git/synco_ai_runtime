@@ -56,6 +56,10 @@ pub async fn start(
     let mut state = State::new(pins, auths);
     state.member_pins = crate::member_pins::MemberPinStore::open(&config.state_dir)?;
     state.member_pins.set_max_per_org(config.limits.max_member_pins_per_org);
+    if keys.upgraded_from_v1() {
+        // D37 : kex / csk remplacées à ce démarrage, empreinte changée : l'admin doit réappairer.
+        state.alert(crate::clock::now_secs(), "runtime_keys_upgraded");
+    }
     state.created_threads = crate::created_threads::CreatedThreadStore::open(&config.state_dir, &keys)?;
     if state.created_threads.take_tampered() {
         // PC33 : MAC invalide, le registre est considéré vide (rien n'est signé) ; le runtime continue.

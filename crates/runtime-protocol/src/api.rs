@@ -78,6 +78,9 @@ pub struct DelegationRecord {
     /// Empreinte RSA du propriétaire servie (mandat v2).
     #[serde(default)]
     pub owner_rsa_spki_hex: Option<String>,
+    /// Empreinte de la clé de chiffrement du propriétaire servie (mandat v3, D41).
+    #[serde(default)]
+    pub owner_enc_key_fp: Option<String>,
 }
 
 /// Entrée de délégation.

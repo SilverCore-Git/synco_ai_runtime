@@ -74,3 +74,19 @@ dbg_macro = "deny"
 print_stdout = "deny"
 exit = "deny"
 mem_forget = "deny"
+
+# E2EE v5 (P3) : ML-KEM et ML-DSA non optimisés sont des dizaines de fois plus lents ; les tests du
+# superviseur (signatures `rt1` / `m3` ML-DSA-87, défi ML-KEM) dépasseraient leurs délais. Optimisés
+# même en développement ; le graphe de dépendances ne change pas.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3

@@ -190,6 +190,9 @@ systemctl --user restart synco-ai-runtime.service
 Le volume d'état (clés, historique, mot de passe du dashboard) est conservé ; l'identifiant et l'empreinte restent
 identiques (constaté au redémarrage). À l'arrêt, les workers disposent de `limits.shutdown_grace_secs` (30 s) pour finir
 l'étape en cours (`TimeoutStopSec=45s` dans le service) ; les conversations en cours reprennent à la prochaine bascule.
+**Exception : le premier passage à l'E2EE v5.** Au démarrage, le coffre de clés est mis à niveau et l'**empreinte change**
+(l'identifiant reste). Un admin de l'organisation doit certifier de nouveau le runtime, puis chaque personne renouvelle sa
+délégation. L'ancienne version ne lit pas le nouveau coffre : sauvegarder la clé avant (§2.5).
 Les images de base sont épinglées par digest dans le [`Dockerfile`](../Dockerfile) : pour les mettre à jour, remplacer
 le digest (procédure en tête du fichier) puis reconstruire.
 

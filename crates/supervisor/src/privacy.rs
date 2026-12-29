@@ -8,7 +8,7 @@
 //! | `dashboard/history-*.jsonl` | une ligne par exécution (`userId`, conversation, compteurs) | lignes retirées |
 //! | `authorizations.json` | conversation → (`userId`, `authId`) | entrées retirées |
 //! | `user-pins.json` | clé de signature épinglée (publique) | épingle retirée |
-//! | `member-rsa-pins.json` | empreintes RSA épinglées, actives et archivées, par org | épingles retirées |
+//! | `member-rsa-pins.json` | empreintes des clés de chiffrement épinglées (RSA ou ML-KEM), actives et archivées, par org | épingles retirées |
 //! | `created_threads.json` (scellé) | salon → (`userId`, délégation) | entrées retirées |
 //! | `envelope_repairs.json` (scellé) | réparations en attente (salon, `userId`, délégation) | entrées retirées |
 //!

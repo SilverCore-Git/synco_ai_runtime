@@ -16,7 +16,7 @@ fichier, aucune clé de salon, aucune clé privée d'utilisateur n'y figure : se
 | `dashboard/history-AAAA-MM-JJ.jsonl` | une ligne par exécution : `userId`, conversation, fournisseur, modèle, compteurs (jetons, coût, ressources), états | `dashboard.retention_days` (défaut 90 j, max 3650), purge automatique à l'ouverture | oui, lignes de la personne |
 | `authorizations.json` | conversation → (`userId`, `authId`) | tant que la conversation est autorisée ; vidé au désappairage | oui |
 | `user-pins.json` | clé **publique** de signature épinglée de la personne (TOFU) | indéfinie | oui |
-| `member-rsa-pins.json` | empreintes (SHA-256) de la clé RSA publique de la personne, par org : épingles actives, **archivées** (inactives depuis 180 j), clé refusée en attente | indéfinie ; plafond par org | oui, actives et archivées, toutes orgs |
+| `member-rsa-pins.json` | empreintes (SHA-256) de la clé publique de chiffrement de la personne (RSA, ou ML-KEM-1024 pour un compte v5), par org : épingles actives, **archivées** (inactives depuis 180 j), clé refusée en attente | indéfinie ; plafond par org | oui, actives et archivées, toutes orgs |
 | `created_threads.json` (scellé HMAC) | salon créé → (`userId`, délégation) | jusqu'au désappairage ; plafond 10 000 | oui |
 | `envelope_repairs.json` (scellé HMAC) | réparation en attente : salon, `userId`, délégation | 30 j au plus ; vidé au désappairage | oui |
 | `*.rejected` | copie d'un fichier scellé refusé (altéré, autre org) | jusqu'à suppression à la main | oui, fichier entier s'il cite la personne (altéré, non réécrivable) ; les autres sont gardés |

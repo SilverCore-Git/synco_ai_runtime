@@ -15,7 +15,7 @@ use synco_e2ee::SymmetricKey;
 use synco_e2ee::delegation::{
     self, DelegationContext, DelegationKey, EntryKind, MandateMode, RuntimeSelf, ServedMandate, VerifiedMandate,
 };
-use synco_e2ee::ec::EcPublicKey;
+use synco_e2ee::identity_key::VerifyIdentity;
 use zeroize::Zeroizing;
 
 /// Nombre de maillons remontés au plus pour une demande (une page de l'API, 14 §5.1).
@@ -65,7 +65,7 @@ impl OpenDelegation {
         me: &RuntimeSelf<'_>,
         now: u64,
         ctx: DelegationContext,
-        user_sign_key: &EcPublicKey,
+        user_sign_key: &(impl VerifyIdentity + ?Sized),
         wrap: &str,
         mandate_signature: &str,
     ) -> Result<Self, synco_e2ee::Error> {
@@ -79,7 +79,7 @@ impl OpenDelegation {
         me: &RuntimeSelf<'_>,
         now: u64,
         ctx: DelegationContext,
-        user_sign_key: &EcPublicKey,
+        user_sign_key: &(impl VerifyIdentity + ?Sized),
         wrap: &str,
         mandate_signature: &str,
         served: &ServedMandate<'_>,

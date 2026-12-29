@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use synco_e2ee::ec::EcPublicKey;
-use synco_e2ee::identity::{IdentityTransition, ec_canonical_json, identity_chain_path};
+use synco_e2ee::identity::{IdentityTransition, identity_chain_path};
+use synco_e2ee::identity_key::IdentitySignKey;
 
 use crate::error::{Error, Result};
 
@@ -24,7 +24,7 @@ pub const PINS_FILE: &str = "user-pins.json";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserPin {
-    /// Clé de signature épinglée (JWK canonique RFC 7638).
+    /// Clé de signature épinglée : JWK EC canonique (RFC 7638) ou AKP ML-DSA-87 canonique (v5).
     pub sign_key: String,
     /// Première vue (s).
     pub first_seen: u64,
@@ -69,7 +69,7 @@ impl PinError {
 /// avant une rotation reste en mémoire jusqu'à `exp` ou révocation ; après un redémarrage, elle est
 /// `unusable` et le client la renouvelle (P11).
 #[derive(Debug, Clone)]
-pub struct TrustedKey(pub EcPublicKey);
+pub struct TrustedKey(pub IdentitySignKey);
 
 /// Chaîne de transitions servie par `GET /users/:userId/sign-key`, au format de `synco-e2ee`.
 #[must_use]
@@ -143,8 +143,10 @@ impl PinStore {
         chain: &[IdentityTransition],
         now: u64,
     ) -> core::result::Result<TrustedKey, PinError> {
-        let served = served_sign_key.and_then(|k| ec_canonical_json(k).ok()).ok_or(PinError::NoKey)?;
-        let served_key = EcPublicKey::from_jwk(&served).map_err(|_| PinError::NoKey)?;
+        // Identité v4 (EC P-256) ou v5 (ML-DSA-87) ; la forme canonique EC est celle des épingles
+        // existantes.
+        let served_key = served_sign_key.and_then(|k| IdentitySignKey::from_jwk(k).ok()).ok_or(PinError::NoKey)?;
+        let served = served_key.canonical().to_owned();
         let Some(pin) = self.file.users.get(user_id).cloned() else {
             self.file.users.insert(
                 user_id.to_owned(),
@@ -205,14 +207,14 @@ mod tests {
         let mut store = PinStore::in_memory();
         let (k1, k2, k3) = (key(), key(), key());
         assert!(store.check_or_pin("u1", Some(&jwk(&k1)), &[], 1).is_ok(), "première vue");
-        assert_eq!(store.check_or_pin("u1", Some(&jwk(&k1)), &[], 2).unwrap().0, k1.public_key().unwrap());
+        assert_eq!(store.check_or_pin("u1", Some(&jwk(&k1)), &[], 2).unwrap().0.canonical(), jwk(&k1));
         // Clé changée sans chaîne : refus.
         assert_eq!(store.check_or_pin("u1", Some(&jwk(&k2)), &[], 3).unwrap_err(), PinError::KeyChanged);
         // Chaîne k1 → k2 → k3 signée par chaque ancienne clé : acceptée, l'épingle avance.
         let t1 = sign_identity_transition(&k1, "u1", 0, RSA, &jwk(&k2)).unwrap();
         let t2 = sign_identity_transition(&k2, "u1", 1, RSA, &jwk(&k3)).unwrap();
         let trusted = store.check_or_pin("u1", Some(&jwk(&k3)), &[t1.clone(), t2], 4).unwrap();
-        assert_eq!(trusted.0, k3.public_key().unwrap(), "seule la clé courante");
+        assert_eq!(trusted.0.canonical(), jwk(&k3), "seule la clé courante");
         assert_eq!(store.get("u1").unwrap().sign_key, jwk(&k3));
         // Retour à k1 (ancienne clé) : refusé, l'épingle ne recule pas.
         assert_eq!(store.check_or_pin("u1", Some(&jwk(&k1)), &[t1], 5).unwrap_err(), PinError::KeyChanged);
@@ -249,6 +251,23 @@ mod tests {
         let other_user = sign_identity_transition(&k1, "u2", 0, RSA, &jwk(&k2)).unwrap();
         assert_eq!(store.check_or_pin("u1", Some(&jwk(&k2)), &[other_user], 3).unwrap_err(), PinError::KeyChanged);
         assert_eq!(store.check_or_pin("u1", None, &[], 4).unwrap_err(), PinError::NoKey);
+    }
+
+    /// E2EE v5 : une identité ML-DSA-87 s'épingle comme une clé EC ; une ML-DSA-44 (clé de messages)
+    /// n'est jamais une identité.
+    #[test]
+    fn identite_ml_dsa_87() {
+        use synco_e2ee::pq::{PqSignAlg, PqSigningKey};
+        let mut store = PinStore::in_memory();
+        let k = PqSigningKey::generate(PqSignAlg::MlDsa87, &mut OsRandom).unwrap();
+        let trusted = store.check_or_pin("u1", Some(k.public_key()), &[], 1).unwrap();
+        assert_eq!(trusted.0.canonical(), k.public_key());
+        assert_eq!(trusted.0.generation(), synco_e2ee::identity_key::Generation::V5);
+        assert_eq!(store.get("u1").unwrap().sign_key, k.public_key());
+        let other = PqSigningKey::generate(PqSignAlg::MlDsa87, &mut OsRandom).unwrap();
+        assert_eq!(store.check_or_pin("u1", Some(other.public_key()), &[], 2).unwrap_err(), PinError::KeyChanged);
+        let k44 = PqSigningKey::generate(PqSignAlg::MlDsa44, &mut OsRandom).unwrap();
+        assert_eq!(store.check_or_pin("u2", Some(k44.public_key()), &[], 3).unwrap_err(), PinError::NoKey);
     }
 
     #[test]

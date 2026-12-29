@@ -431,7 +431,8 @@ pub(crate) async fn sign_message(
     // `delegation_id` = délégation du coffre (vérifiée ci-dessus) : identifiant sûr dans les octets signés.
     let author = format!("{}{}", synco_e2ee::message::RT1_AUTHOR_PREFIX, req.delegation_id);
     let org = st.org_id.clone().unwrap_or_default();
-    let owner_key = st.pins.get(user_id).and_then(|p| synco_e2ee::ec::EcPublicKey::from_canonical(&p.sign_key).ok());
+    let owner_key =
+        st.pins.get(user_id).and_then(|p| synco_e2ee::identity_key::IdentitySignKey::from_jwk(&p.sign_key).ok());
     let Ok(mentions) = check_message_content(&MessageToSign {
         req,
         session,
@@ -490,7 +491,7 @@ struct MessageToSign<'a> {
     /// `rt1:<délégation courante>`.
     author: &'a str,
     /// Clé d'identité épinglée du propriétaire (`pins.rs`).
-    owner_key: Option<&'a synco_e2ee::ec::EcPublicKey>,
+    owner_key: Option<&'a synco_e2ee::identity_key::IdentitySignKey>,
     /// Clés détenues du salon (toutes versions).
     thread_keys: &'a [&'a synco_e2ee::SymmetricKey],
     /// `CK` de la conversation.
@@ -519,7 +520,10 @@ fn check_message_content(m: &MessageToSign<'_>) -> Result<Vec<String>, ()> {
     let parsed = parse_td(&req.td).ok_or(())?;
     let d = &parsed.declaration;
     let signed = format!("synco-text-decl-v1|{}", parsed.canonical);
-    let owner_signed = m.owner_key.is_some_and(|k| k.verify(signed.as_bytes(), &parsed.signature));
+    // ECDSA (compte v4) ou ML-DSA-87 au domaine `synco-e5-text-decl` (compte v5, D29).
+    let owner_signed = m.owner_key.is_some_and(|k| {
+        k.verify(synco_e2ee::identity_key::IdentityFamily::TextDecl, signed.as_bytes(), &parsed.signature)
+    });
     if d.user_id != m.user_id || d.org_id != m.org_id || !owner_signed {
         return Err(());
     }

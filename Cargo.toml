@@ -13,8 +13,8 @@ publish = false
 synco-e2ee = { path = "crates/synco-e2ee", default-features = false, features = ["os-rng"] }
 runtime-protocol = { path = "crates/runtime-protocol" }
 synco-ai-runtime-worker = { path = "crates/worker" }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.151" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157" }
 zeroize = { version = "=1.9.0", features = ["alloc"] }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 tokio = { version = "=1.54.1", default-features = false }
@@ -43,7 +43,7 @@ bytes = { version = "=1.12.1" }
 rsa = { version = "=0.10.0", default-features = false }
 # Outils web du worker (L15-web) : crates déjà présentes dans Cargo.lock (dépendances de `reqwest` / `url`),
 # devenues directes sans nouvelle crate dans l'arbre ; mêmes versions épinglées.
-url = { version = "=2.5.8", default-features = false, features = ["std"] }
+url = { version = "=2.5.9", default-features = false, features = ["std"] }
 percent-encoding = { version = "=2.3.2" }
 icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 icu_properties = { version = "=2.4.0" }
